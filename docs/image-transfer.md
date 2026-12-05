@@ -103,6 +103,25 @@ For our lab (**unmanaged switches, SSDs in every node**):
 - **Chain relay** is the fallback, built only if multicast causes trouble
   (see the caveats below). Nothing else in the design depends on it.
 
+**Packet loss.** UDP itself doesn't recover lost packets, but udpcast adds
+its own reliability on top (checked in the `udp-sender` man page, udpcast
+20250223 in Debian):
+
+- The data goes out in slices. Each receiver acknowledges every slice over a
+  return channel, and the sender re-sends whatever was missed before moving
+  on, so every node gets the complete stream in order.
+- `--fec` adds forward error correction (redundant packets), so a few
+  losses are repaired without waiting for a re-send.
+- A receiver that stops answering is dropped after `--retries-until-drop`
+  attempts, so one crashed PC doesn't stall the room. The master then sends
+  that PC its copy by unicast.
+- **Never use `--async`**: it turns off acknowledgements, and a receiver
+  aborts as soon as it misses data that FEC can't repair.
+
+On top of that, the master checks a checksum of the whole stream, and
+`btrfs receive` rejects a corrupt stream, so a damaged image can never be
+switched to.
+
 Caveats of multicast on an unmanaged switch:
 
 - **Flooding reaches every port**, including devices that aren't nodes.
