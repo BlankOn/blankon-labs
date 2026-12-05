@@ -58,7 +58,7 @@ reboot_vm() {
 node_online() { "$LABCTL" nodes | grep -qE '^pc-01 +lab1 +online'; }
 node_offline() { "$LABCTL" nodes | grep -qE '^pc-01 +lab1 +off'; }
 connects() { grep -c '^pc-01 connected' "$M/master.log"; }
-refused() { vm 'sudo journalctl -u labagent.service --no-pager -o cat' | grep -q '403'; }
+refused() { vm 'sudo journalctl -u labagent.service --no-pager -o cat' | grep -q 'PermissionDenied'; }
 job_state() { "$LABCTL" jobs | awk -v id="$1" '$1 == id { print }' | grep -q " $2 "; }
 
 cleanup() {

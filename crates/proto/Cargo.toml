@@ -1,10 +1,15 @@
 [package]
 name = "labproto"
-description = "Messages shared by the BlankOn Labs master, agent and tools"
+description = "gRPC protocol shared by the BlankOn Labs master, agent and tools"
 edition.workspace = true
 license.workspace = true
 version.workspace = true
 
 [dependencies]
-serde.workspace = true
-serde_json.workspace = true
+prost.workspace = true
+tonic.workspace = true
+tonic-prost.workspace = true
+
+[build-dependencies]
+tonic-prost-build = "0.14"
+protox = "0.10"

@@ -1,230 +1,233 @@
-//! Admin API for `labctl` and the desktop app, on a Unix socket.
+//! The `Admin` gRPC service for `labctl` and the desktop app, on a Unix socket.
 //!
 //! Access is controlled by the socket's file permissions (root and the
 //! `labmaster` group). Per-teacher accounts and roles come later.
 
-use crate::app::{log, App};
+use crate::app::{ev, log, App};
 use crate::db::{JobRow, Node};
-use axum::extract::ws::{Message, WebSocketUpgrade};
-use axum::extract::{Path, State};
-use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
-use axum::{Json, Router};
+use anyhow::Context;
+use labproto::admin_server::{Admin, AdminServer};
 use labproto::{
-    ApiError, ApproveRequest, EnrollmentView, Event, JobRequest, JobView, NodeView, TokenRequest, TokenView,
+    event, ApproveRequest, EnrollCode, EnrollmentInfo, EnrollmentList, Event, JobInfo, JobList, NodeInfo, NodeList,
+    NodeName, SubmitJobRequest, Token, TokenRequest,
 };
+use std::pin::Pin;
 use std::sync::Arc;
+use tokio::sync::broadcast::error::RecvError;
+use tokio_stream::Stream;
+use tonic::{Request, Response, Status};
 
-pub fn router(app: Arc<App>) -> Router {
-    Router::new()
-        .route("/nodes", get(list_nodes))
-        .route("/nodes/{name}", delete(delete_node))
-        .route("/enrollments", get(list_enrollments))
-        .route("/enrollments/{code}/approve", post(approve))
-        .route("/enrollments/{code}/reject", post(reject))
-        .route("/tokens", post(create_token))
-        .route("/jobs", get(list_jobs).post(create_jobs))
-        .route("/events", get(events))
-        .with_state(app)
+type Empty = labproto::Empty;
+type Res<T> = Result<Response<T>, Status>;
+
+pub struct AdminService {
+    app: Arc<App>,
 }
 
-struct ApiErr(StatusCode, String);
-
-impl IntoResponse for ApiErr {
-    fn into_response(self) -> Response {
-        (self.0, Json(ApiError { error: self.1 })).into_response()
-    }
+pub async fn serve(app: Arc<App>, listener: tokio::net::UnixListener) -> anyhow::Result<()> {
+    tonic::transport::Server::builder()
+        .add_service(AdminServer::new(AdminService { app }))
+        .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(listener))
+        .await
+        .context("admin service")
 }
 
-impl From<anyhow::Error> for ApiErr {
-    fn from(e: anyhow::Error) -> Self {
-        ApiErr(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"))
-    }
+fn internal(e: anyhow::Error) -> Status {
+    Status::internal(format!("{e:#}"))
 }
 
-fn bad(msg: impl Into<String>) -> ApiErr {
-    ApiErr(StatusCode::BAD_REQUEST, msg.into())
-}
-
-fn not_found(msg: impl Into<String>) -> ApiErr {
-    ApiErr(StatusCode::NOT_FOUND, msg.into())
-}
-
-type ApiResult<T> = Result<Json<T>, ApiErr>;
-
-fn node_view(app: &App, n: Node) -> NodeView {
-    NodeView {
+fn node_info(app: &App, n: Node) -> NodeInfo {
+    NodeInfo {
         online: app.is_online(&n.id),
         id: n.id,
         name: n.name,
         room: n.room,
-        last_seen: n.last_seen,
-        facts: n.facts,
+        last_seen: n.last_seen.unwrap_or(0),
+        facts: Some(n.facts),
     }
 }
 
-fn job_view(j: JobRow) -> JobView {
-    JobView {
+fn job_info(j: JobRow) -> JobInfo {
+    JobInfo {
         id: j.id,
         node_id: j.node_id,
         node_name: j.node_name,
-        job: j.job,
-        state: j.state,
+        job: Some(j.job),
+        state: j.state as i32,
         message: j.message,
         created_at: j.created_at,
         updated_at: j.updated_at,
     }
 }
 
-async fn list_nodes(State(app): State<Arc<App>>) -> ApiResult<Vec<NodeView>> {
-    let nodes = app.db().nodes()?;
-    Ok(Json(nodes.into_iter().map(|n| node_view(&app, n)).collect()))
-}
+#[tonic::async_trait]
+impl Admin for AdminService {
+    async fn list_nodes(&self, _: Request<Empty>) -> Res<NodeList> {
+        let nodes = self.app.db().nodes().map_err(internal)?;
+        Ok(Response::new(NodeList { nodes: nodes.into_iter().map(|n| node_info(&self.app, n)).collect() }))
+    }
 
-async fn delete_node(State(app): State<Arc<App>>, Path(name): Path<String>) -> ApiResult<()> {
-    let node = app.db().node_by_name(&name)?.ok_or_else(|| not_found(format!("no node {name}")))?;
-    app.db().delete_node(&node.id)?;
-    app.kick(&node.id);
-    log(format!("node {name} deleted; its certificate is no longer accepted"));
-    app.emit(Event::NodesChanged);
-    Ok(Json(()))
-}
+    async fn remove_node(&self, req: Request<NodeName>) -> Res<Empty> {
+        let app = &self.app;
+        let name = req.into_inner().name;
+        let node = app
+            .db()
+            .node_by_name(&name)
+            .map_err(internal)?
+            .ok_or_else(|| Status::not_found(format!("no node {name}")))?;
+        app.db().delete_node(&node.id).map_err(internal)?;
+        app.kick(&node.id);
+        log(format!("node {name} removed; its certificate is no longer accepted"));
+        app.emit(event::Kind::Nodes);
+        Ok(Response::new(Empty {}))
+    }
 
-async fn list_enrollments(State(app): State<Arc<App>>) -> ApiResult<Vec<EnrollmentView>> {
-    let pending = app.db().pending_enrollments()?;
-    let waiting = app.enroll_waiting.lock().expect("waiting").clone();
-    Ok(Json(
-        pending
+    async fn list_enrollments(&self, _: Request<Empty>) -> Res<EnrollmentList> {
+        let pending = self.app.db().pending_enrollments().map_err(internal)?;
+        let waiting = self.app.enroll_waiting.lock().expect("waiting").clone();
+        let enrollments = pending
             .into_iter()
-            .map(|e| EnrollmentView {
+            .map(|e| EnrollmentInfo {
                 waiting: waiting.contains(&e.id),
                 id: e.id,
                 code: e.code,
-                facts: e.facts,
+                facts: Some(e.facts),
                 created_at: e.created_at,
             })
-            .collect(),
-    ))
-}
-
-async fn approve(
-    State(app): State<Arc<App>>,
-    Path(code): Path<String>,
-    Json(req): Json<ApproveRequest>,
-) -> ApiResult<NodeView> {
-    let name = req.name.trim();
-    let room = req.room.trim();
-    if name.is_empty() || room.is_empty() {
-        return Err(bad("name and room are required"));
+            .collect();
+        Ok(Response::new(EnrollmentList { enrollments }))
     }
-    let e = app
-        .db()
-        .enrollment_by_code(&code)?
-        .filter(|e| e.state == "pending")
-        .ok_or_else(|| not_found(format!("no pending enrollment {code}")))?;
-    let node_id = uuid::Uuid::new_v4().to_string();
-    let cert = app.pki.sign_node(&e.csr_pem, &node_id)?;
-    {
-        let db = app.db();
-        db.add_node(&node_id, name, room, &cert, &e.facts).map_err(|e| bad(e.to_string()))?;
-        db.finish_enrollment(&e.id, "approved", Some(&node_id))?;
-    }
-    log(format!("enrollment {} approved as {name} in {room}", e.code));
-    app.emit(Event::EnrollmentsChanged);
-    app.emit(Event::NodesChanged);
-    let node = app.db().node(&node_id)?.ok_or_else(|| not_found("node vanished"))?;
-    Ok(Json(node_view(&app, node)))
-}
 
-async fn reject(State(app): State<Arc<App>>, Path(code): Path<String>) -> ApiResult<()> {
-    let e = app
-        .db()
-        .enrollment_by_code(&code)?
-        .filter(|e| e.state == "pending")
-        .ok_or_else(|| not_found(format!("no pending enrollment {code}")))?;
-    app.db().finish_enrollment(&e.id, "rejected", None)?;
-    log(format!("enrollment {} rejected", e.code));
-    app.emit(Event::EnrollmentsChanged);
-    Ok(Json(()))
-}
-
-async fn create_token(State(app): State<Arc<App>>, Json(req): Json<TokenRequest>) -> ApiResult<TokenView> {
-    if req.hours == 0 || req.hours > 24 * 30 {
-        return Err(bad("hours must be between 1 and 720"));
-    }
-    let token = uuid::Uuid::new_v4().simple().to_string();
-    let expires_at = app.db().add_token(&token, req.hours)?;
-    Ok(Json(TokenView { token, expires_at, ca_pem: app.pki.ca_pem.clone() }))
-}
-
-async fn list_jobs(State(app): State<Arc<App>>) -> ApiResult<Vec<JobView>> {
-    Ok(Json(app.db().recent_jobs(200)?.into_iter().map(job_view).collect()))
-}
-
-async fn create_jobs(State(app): State<Arc<App>>, Json(req): Json<JobRequest>) -> ApiResult<Vec<JobView>> {
-    let mut targets: Vec<Node> = Vec::new();
-    {
-        let db = app.db();
-        for name in &req.target.nodes {
-            let n = db.node_by_name(name)?.ok_or_else(|| not_found(format!("no node {name}")))?;
-            targets.push(n);
+    async fn approve(&self, req: Request<ApproveRequest>) -> Res<NodeInfo> {
+        let app = &self.app;
+        let req = req.into_inner();
+        let (name, room) = (req.name.trim(), req.room.trim());
+        if name.is_empty() || room.is_empty() {
+            return Err(Status::invalid_argument("name and room are required"));
         }
-        if let Some(room) = &req.target.room {
-            let in_room: Vec<Node> =
-                db.nodes()?.into_iter().filter(|n| n.room.eq_ignore_ascii_case(room)).collect();
-            if in_room.is_empty() {
-                return Err(not_found(format!("no nodes in room {room}")));
+        let e = app
+            .db()
+            .enrollment_by_code(&req.code)
+            .map_err(internal)?
+            .filter(|e| e.state == "pending")
+            .ok_or_else(|| Status::not_found(format!("no pending enrollment {}", req.code)))?;
+        let node_id = uuid::Uuid::new_v4().to_string();
+        let cert = app.pki.sign_node(&e.csr_pem, &node_id).map_err(internal)?;
+        {
+            let db = app.db();
+            db.add_node(&node_id, name, room, &cert, &e.facts)
+                .map_err(|e| Status::already_exists(e.to_string()))?;
+            db.finish_enrollment(&e.id, "approved", Some(&node_id)).map_err(internal)?;
+        }
+        log(format!("enrollment {} approved as {name} in {room}", e.code));
+        app.emit(event::Kind::Enrollments);
+        app.emit(event::Kind::Nodes);
+        let node = app.db().node(&node_id).map_err(internal)?.ok_or_else(|| Status::internal("node vanished"))?;
+        Ok(Response::new(node_info(app, node)))
+    }
+
+    async fn reject(&self, req: Request<EnrollCode>) -> Res<Empty> {
+        let code = req.into_inner().code;
+        let e = self
+            .app
+            .db()
+            .enrollment_by_code(&code)
+            .map_err(internal)?
+            .filter(|e| e.state == "pending")
+            .ok_or_else(|| Status::not_found(format!("no pending enrollment {code}")))?;
+        self.app.db().finish_enrollment(&e.id, "rejected", None).map_err(internal)?;
+        log(format!("enrollment {} rejected", e.code));
+        self.app.emit(event::Kind::Enrollments);
+        Ok(Response::new(Empty {}))
+    }
+
+    async fn create_token(&self, req: Request<TokenRequest>) -> Res<Token> {
+        let hours = req.into_inner().hours;
+        if hours == 0 || hours > 24 * 30 {
+            return Err(Status::invalid_argument("hours must be between 1 and 720"));
+        }
+        let token = uuid::Uuid::new_v4().simple().to_string();
+        let expires_at = self.app.db().add_token(&token, hours).map_err(internal)?;
+        Ok(Response::new(Token { token, expires_at, ca_pem: self.app.pki.ca_pem.clone() }))
+    }
+
+    async fn list_jobs(&self, _: Request<Empty>) -> Res<JobList> {
+        let jobs = self.app.db().recent_jobs(200).map_err(internal)?;
+        Ok(Response::new(JobList { jobs: jobs.into_iter().map(job_info).collect() }))
+    }
+
+    async fn submit_job(&self, req: Request<SubmitJobRequest>) -> Res<JobList> {
+        let app = &self.app;
+        let req = req.into_inner();
+        let job = req
+            .job
+            .filter(|j| j.kind.is_some())
+            .ok_or_else(|| Status::invalid_argument("no job given"))?;
+        let mut targets: Vec<Node> = Vec::new();
+        {
+            let db = app.db();
+            for name in &req.nodes {
+                let n = db
+                    .node_by_name(name)
+                    .map_err(internal)?
+                    .ok_or_else(|| Status::not_found(format!("no node {name}")))?;
+                targets.push(n);
             }
-            targets.extend(in_room);
-        }
-    }
-    targets.sort_by(|a, b| a.id.cmp(&b.id));
-    targets.dedup_by(|a, b| a.id == b.id);
-    if targets.is_empty() {
-        return Err(bad("no target: give node names or a room"));
-    }
-
-    let mut ids = Vec::new();
-    for n in &targets {
-        ids.push(app.db().add_job(&n.id, &req.job)?);
-        log(format!("job queued for {}: {}", n.name, req.job.describe()));
-    }
-    app.emit(Event::JobsChanged);
-    for n in &targets {
-        app.dispatch(&n.id)?;
-    }
-    let mut views = Vec::new();
-    for id in ids {
-        if let Some(j) = app.db().job(id)? {
-            views.push(job_view(j));
-        }
-    }
-    Ok(Json(views))
-}
-
-async fn events(State(app): State<Arc<App>>, ws: WebSocketUpgrade) -> Response {
-    let mut rx = app.events.subscribe();
-    ws.on_upgrade(move |mut socket| async move {
-        loop {
-            tokio::select! {
-                ev = rx.recv() => {
-                    let ev = match ev {
-                        Ok(ev) => ev,
-                        // Fell behind: tell the client to reload everything.
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => Event::NodesChanged,
-                        Err(_) => return,
-                    };
-                    let text = serde_json::to_string(&ev).expect("serializable");
-                    if socket.send(Message::Text(text.into())).await.is_err() {
-                        return;
-                    }
+            if !req.room.is_empty() {
+                let in_room: Vec<Node> = db
+                    .nodes()
+                    .map_err(internal)?
+                    .into_iter()
+                    .filter(|n| n.room.eq_ignore_ascii_case(&req.room))
+                    .collect();
+                if in_room.is_empty() {
+                    return Err(Status::not_found(format!("no nodes in room {}", req.room)));
                 }
-                msg = socket.recv() => match msg {
-                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return,
-                    _ => {}
-                }
+                targets.extend(in_room);
             }
         }
-    })
+        targets.sort_by(|a, b| a.id.cmp(&b.id));
+        targets.dedup_by(|a, b| a.id == b.id);
+        if targets.is_empty() {
+            return Err(Status::invalid_argument("no target: give node names or a room"));
+        }
+
+        let mut ids = Vec::new();
+        for n in &targets {
+            ids.push(app.db().add_job(&n.id, &job).map_err(internal)?);
+            log(format!("job queued for {}: {}", n.name, job.describe()));
+        }
+        app.emit(event::Kind::Jobs);
+        for n in &targets {
+            app.dispatch(&n.id).map_err(internal)?;
+        }
+        let mut jobs = Vec::new();
+        for id in ids {
+            if let Some(j) = app.db().job(id).map_err(internal)? {
+                jobs.push(job_info(j));
+            }
+        }
+        Ok(Response::new(JobList { jobs }))
+    }
+
+    type WatchStream = Pin<Box<dyn Stream<Item = Result<Event, Status>> + Send>>;
+
+    async fn watch(&self, _: Request<Empty>) -> Res<Self::WatchStream> {
+        let mut rx = self.app.events.subscribe();
+        let (tx, out) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            loop {
+                let kind = match rx.recv().await {
+                    Ok(k) => k,
+                    // Fell behind: tell the client to reload everything.
+                    Err(RecvError::Lagged(_)) => event::Kind::Unspecified,
+                    Err(RecvError::Closed) => return,
+                };
+                if tx.send(Ok(ev(kind))).is_err() {
+                    return;
+                }
+            }
+        });
+        Ok(Response::new(Box::pin(tokio_stream::wrappers::UnboundedReceiverStream::new(out))))
+    }
 }

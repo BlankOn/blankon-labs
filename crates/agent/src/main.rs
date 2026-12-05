@@ -137,7 +137,7 @@ fn real_main() -> Result<()> {
             tokio_main(net::run_forever())
         }
         Cmd::Facts => {
-            println!("{}", serde_json::to_string_pretty(&facts::gather())?);
+            println!("{:#?}", facts::gather());
             Ok(())
         }
         Cmd::Reset { scope: ResetCmd::System { image, dry_run, yes, no_reboot } } => {

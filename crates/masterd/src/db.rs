@@ -1,7 +1,7 @@
 //! The master's SQLite database.
 
 use anyhow::{anyhow, bail, Context, Result};
-use labproto::{Facts, Job, JobState};
+use labproto::{Facts, Job, JobState, Message};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 
@@ -55,7 +55,7 @@ CREATE TABLE IF NOT EXISTS enrollments (
     id         TEXT PRIMARY KEY,
     code       TEXT NOT NULL UNIQUE,
     csr_pem    TEXT NOT NULL,
-    facts      TEXT NOT NULL,
+    facts      BLOB NOT NULL,
     state      TEXT NOT NULL,          -- pending | approved | rejected
     node_id    TEXT,
     created_at INTEGER NOT NULL
@@ -65,14 +65,14 @@ CREATE TABLE IF NOT EXISTS nodes (
     name       TEXT NOT NULL UNIQUE,
     room       TEXT NOT NULL,
     cert_pem   TEXT NOT NULL,
-    facts      TEXT NOT NULL,
+    facts      BLOB NOT NULL,
     last_seen  INTEGER,
     created_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS jobs (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     node_id    TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
-    job        TEXT NOT NULL,
+    job        BLOB NOT NULL,
     state      TEXT NOT NULL,
     message    TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL,
@@ -81,12 +81,13 @@ CREATE TABLE IF NOT EXISTS jobs (
 CREATE INDEX IF NOT EXISTS jobs_node_state ON jobs(node_id, state);
 ";
 
-fn json<T: serde::Serialize>(v: &T) -> String {
-    serde_json::to_string(v).expect("serializable")
+// Facts and jobs are stored as protobuf bytes.
+fn enc<T: Message>(v: &T) -> Vec<u8> {
+    v.encode_to_vec()
 }
 
-fn facts_of(s: String) -> Facts {
-    serde_json::from_str(&s).unwrap_or_default()
+fn facts_of(b: Vec<u8>) -> Facts {
+    Facts::decode(b.as_slice()).unwrap_or_default()
 }
 
 impl Db {
@@ -131,7 +132,7 @@ impl Db {
         self.conn.execute(
             "INSERT INTO enrollments (id, code, csr_pem, facts, state, created_at)
              VALUES (?1, ?2, ?3, ?4, 'pending', ?5)",
-            params![id, code, csr_pem, json(facts), now()],
+            params![id, code, csr_pem, enc(facts), now()],
         )?;
         Ok(())
     }
@@ -208,7 +209,7 @@ impl Db {
         }
         self.conn.execute(
             "INSERT INTO nodes (id, name, room, cert_pem, facts, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![id, name, room, cert_pem, json(facts), now()],
+            params![id, name, room, cert_pem, enc(facts), now()],
         )?;
         Ok(())
     }
@@ -257,7 +258,7 @@ impl Db {
         match facts {
             Some(f) => self.conn.execute(
                 "UPDATE nodes SET last_seen = ?2, facts = ?3 WHERE id = ?1",
-                params![id, now(), json(f)],
+                params![id, now(), enc(f)],
             )?,
             None => self
                 .conn
@@ -282,7 +283,7 @@ impl Db {
         let t = now();
         self.conn.execute(
             "INSERT INTO jobs (node_id, job, state, created_at, updated_at) VALUES (?1, ?2, 'queued', ?3, ?3)",
-            params![node_id, json(job), t],
+            params![node_id, enc(job), t],
         )?;
         Ok(self.conn.last_insert_rowid())
     }
@@ -290,7 +291,7 @@ impl Db {
     pub fn set_job_state(&self, id: i64, state: JobState, message: &str) -> Result<()> {
         self.conn.execute(
             "UPDATE jobs SET state = ?2, message = ?3, updated_at = ?4 WHERE id = ?1",
-            params![id, state.as_str(), message, now()],
+            params![id, state.short(), message, now()],
         )?;
         Ok(())
     }
@@ -302,7 +303,7 @@ impl Db {
         );
         let mut st = self.conn.prepare(&sql)?;
         let rows = st.query_map(args, |r| {
-            let job: String = r.get(3)?;
+            let job: Vec<u8> = r.get(3)?;
             let state: String = r.get(4)?;
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, job, state, r.get(5)?, r.get(6)?, r.get(7)?))
         })?;
@@ -312,7 +313,7 @@ impl Db {
                 i64,
                 String,
                 String,
-                String,
+                Vec<u8>,
                 String,
                 String,
                 i64,
@@ -322,8 +323,8 @@ impl Db {
                 id,
                 node_id,
                 node_name,
-                job: serde_json::from_str(&job).map_err(|e| anyhow!("job {id}: {e}"))?,
-                state: JobState::parse(&state).ok_or_else(|| anyhow!("job {id}: bad state {state}"))?,
+                job: Job::decode(job.as_slice()).map_err(|e| anyhow!("job {id}: {e}"))?,
+                state: JobState::from_short(&state),
                 message,
                 created_at,
                 updated_at,
@@ -361,8 +362,8 @@ mod tests {
         let db = Db::memory();
         db.add_node("n1", "PC-01", "lab1", "cert", &Facts::default()).unwrap();
         assert!(db.add_node("n2", "pc-01", "lab1", "cert", &Facts::default()).is_err());
-        let a = db.add_job("n1", &Job::Reboot).unwrap();
-        let b = db.add_job("n1", &Job::Poweroff).unwrap();
+        let a = db.add_job("n1", &Job::reboot()).unwrap();
+        let b = db.add_job("n1", &Job::poweroff()).unwrap();
         assert_eq!(db.next_queued_job("n1").unwrap().unwrap().id, a);
         db.set_job_state(a, JobState::Dispatched, "").unwrap();
         assert_eq!(db.active_jobs("n1").unwrap().len(), 1);

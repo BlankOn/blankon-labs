@@ -58,7 +58,7 @@ fn links() -> Vec<NetLink> {
         let speed = read_trim(&format!("{base}/speed")).parse::<i64>().ok().filter(|s| *s > 0);
         out.push(NetLink {
             mac: read_trim(&format!("{base}/address")),
-            speed_mbps: speed.map(|s| s as u32),
+            speed_mbps: speed.map(|s| s as u32).unwrap_or(0),
             name,
         });
     }

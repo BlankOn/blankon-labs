@@ -2,9 +2,9 @@
 
 use anyhow::{bail, Result};
 use clap::{Args, Parser, Subcommand};
-use futures_util::StreamExt;
-use labclient::Client;
-use labproto::{Job, JobState, Target};
+use labclient::{Client, Target};
+use labproto::{Job, JobInfo, JobState};
+use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Parser)]
@@ -99,8 +99,10 @@ async fn main() {
     }
 }
 
-fn ago(t: Option<i64>) -> String {
-    let Some(t) = t else { return "never".into() };
+fn ago(t: i64) -> String {
+    if t == 0 {
+        return "never".into();
+    }
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
     match now - t {
         s if s < 60 => format!("{s}s ago"),
@@ -112,10 +114,8 @@ fn ago(t: Option<i64>) -> String {
 
 async fn run() -> Result<()> {
     let cli = Cli::parse();
-    let c = match cli.socket {
-        Some(s) => Client::new(s),
-        None => Client::from_env(),
-    };
+    let socket = cli.socket.map(PathBuf::from).unwrap_or_else(labclient::default_socket);
+    let c = Client::connect(socket).await?;
     match cli.cmd {
         Cmd::Nodes => {
             let nodes = c.nodes().await?;
@@ -124,16 +124,17 @@ async fn run() -> Result<()> {
             }
             println!("{:<10} {:<8} {:<8} {:<14} {:<10} {:<10} USERS", "NAME", "ROOM", "STATE", "HOST", "ROOT", "PHASE");
             for n in nodes {
+                let f = n.facts.clone().unwrap_or_default();
                 let state = if n.online { "online".to_string() } else { format!("off {}", ago(n.last_seen)) };
                 println!(
                     "{:<10} {:<8} {:<8} {:<14} {:<10} {:<10} {}",
                     n.name,
                     n.room,
                     state,
-                    n.facts.hostname,
-                    n.facts.root_subvol,
-                    n.facts.phase,
-                    n.facts.users.join(",")
+                    f.hostname,
+                    f.root_subvol,
+                    f.phase,
+                    f.users.join(",")
                 );
             }
         }
@@ -155,13 +156,14 @@ async fn run() -> Result<()> {
                 println!("No nodes waiting.");
             }
             for e in list {
-                let macs: Vec<_> = e.facts.links.iter().map(|l| l.mac.as_str()).collect();
+                let f = e.facts.clone().unwrap_or_default();
+                let macs: Vec<_> = f.links.iter().map(|l| l.mac.as_str()).collect();
                 println!(
                     "{}  {:<14} {}  {}{}",
                     e.code,
-                    e.facts.hostname,
+                    f.hostname,
                     macs.join(","),
-                    ago(Some(e.created_at)),
+                    ago(e.created_at),
                     if e.waiting { "" } else { "  (node not connected)" }
                 );
             }
@@ -175,14 +177,14 @@ async fn run() -> Result<()> {
             println!("Rejected {code}.");
         }
         Cmd::Remove { name } => {
-            c.delete_node(&name).await?;
+            c.remove_node(&name).await?;
             println!("Removed {name}.");
         }
         Cmd::Reset { target, image, wait } => {
-            submit(&c, target.into_target()?, Job::ResetSystem { image }, wait).await?;
+            submit(&c, target.into_target()?, Job::reset_system(image), wait).await?;
         }
-        Cmd::Reboot { target, wait } => submit(&c, target.into_target()?, Job::Reboot, wait).await?,
-        Cmd::Poweroff { target } => submit(&c, target.into_target()?, Job::Poweroff, false).await?,
+        Cmd::Reboot { target, wait } => submit(&c, target.into_target()?, Job::reboot(), wait).await?,
+        Cmd::Poweroff { target } => submit(&c, target.into_target()?, Job::poweroff(), false).await?,
         Cmd::Jobs => {
             println!("{:<5} {:<10} {:<26} {:<11} MESSAGE", "ID", "NODE", "JOB", "STATE");
             for j in c.jobs().await? {
@@ -190,27 +192,31 @@ async fn run() -> Result<()> {
                     "{:<5} {:<10} {:<26} {:<11} {}",
                     j.id,
                     j.node_name,
-                    j.job.describe(),
-                    j.state.as_str(),
+                    describe(&j),
+                    j.state().short(),
                     j.message
                 );
             }
         }
         Cmd::Watch => {
-            let mut events = Box::pin(c.events().await?);
+            let mut events = c.watch().await?;
             println!("Watching (Ctrl+C to stop)...");
-            while let Some(e) = events.next().await {
-                println!("{e:?}");
+            while let Some(e) = events.message().await? {
+                println!("{:?} changed", e.kind());
             }
         }
     }
     Ok(())
 }
 
+fn describe(j: &JobInfo) -> String {
+    j.job.as_ref().map(Job::describe).unwrap_or_default()
+}
+
 async fn submit(c: &Client, target: Target, job: Job, wait: bool) -> Result<()> {
-    let jobs = c.run_job(target, job).await?;
+    let jobs = c.submit(target, job).await?;
     for j in &jobs {
-        println!("job {} for {}: {}", j.id, j.node_name, j.state.as_str());
+        println!("job {} for {}: {}", j.id, j.node_name, j.state().short());
     }
     if !wait {
         return Ok(());
@@ -220,11 +226,11 @@ async fn submit(c: &Client, target: Target, job: Job, wait: bool) -> Result<()> 
     loop {
         let all = c.jobs().await?;
         let mine: Vec<_> = all.iter().filter(|j| ids.contains(&j.id)).collect();
-        if mine.iter().all(|j| j.state.is_done()) {
+        if mine.iter().all(|j| j.state().is_done()) {
             let mut failed = false;
             for j in mine {
-                println!("job {} for {}: {} {}", j.id, j.node_name, j.state.as_str(), j.message);
-                failed |= j.state == JobState::Failed;
+                println!("job {} for {}: {} {}", j.id, j.node_name, j.state().short(), j.message);
+                failed |= j.state() == JobState::Failed;
             }
             if failed {
                 bail!("some jobs failed");

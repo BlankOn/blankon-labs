@@ -1,33 +1,41 @@
-//! State shared by the agent server and the admin API.
+//! State shared by the node service and the admin service.
 
 use crate::db::{Db, JobRow};
 use crate::pki::Pki;
 use anyhow::Result;
-use axum::extract::ws::Message;
-use labproto::{Event, JobState, MasterMsg};
+use labproto::{event, master_msg, Event, JobState, MasterMsg, RunJob};
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, oneshot};
+use tonic::Status;
+
+pub type ToAgent = mpsc::UnboundedSender<Result<MasterMsg, Status>>;
 
 /// One connected agent.
-pub struct Conn {
+struct Conn {
     /// Distinguishes a reconnect from the connection it replaces.
-    pub serial: u64,
-    pub tx: mpsc::UnboundedSender<Message>,
+    serial: u64,
+    tx: ToAgent,
+    /// Dropping this ends the session (the reader waits on the other end).
+    _kill: oneshot::Sender<()>,
 }
 
 pub struct App {
-    pub db: Mutex<Db>,
+    db: Mutex<Db>,
     pub pki: Pki,
     conns: Mutex<HashMap<String, Conn>>,
     /// Enrollment ids whose node is connected and waiting for an answer.
     pub enroll_waiting: Mutex<HashSet<String>>,
-    pub events: broadcast::Sender<Event>,
+    pub events: broadcast::Sender<event::Kind>,
     next_serial: Mutex<u64>,
 }
 
 pub fn log(msg: impl AsRef<str>) {
     eprintln!("{}", msg.as_ref());
+}
+
+pub fn ev(kind: event::Kind) -> Event {
+    Event { kind: kind as i32 }
 }
 
 impl App {
@@ -43,7 +51,7 @@ impl App {
         }
     }
 
-    pub fn emit(&self, e: Event) {
+    pub fn emit(&self, e: event::Kind) {
         let _ = self.events.send(e);
     }
 
@@ -55,15 +63,17 @@ impl App {
         self.conns.lock().expect("conns").contains_key(node_id)
     }
 
-    /// Registers a connection, replacing (and so closing) any older one.
-    pub fn connect(&self, node_id: &str, tx: mpsc::UnboundedSender<Message>) -> u64 {
+    /// Registers a connection, replacing (and so ending) any older one.
+    /// The returned receiver fires when the session should end.
+    pub fn connect(&self, node_id: &str, tx: ToAgent) -> (u64, oneshot::Receiver<()>) {
         let serial = {
             let mut n = self.next_serial.lock().expect("serial");
             *n += 1;
             *n
         };
-        self.conns.lock().expect("conns").insert(node_id.to_string(), Conn { serial, tx });
-        serial
+        let (kill, killed) = oneshot::channel();
+        self.conns.lock().expect("conns").insert(node_id.to_string(), Conn { serial, tx, _kill: kill });
+        (serial, killed)
     }
 
     /// Removes a connection unless a newer one already replaced it.
@@ -74,17 +84,16 @@ impl App {
         }
     }
 
-    /// Closes a node's connection, e.g. after it was removed.
+    /// Ends a node's session, e.g. after it was removed.
     pub fn kick(&self, node_id: &str) {
         if let Some(c) = self.conns.lock().expect("conns").remove(node_id) {
-            let _ = c.tx.send(Message::Close(None));
+            let _ = c.tx.send(Err(Status::permission_denied("this node was removed")));
         }
     }
 
-    pub fn send(&self, node_id: &str, msg: &MasterMsg) -> bool {
-        let text = serde_json::to_string(msg).expect("serializable");
+    pub fn send(&self, node_id: &str, msg: master_msg::Msg) -> bool {
         match self.conns.lock().expect("conns").get(node_id) {
-            Some(c) => c.tx.send(Message::Text(text.into())).is_ok(),
+            Some(c) => c.tx.send(Ok(MasterMsg { msg: Some(msg) })).is_ok(),
             None => false,
         }
     }
@@ -102,10 +111,11 @@ impl App {
             db.next_queued_job(node_id)?
         };
         if let Some(job) = next {
-            if self.send(node_id, &MasterMsg::RunJob { job_id: job.id, job: job.job.clone() }) {
+            let msg = master_msg::Msg::RunJob(RunJob { job_id: job.id, job: Some(job.job.clone()) });
+            if self.send(node_id, msg) {
                 self.db().set_job_state(job.id, JobState::Dispatched, "")?;
                 log(format!("job {} ({}) sent to {}", job.id, job.job.describe(), job.node_name));
-                self.emit(Event::JobsChanged);
+                self.emit(event::Kind::Jobs);
             }
         }
         Ok(())

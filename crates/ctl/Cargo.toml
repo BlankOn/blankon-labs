@@ -9,6 +9,5 @@ version.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 tokio.workspace = true
-futures-util.workspace = true
 labproto.workspace = true
 labclient.workspace = true

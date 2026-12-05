@@ -10,8 +10,6 @@ use rcgen::{
     BasicConstraints, CertificateParams, CertificateSigningRequestParams, DistinguishedName,
     DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose,
 };
-use rustls_pki_types::pem::PemObject;
-use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use std::path::Path;
 
 const CA_CERT: &str = "ca.pem";
@@ -23,8 +21,7 @@ pub struct Pki {
     ca_cert: rcgen::Certificate,
     ca_key: KeyPair,
     pub ca_pem: String,
-    pub ca_der: CertificateDer<'static>,
-    pub server_cert: CertificateDer<'static>,
+    pub server_pem: String,
     pub server_key_pem: String,
 }
 
@@ -86,17 +83,12 @@ pub fn load(dir: &Path) -> Result<Pki> {
     // rcgen signs with a Certificate value; rebuilding it from the stored
     // CA certificate keeps the same subject and key.
     let ca_cert = CertificateParams::from_ca_cert_pem(&ca_pem)?.self_signed(&ca_key)?;
-    let ca_der = CertificateDer::from_pem_slice(ca_pem.as_bytes())?.into_owned();
-    let server_cert = CertificateDer::from_pem_slice(read(dir, SERVER_CERT)?.as_bytes())?.into_owned();
+    let server_pem = read(dir, SERVER_CERT)?;
     let server_key_pem = read(dir, SERVER_KEY)?;
-    Ok(Pki { ca_cert, ca_key, ca_pem, ca_der, server_cert, server_key_pem })
+    Ok(Pki { ca_cert, ca_key, ca_pem, server_pem, server_key_pem })
 }
 
 impl Pki {
-    pub fn server_key(&self) -> Result<PrivateKeyDer<'static>> {
-        Ok(PrivateKeyDer::from_pem_slice(self.server_key_pem.as_bytes())?.clone_key())
-    }
-
     /// Checks that a CSR parses, without signing it.
     pub fn check_csr(csr_pem: &str) -> Result<()> {
         CertificateSigningRequestParams::from_pem(csr_pem).context("invalid certificate request")?;
@@ -127,6 +119,8 @@ pub fn node_id_from_cert(der: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustls_pki_types::pem::PemObject;
+    use rustls_pki_types::CertificateDer;
 
     #[test]
     fn signs_node_certificates_with_node_id() {

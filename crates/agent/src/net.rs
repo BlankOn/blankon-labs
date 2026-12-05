@@ -1,5 +1,6 @@
-//! The agent's side of the master connection: enrolling, then staying
-//! connected and running jobs (`labagent run`, from labagent.service).
+//! The agent's side of the master connection (gRPC `Node` service): enrolling,
+//! then staying connected and running jobs (`labagent run`, from
+//! labagent.service).
 //!
 //! The identity lives in /var/lib/labagent/identity on `@agent`, so a node
 //! keeps it across system resets and image switches.
@@ -8,17 +9,18 @@ use crate::layout::STATE_DIR;
 use crate::run::Runner;
 use crate::{facts, reset};
 use anyhow::{anyhow, bail, Context, Result};
-use futures_util::{SinkExt, StreamExt};
-use labproto::{AgentMsg, EnrollReply, EnrollRequest, Job, JobState, MasterMsg, MASTER_PORT, PROTOCOL_VERSION};
-use rustls_pki_types::pem::PemObject;
-use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+use labproto::node_client::NodeClient;
+use labproto::{
+    agent_msg, enroll_reply, job, master_msg, AgentMsg, EnrollRequest, Hello, Job, JobState, JobUpdate, MASTER_PORT,
+    PROTOCOL_VERSION,
+};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{mpsc, oneshot};
-use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::Connector;
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::UnboundedReceiverStream;
+use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity as TlsIdentity};
+use tonic::Code;
 
 fn id_dir() -> PathBuf {
     PathBuf::from(STATE_DIR).join("identity")
@@ -35,6 +37,15 @@ struct NodeConfig {
 struct PendingEnroll {
     master: String,
     request_id: String,
+}
+
+/// A job result written before a reboot, sent again on the next connection
+/// in case the master didn't get it before the network went down.
+#[derive(Serialize, Deserialize)]
+struct LastReport {
+    job_id: i64,
+    succeeded: bool,
+    message: String,
 }
 
 struct Identity {
@@ -82,35 +93,34 @@ fn write_file(name: &str, content: &str, mode: u32) -> Result<()> {
 }
 
 /// "10.0.0.1" or "master.lab" gets the default port.
-fn host_port(master: &str) -> String {
-    if master.contains(':') {
-        master.to_string()
-    } else {
-        format!("{master}:{MASTER_PORT}")
+fn split_master(master: &str) -> (String, u16) {
+    match master.rsplit_once(':') {
+        Some((h, p)) if p.parse::<u16>().is_ok() => (h.to_string(), p.parse().unwrap()),
+        _ => (master.to_string(), MASTER_PORT),
     }
 }
 
 pub fn install_crypto() {
-    // See the note in labmasterd: ring keeps the musl build simple.
+    // ring, not aws-lc-rs: it builds for the static musl agent with the host
+    // gcc. rustls deprecates it for lacking post-quantum key exchange;
+    // revisit when packaging.
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
-fn tls(ca_pem: &str, client: Option<(&str, &str)>) -> Result<Connector> {
-    let mut roots = rustls::RootCertStore::empty();
-    for c in CertificateDer::pem_slice_iter(ca_pem.as_bytes()) {
-        roots.add(c.context("CA certificate")?)?;
+async fn channel(master: &str, ca_pem: &str, client: Option<(&str, &str)>) -> Result<Channel> {
+    let (host, port) = split_master(master);
+    let mut tls = ClientTlsConfig::new().ca_certificate(Certificate::from_pem(ca_pem)).domain_name(host.clone());
+    if let Some((cert, key)) = client {
+        tls = tls.identity(TlsIdentity::from_pem(cert, key));
     }
-    let b = rustls::ClientConfig::builder().with_root_certificates(roots);
-    let cfg = match client {
-        None => b.with_no_client_auth(),
-        Some((cert, key)) => {
-            let chain = CertificateDer::pem_slice_iter(cert.as_bytes()).collect::<Result<Vec<_>, _>>()?;
-            let key = PrivateKeyDer::from_pem_slice(key.as_bytes())?;
-            b.with_client_auth_cert(chain, key)?
-        }
-    };
-    Ok(Connector::Rustls(Arc::new(cfg)))
+    let ep = Endpoint::from_shared(format!("https://{host}:{port}"))?
+        .tls_config(tls)?
+        .connect_timeout(Duration::from_secs(10))
+        .http2_keep_alive_interval(Duration::from_secs(15))
+        .keep_alive_timeout(Duration::from_secs(20))
+        .keep_alive_while_idle(true);
+    ep.connect().await.with_context(|| format!("connecting to the master at {host}:{port}"))
 }
 
 // --------------------------------------------------------------- enrollment
@@ -142,60 +152,75 @@ pub async fn enroll(master: &str, token: &str, ca_file: &str) -> Result<()> {
         .ok()
         .and_then(|s| serde_json::from_str::<PendingEnroll>(&s).ok())
         .filter(|p| p.master == master)
-        .map(|p| p.request_id);
+        .map(|p| p.request_id)
+        .unwrap_or_default();
 
-    let url = format!("wss://{}/enroll", host_port(master));
     let facts = tokio::task::spawn_blocking(facts::gather).await?;
     let mut connected_once = false;
     loop {
-        let conn = tokio_tungstenite::connect_async_tls_with_config(&url, None, false, Some(tls(&ca_pem, None)?)).await;
-        let mut ws = match conn {
-            Ok((ws, _)) => ws,
+        let ch = match channel(master, &ca_pem, None).await {
+            Ok(c) => c,
             Err(e) if connected_once => {
-                eprintln!("lost the master ({e}); retrying in 5 seconds");
+                eprintln!("{e:#}; retrying in 5 seconds");
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 continue;
             }
-            Err(e) => return Err(anyhow!(e)).with_context(|| format!("connecting to {url}")),
+            Err(e) => return Err(e),
         };
         connected_once = true;
         let req = EnrollRequest {
             token: token.into(),
             csr_pem: csr.clone(),
-            facts: facts.clone(),
+            facts: Some(facts.clone()),
             request_id: request_id.clone(),
         };
-        ws.send(Message::Text(serde_json::to_string(&req)?.into())).await?;
-        while let Some(msg) = ws.next().await {
-            let Ok(Message::Text(t)) = msg else { continue };
-            match serde_json::from_str::<EnrollReply>(&t)? {
-                EnrollReply::Pending { request_id: id, code } => {
-                    if request_id.as_deref() != Some(&id) {
-                        write_file(
-                            "pending.json",
-                            &serde_json::to_string(&PendingEnroll { master: master.into(), request_id: id.clone() })?,
-                            0o600,
-                        )?;
-                        request_id = Some(id);
-                    }
-                    println!("\nWaiting for approval. Code for the master:\n\n        {code}\n");
-                    println!("On the master: labctl approve {code} --name <name> --room <room>");
+        let mut replies = match NodeClient::new(ch).enroll(req).await {
+            Ok(r) => r.into_inner(),
+            Err(s) if matches!(s.code(), Code::PermissionDenied | Code::InvalidArgument) => {
+                bail!("enrollment refused: {}", s.message())
+            }
+            Err(s) => {
+                eprintln!("enroll: {}; retrying in 5 seconds", s.message());
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                continue;
+            }
+        };
+        loop {
+            let reply = match replies.message().await {
+                Ok(Some(r)) => r,
+                Ok(None) => break,
+                Err(s) => {
+                    eprintln!("lost the master ({}); resuming", s.message());
+                    break;
                 }
-                EnrollReply::Approved { node_id, node_name, cert_pem, ca_pem } => {
-                    write_file("cert.pem", &cert_pem, 0o644)?;
-                    write_file("ca.pem", &ca_pem, 0o644)?;
-                    let cfg = NodeConfig { master: master.into(), node_id, node_name: node_name.clone() };
+            };
+            match reply.reply {
+                Some(enroll_reply::Reply::Pending(p)) => {
+                    if request_id != p.request_id {
+                        let pending = PendingEnroll { master: master.into(), request_id: p.request_id.clone() };
+                        write_file("pending.json", &serde_json::to_string(&pending)?, 0o600)?;
+                        request_id = p.request_id;
+                    }
+                    println!("\nWaiting for approval. Code for the master:\n\n        {}\n", p.code);
+                    println!("On the master: labctl approve {} --name <name> --room <room>", p.code);
+                }
+                Some(enroll_reply::Reply::Approved(a)) => {
+                    write_file("cert.pem", &a.cert_pem, 0o644)?;
+                    write_file("ca.pem", &a.ca_pem, 0o644)?;
+                    let cfg = NodeConfig { master: master.into(), node_id: a.node_id, node_name: a.node_name.clone() };
                     write_file("node.json", &serde_json::to_string_pretty(&cfg)?, 0o644)?;
                     let _ = std::fs::remove_file(id_dir().join("pending.json"));
-                    println!("Approved: this node is {node_name}. labagent.service connects to the master.");
+                    println!("Approved: this node is {}. labagent.service connects to the master.", a.node_name);
                     return Ok(());
                 }
-                EnrollReply::Rejected { reason } => {
+                Some(enroll_reply::Reply::Rejected(r)) => {
                     let _ = std::fs::remove_file(id_dir().join("pending.json"));
-                    bail!("enrollment rejected: {reason}");
+                    bail!("enrollment rejected: {}", r.reason);
                 }
+                None => {}
             }
         }
+        tokio::time::sleep(Duration::from_secs(2)).await;
     }
 }
 
@@ -217,7 +242,7 @@ pub async fn run_forever() -> Result<()> {
             Err(e) => eprintln!("identity: {e:#}"),
             Ok(Some(id)) => match session(&id).await {
                 Ok(()) => {
-                    eprintln!("connection to the master closed");
+                    eprintln!("the master closed the connection");
                     backoff = 1;
                 }
                 Err(e) => eprintln!("master connection: {e:#}"),
@@ -228,95 +253,58 @@ pub async fn run_forever() -> Result<()> {
     }
 }
 
-/// A message for the writer task, with an optional "it has been sent" signal.
-type Outgoing = (Message, Option<oneshot::Sender<()>>);
+type Out = mpsc::UnboundedSender<AgentMsg>;
 
-#[derive(Clone)]
-struct Sender(mpsc::UnboundedSender<Outgoing>);
+fn send(out: &Out, msg: agent_msg::Msg) {
+    let _ = out.send(AgentMsg { msg: Some(msg) });
+}
 
-impl Sender {
-    fn send(&self, m: &AgentMsg) {
-        let _ = self.0.send((Message::Text(serde_json::to_string(m).expect("json").into()), None));
-    }
-    /// Sends and waits until the message is written to the socket.
-    async fn send_flushed(&self, m: &AgentMsg) {
-        let (tx, rx) = oneshot::channel();
-        if self.0.send((Message::Text(serde_json::to_string(m).expect("json").into()), Some(tx))).is_ok() {
-            let _ = tokio::time::timeout(Duration::from_secs(5), rx).await;
-        }
-    }
-    fn update(&self, job_id: i64, state: JobState, message: impl Into<String>) {
-        self.send(&AgentMsg::JobUpdate { job_id, state, message: message.into() });
-    }
+fn update(out: &Out, job_id: i64, state: JobState, message: impl Into<String>) {
+    send(out, agent_msg::Msg::JobUpdate(JobUpdate { job_id, state: state as i32, message: message.into() }));
 }
 
 async fn session(id: &Identity) -> Result<()> {
-    let url = format!("wss://{}/agent", host_port(&id.cfg.master));
-    let connector = tls(&id.ca_pem, Some((&id.cert_pem, &id.key_pem)))?;
-    let (ws, _) = tokio_tungstenite::connect_async_tls_with_config(&url, None, false, Some(connector))
-        .await
-        .with_context(|| format!("connecting to {url}"))?;
-    let (mut sink, mut stream) = ws.split();
-    let (tx, mut rx) = mpsc::unbounded_channel::<Outgoing>();
-    let writer = tokio::spawn(async move {
-        while let Some((m, done)) = rx.recv().await {
-            if sink.send(m).await.is_err() {
-                break;
-            }
-            if let Some(done) = done {
-                let _ = done.send(());
-            }
-        }
-    });
-    let out = Sender(tx);
+    let ch = channel(&id.cfg.master, &id.ca_pem, Some((&id.cert_pem, &id.key_pem))).await?;
+    let (out, rx) = mpsc::unbounded_channel();
 
+    // A result from before the last reboot goes first.
+    if let Some(r) = read("last-report.json").ok().and_then(|s| serde_json::from_str::<LastReport>(&s).ok()) {
+        let state = if r.succeeded { JobState::Succeeded } else { JobState::Failed };
+        update(&out, r.job_id, state, r.message);
+        let _ = std::fs::remove_file(id_dir().join("last-report.json"));
+    }
     let facts = tokio::task::spawn_blocking(facts::gather).await?;
-    out.send(&AgentMsg::Hello { protocol: PROTOCOL_VERSION, facts });
+    send(&out, agent_msg::Msg::Hello(Hello { protocol: PROTOCOL_VERSION, facts: Some(facts) }));
+
+    let mut inbound = match NodeClient::new(ch).session(UnboundedReceiverStream::new(rx)).await {
+        Ok(r) => r.into_inner(),
+        Err(s) => return Err(anyhow!("{} ({:?})", s.message(), s.code())),
+    };
     let mut facts_timer = tokio::time::interval(Duration::from_secs(60));
     facts_timer.tick().await;
-
-    let result = loop {
+    loop {
         tokio::select! {
             _ = facts_timer.tick() => {
                 let facts = tokio::task::spawn_blocking(facts::gather).await?;
-                out.send(&AgentMsg::Facts { facts });
+                send(&out, agent_msg::Msg::Facts(facts));
             }
-            // The master pings every 15 seconds.
-            msg = tokio::time::timeout(Duration::from_secs(60), stream.next()) => {
-                let msg = match msg {
-                    Err(_) => break Err(anyhow!("no word from the master for 60 seconds")),
-                    Ok(None) => break Ok(()),
-                    Ok(Some(Err(e))) => break Err(e.into()),
-                    Ok(Some(Ok(m))) => m,
-                };
-                match msg {
-                    Message::Text(t) => handle(&out, &t),
-                    Message::Close(_) => break Ok(()),
-                    _ => {}
-                }
+            m = inbound.message() => match m {
+                Ok(Some(m)) => handle(&out, m.msg),
+                Ok(None) => return Ok(()),
+                Err(s) => return Err(anyhow!("{} ({:?})", s.message(), s.code())),
             }
         }
-    };
-    writer.abort();
-    result
+    }
 }
 
-fn handle(out: &Sender, text: &str) {
-    match serde_json::from_str::<MasterMsg>(text) {
-        Ok(MasterMsg::Welcome { node_name, room }) => eprintln!("connected as {node_name} in room {room}"),
-        Ok(MasterMsg::RunJob { job_id, job }) => {
+fn handle(out: &Out, msg: Option<master_msg::Msg>) {
+    match msg {
+        Some(master_msg::Msg::Welcome(w)) => eprintln!("connected as {} in room {}", w.node_name, w.room),
+        Some(master_msg::Msg::RunJob(r)) => {
             let out = out.clone();
-            tokio::spawn(run_job(out, job_id, job));
+            tokio::spawn(run_job(out, r.job_id, r.job.unwrap_or_default()));
         }
-        Err(e) => {
-            // A job type this (older) agent doesn't know: fail it, keep going.
-            let v: serde_json::Value = serde_json::from_str(text).unwrap_or_default();
-            if let Some(job_id) = v.get("job_id").and_then(|j| j.as_i64()) {
-                out.update(job_id, JobState::Failed, format!("this agent can't run it: {e}"));
-            } else {
-                eprintln!("ignoring message from the master: {e}");
-            }
-        }
+        None => {}
     }
 }
 
@@ -327,33 +315,42 @@ enum After {
 }
 
 fn execute(job: &Job) -> Result<(String, After)> {
-    match job {
-        Job::ResetSystem { image } => {
-            reset::reset_system(&Runner { dry_run: false }, image, false)?;
-            Ok((format!("reset to {image}; rebooting"), After::Reboot))
+    match &job.kind {
+        Some(job::Kind::ResetSystem(r)) => {
+            reset::reset_system(&Runner { dry_run: false }, &r.image, false)?;
+            Ok((format!("reset to {}; rebooting", r.image), After::Reboot))
         }
-        Job::Reboot => Ok(("rebooting".into(), After::Reboot)),
-        Job::Poweroff => Ok(("powering off".into(), After::Poweroff)),
+        Some(job::Kind::Reboot(_)) => Ok(("rebooting".into(), After::Reboot)),
+        Some(job::Kind::Poweroff(_)) => Ok(("powering off".into(), After::Poweroff)),
+        // Sent by a newer master; this agent (from an older image) can't run it.
+        None => bail!("this agent ({}) doesn't know this job; update the node's image", env!("CARGO_PKG_VERSION")),
     }
 }
 
-async fn run_job(out: Sender, job_id: i64, job: Job) {
+async fn run_job(out: Out, job_id: i64, job: Job) {
     eprintln!("job {job_id}: {}", job.describe());
-    out.update(job_id, JobState::Running, "");
+    update(&out, job_id, JobState::Running, "");
     let result = tokio::task::spawn_blocking(move || execute(&job)).await;
     let (msg, after) = match result {
         Ok(Ok(v)) => v,
         Ok(Err(e)) => {
             eprintln!("job {job_id} failed: {e:#}");
-            out.update(job_id, JobState::Failed, format!("{e:#}"));
+            update(&out, job_id, JobState::Failed, format!("{e:#}"));
             return;
         }
         Err(e) => {
-            out.update(job_id, JobState::Failed, format!("job crashed: {e}"));
+            update(&out, job_id, JobState::Failed, format!("job crashed: {e}"));
             return;
         }
     };
-    out.send_flushed(&AgentMsg::JobUpdate { job_id, state: JobState::Succeeded, message: msg }).await;
+    // Keep the result on disk too: if it doesn't reach the master before the
+    // reboot, it goes out again on the next connection.
+    let report = LastReport { job_id, succeeded: true, message: msg.clone() };
+    if let Ok(s) = serde_json::to_string(&report) {
+        let _ = write_file("last-report.json", &s, 0o600);
+    }
+    update(&out, job_id, JobState::Succeeded, msg);
+    tokio::time::sleep(Duration::from_secs(1)).await;
     let verb = match after {
         After::Reboot => "reboot",
         After::Poweroff => "poweroff",

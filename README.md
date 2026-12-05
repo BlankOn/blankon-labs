@@ -43,9 +43,12 @@ It prints the code and waits for approval. `labagent.service` (installed by
 `adopt`) then keeps the connection. The node's identity lives on `@agent`, so it
 survives resets.
 
-Connection: WebSocket + JSON over TLS on port 7443. A private lab CA signs the
-master's certificate and one client certificate per node. Message types are in
-`crates/proto`.
+Connection: gRPC over TLS on port 7443 (`Node` service); `labctl` and the
+desktop app use gRPC on the admin socket (`Admin` service). A private lab CA
+signs the master's certificate and one client certificate per node. The
+protocol is [crates/proto/proto/lab.proto](crates/proto/proto/lab.proto),
+compiled with protox, so `protoc` isn't needed. Images don't go over gRPC:
+they go by multicast ([docs/image-transfer.md](docs/image-transfer.md)).
 
 ## labagent
 

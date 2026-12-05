@@ -1,0 +1,217 @@
+// BlankOn Labs protocol.
+//
+// Two services:
+//   Node  - agents -> master, over TLS on port 7443. Enroll needs no client
+//           certificate; Session requires the node's certificate.
+//   Admin - labctl and the desktop app -> master, on a local Unix socket.
+//
+// Images do NOT travel over gRPC: they go by multicast (udpcast) or a unicast
+// fallback, started by jobs on this channel (docs/image-transfer.md).
+//
+// Compatibility: a node reset to an older image runs an older agent. Only add
+// fields and oneof cases; never renumber. An agent that receives a job case
+// it doesn't know sees an empty `job` and reports it as failed.
+
+syntax = "proto3";
+
+package blankonlabs.v1;
+
+// ------------------------------------------------------------------ shared
+
+message Facts {
+  string hostname = 1;
+  string os = 2;
+  string kernel = 3;
+  string agent_version = 4;
+  string firmware = 5;      // "bios" or "uefi"
+  string root_subvol = 6;   // subvolume mounted as /, e.g. "@"
+  string phase = 7;         // adoption phase, e.g. "adopted"; empty if not adopted
+  repeated string images = 8;
+  repeated NetLink links = 9;
+  repeated string users = 10;  // logged in right now
+}
+
+message NetLink {
+  string name = 1;
+  string mac = 2;
+  uint32 speed_mbps = 3;  // 0 if unknown or down
+}
+
+message Job {
+  oneof kind {
+    ResetSystem reset_system = 1;
+    Reboot reboot = 2;
+    Poweroff poweroff = 3;
+  }
+}
+
+// Replace the system with a fresh copy of an image, then reboot.
+message ResetSystem { string image = 1; }
+message Reboot {}
+message Poweroff {}
+
+enum JobState {
+  JOB_STATE_UNSPECIFIED = 0;
+  JOB_STATE_QUEUED = 1;      // waiting for the node (offline or busy)
+  JOB_STATE_DISPATCHED = 2;  // sent to the node
+  JOB_STATE_RUNNING = 3;
+  JOB_STATE_SUCCEEDED = 4;
+  JOB_STATE_FAILED = 5;
+}
+
+// -------------------------------------------------------------- node side
+
+service Node {
+  // A new node asks to join. The master answers Pending (with a code to show
+  // on screen), then Approved or Rejected once an admin decides. Calling
+  // again with request_id resumes after a dropped connection.
+  rpc Enroll(EnrollRequest) returns (stream EnrollReply);
+
+  // An enrolled node stays connected. Jobs go down, results come back.
+  rpc Session(stream AgentMsg) returns (stream MasterMsg);
+}
+
+message EnrollRequest {
+  string token = 1;
+  string csr_pem = 2;  // certificate request for the node's own key
+  Facts facts = 3;
+  string request_id = 4;
+}
+
+message EnrollReply {
+  oneof reply {
+    Pending pending = 1;
+    Approved approved = 2;
+    Rejected rejected = 3;
+  }
+}
+
+message Pending {
+  string request_id = 1;
+  string code = 2;
+}
+
+message Approved {
+  string node_id = 1;
+  string node_name = 2;
+  string cert_pem = 3;
+  string ca_pem = 4;
+}
+
+message Rejected { string reason = 1; }
+
+message AgentMsg {
+  oneof msg {
+    Hello hello = 1;
+    Facts facts = 2;
+    JobUpdate job_update = 3;
+  }
+}
+
+message Hello {
+  uint32 protocol = 1;
+  Facts facts = 2;
+}
+
+message JobUpdate {
+  int64 job_id = 1;
+  JobState state = 2;
+  string message = 3;
+}
+
+message MasterMsg {
+  oneof msg {
+    Welcome welcome = 1;
+    RunJob run_job = 2;
+  }
+}
+
+message Welcome {
+  string node_name = 1;
+  string room = 2;
+}
+
+message RunJob {
+  int64 job_id = 1;
+  Job job = 2;
+}
+
+// ------------------------------------------------------------- admin side
+
+service Admin {
+  rpc ListNodes(Empty) returns (NodeList);
+  rpc RemoveNode(NodeName) returns (Empty);
+  rpc ListEnrollments(Empty) returns (EnrollmentList);
+  rpc Approve(ApproveRequest) returns (NodeInfo);
+  rpc Reject(EnrollCode) returns (Empty);
+  rpc CreateToken(TokenRequest) returns (Token);
+  rpc ListJobs(Empty) returns (JobList);
+  rpc SubmitJob(SubmitJobRequest) returns (JobList);
+  // Change notifications; clients reload what changed.
+  rpc Watch(Empty) returns (stream Event);
+}
+
+message Empty {}
+message NodeName { string name = 1; }
+message EnrollCode { string code = 1; }
+
+message NodeInfo {
+  string id = 1;
+  string name = 2;
+  string room = 3;
+  bool online = 4;
+  int64 last_seen = 5;  // unix seconds; 0 = never
+  Facts facts = 6;
+}
+message NodeList { repeated NodeInfo nodes = 1; }
+
+message EnrollmentInfo {
+  string id = 1;
+  string code = 2;
+  Facts facts = 3;
+  int64 created_at = 4;
+  bool waiting = 5;  // the node is connected, waiting for an answer
+}
+message EnrollmentList { repeated EnrollmentInfo enrollments = 1; }
+
+message ApproveRequest {
+  string code = 1;
+  string name = 2;
+  string room = 3;
+}
+
+message TokenRequest { uint32 hours = 1; }
+message Token {
+  string token = 1;
+  int64 expires_at = 2;
+  string ca_pem = 3;
+}
+
+message JobInfo {
+  int64 id = 1;
+  string node_id = 2;
+  string node_name = 3;
+  Job job = 4;
+  JobState state = 5;
+  string message = 6;
+  int64 created_at = 7;
+  int64 updated_at = 8;
+}
+message JobList { repeated JobInfo jobs = 1; }
+
+// Which nodes: names, a room, or both.
+message SubmitJobRequest {
+  repeated string nodes = 1;
+  string room = 2;
+  Job job = 3;
+}
+
+message Event {
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    KIND_NODES = 1;
+    KIND_ENROLLMENTS = 2;
+    KIND_JOBS = 3;
+  }
+  Kind kind = 1;
+}
