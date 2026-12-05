@@ -1,0 +1,77 @@
+# Debian trixie preseed for a test node: a stock install with the choices
+# required by node-setup.md §9 (btrfs root, one partition, no LVM, no LUKS).
+# @SSH_KEY@ is replaced by install.sh.
+
+d-i debian-installer/locale string en_US.UTF-8
+d-i keyboard-configuration/xkb-keymap select us
+
+d-i netcfg/choose_interface select auto
+# QEMU user networking with a fixed address. The nameserver is set explicitly:
+# QEMU forwards DNS to the host's first resolv.conf entry, which may not answer.
+d-i netcfg/disable_autoconfig boolean true
+d-i netcfg/get_ipaddress string 10.0.2.15
+d-i netcfg/get_netmask string 255.255.255.0
+d-i netcfg/get_gateway string 10.0.2.2
+d-i netcfg/get_nameservers string 1.1.1.1
+d-i netcfg/confirm_static boolean true
+d-i netcfg/get_hostname string pc-test
+d-i netcfg/get_domain string lab
+d-i netcfg/hostname string pc-test
+
+d-i mirror/country string manual
+d-i mirror/http/hostname string deb.debian.org
+d-i mirror/http/directory string /debian
+d-i mirror/http/proxy string
+
+d-i passwd/root-login boolean false
+d-i passwd/user-fullname string Lab Admin
+d-i passwd/username string labadmin
+d-i passwd/user-password password labadmin
+d-i passwd/user-password-again password labadmin
+d-i user-setup/allow-password-weak boolean true
+
+d-i clock-setup/utc boolean true
+d-i time/zone string Asia/Jakarta
+d-i clock-setup/ntp boolean false
+
+# Partitioning: ESP (UEFI only), 1 GB swap, btrfs root holding everything else.
+d-i partman-auto/disk string /dev/vda
+d-i partman-auto/method string regular
+d-i partman-auto/expert_recipe string                         \
+      labroot ::                                              \
+              538 538 1075 free                               \
+                      $iflabel{ gpt }                         \
+                      $reusemethod{ }                         \
+                      method{ efi }                           \
+                      format{ } .                             \
+              1024 1024 1024 linux-swap                       \
+                      $primary{ }                             \
+                      method{ swap } format{ } .              \
+              4000 10000 -1 btrfs                             \
+                      $primary{ }                             \
+                      method{ format } format{ }              \
+                      use_filesystem{ } filesystem{ btrfs }   \
+                      mountpoint{ / } .
+d-i partman-auto/choose_recipe select labroot
+d-i partman-basicfilesystems/no_swap boolean false
+d-i partman-partitioning/confirm_write_new_label boolean true
+d-i partman/choose_partition select finish
+d-i partman/confirm boolean true
+d-i partman/confirm_nooverwrite boolean true
+d-i partman-efi/non_efi_system boolean true
+
+d-i apt-setup/cdrom/set-first boolean false
+d-i apt-setup/non-free-firmware boolean true
+tasksel tasksel/first multiselect standard, ssh-server
+d-i pkgsel/include string sudo openssh-server
+d-i pkgsel/upgrade select none
+popularity-contest popularity-contest/participate boolean false
+
+d-i grub-installer/only_debian boolean true
+d-i grub-installer/bootdev string /dev/vda
+d-i grub-installer/force-efi-extra-removable boolean true
+
+d-i preseed/late_command string in-target sh -c 'mkdir -p /home/labadmin/.ssh && echo "@SSH_KEY@" > /home/labadmin/.ssh/authorized_keys && chown -R labadmin:labadmin /home/labadmin/.ssh && chmod 700 /home/labadmin/.ssh && echo "labadmin ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/labadmin && chmod 440 /etc/sudoers.d/labadmin'
+
+d-i finish-install/reboot_in_progress note
+d-i debian-installer/exit/poweroff boolean true

@@ -1,0 +1,62 @@
+//! The node's btrfs layout (docs/design.md §7.1).
+
+use std::path::{Path, PathBuf};
+
+/// Label every node's btrfs filesystem carries. Images mount by label, never by
+/// UUID, because an image is built on a different filesystem than the node's.
+pub const FS_LABEL: &str = "labroot";
+
+/// Root subvolume name.
+pub const ROOT: &str = "@";
+
+/// Where the agent mounts the btrfs top level (subvolid=5) to work on subvolumes.
+pub const TOP_MOUNT: &str = "/run/labagent/top";
+
+/// Agent state, on the `@agent` subvolume so it survives resets and rollbacks.
+pub const STATE_DIR: &str = "/var/lib/labagent";
+
+/// Where the agent binary lives on a node.
+pub const AGENT_BIN: &str = "/usr/local/sbin/labagent";
+
+/// A subvolume outside `@`, mounted somewhere in the running system.
+pub struct Subvol {
+    pub name: &'static str,
+    pub mountpoint: &'static str,
+    /// Existing data at `mountpoint` is copied into the subvolume on adoption.
+    pub copy_existing: bool,
+}
+
+/// Subvolumes mounted in the running system, besides `@` itself.
+pub const MOUNTED: &[Subvol] = &[
+    Subvol { name: "@home", mountpoint: "/home", copy_existing: true },
+    Subvol { name: "@log", mountpoint: "/var/log", copy_existing: true },
+    Subvol { name: "@agent", mountpoint: STATE_DIR, copy_existing: false },
+    Subvol { name: "@cache", mountpoint: "/var/cache/apt", copy_existing: true },
+    Subvol { name: "@grub", mountpoint: "/boot/grub", copy_existing: true },
+];
+
+/// Holds snapshots; never mounted in the running system.
+pub const SNAPSHOTS: &str = "@snapshots";
+pub const SNAP_DIRS: &[&str] = &["images", "pre-apt", "pre-reset"];
+
+/// Read-only snapshot taken when a stock install is adopted.
+pub const BASELINE_IMAGE: &str = "local-baseline";
+
+pub fn top() -> PathBuf {
+    PathBuf::from(TOP_MOUNT)
+}
+
+/// Path of a subvolume (or anything) relative to the top level mount.
+pub fn at_top(rel: impl AsRef<Path>) -> PathBuf {
+    top().join(rel)
+}
+
+/// `/run/labagent/top/@snapshots/images/<name>`.
+pub fn image_path(name: &str) -> PathBuf {
+    at_top(SNAPSHOTS).join("images").join(name)
+}
+
+/// Strips the leading slash from a mountpoint so it can be joined under a subvolume.
+pub fn rel(mountpoint: &str) -> &str {
+    mountpoint.trim_start_matches('/')
+}
