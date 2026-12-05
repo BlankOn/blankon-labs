@@ -30,7 +30,7 @@ wait_down() {
 	fail "VM did not go down"
 }
 reboot_vm() {
-	vm sudo systemctl reboot 2>/dev/null || true
+	timeout 20 "$HERE/ssh.sh" "$FW" sudo systemctl reboot 2>/dev/null || true
 	wait_down
 	wait_up
 }
