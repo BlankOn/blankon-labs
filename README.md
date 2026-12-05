@@ -22,6 +22,20 @@ installer, teacher accounts.
 
 ## Master (what works today)
 
+Install on the master PC:
+
+```
+make                      # as your user
+sudo make install         # labmasterd + systemd unit, labctl, labagent into /usr/local
+sudo labmasterd init --name <this PC's lab IP>
+sudo systemctl enable --now labmasterd
+sudo usermod -aG labmaster $USER   # labctl without sudo, after logging in again
+```
+
+`sudo make uninstall` removes the programs and the unit but keeps
+`/var/lib/labmaster` (the CA and database).
+
+
 ```
 labmasterd init --name 192.168.1.10 --name master.lab   # lab CA + master certificate
 labmasterd serve                                         # agents on :7443, admin socket in /run/labmaster

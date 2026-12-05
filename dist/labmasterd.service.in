@@ -1,0 +1,21 @@
+[Unit]
+Description=BlankOn Labs master
+After=network-online.target
+Wants=network-online.target
+# Created by `labmasterd init --name <address>`.
+ConditionPathExists=/var/lib/labmaster/ca.key
+
+[Service]
+ExecStart=@SBINDIR@/labmasterd serve
+Restart=on-failure
+RestartSec=3
+# Runs as root; the admin socket in /run/labmaster is open to the labmaster group.
+Group=labmaster
+UMask=0007
+StateDirectory=labmaster
+StateDirectoryMode=0700
+RuntimeDirectory=labmaster
+RuntimeDirectoryMode=0750
+
+[Install]
+WantedBy=multi-user.target
