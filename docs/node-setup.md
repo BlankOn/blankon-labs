@@ -121,8 +121,8 @@ teacher's laptop, for example) would be erased.
       rest btrfs (design §7.3);
    3. creates the btrfs filesystem labeled `labroot` and the subvolumes from
       design §7.1;
-   4. joins the **multicast session** and receives the image into
-      `@snapshots/images/`;
+   4. receives the image into `@snapshots/images/`, over multicast or a
+      chain relay (§7);
    5. creates `@` as a writable snapshot of the image, plus the home
       template;
    6. installs GRUB for the detected firmware into `@grub` and writes the
@@ -134,10 +134,10 @@ teacher's laptop, for example) would be erased.
 
 **The master starts the transfer once all approved PCs are ready to
 receive**, so a 15 GB image (about 8 GB compressed) goes over the network
-once for the whole room, not once per PC.
-At around 100 MB/s that's about 3 minutes, plus a few minutes for
-partitioning and GRUB. PCs that miss the session (crashed, joined late) fall
-back to unicast from the master.
+once for the whole room, not once per PC. At around 100 MB/s that's under
+2 minutes, plus a few minutes for partitioning and GRUB. PCs that miss the
+transfer (crashed, joined late) get it afterwards in a second, smaller chain
+or by unicast from the master.
 
 ## 7. Image transfer details
 
