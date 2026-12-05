@@ -1,12 +1,13 @@
 //! labagent: the BlankOn Labs node agent.
 //!
-//! This first version handles the local side of the node only: adopting a
-//! stock Debian install into the node layout, showing status, and resetting
-//! the system to an image. Talking to the master comes later.
+//! Adopts a stock Debian install into the node layout, resets the system to
+//! an image, and keeps a connection to the master to run its jobs.
 
 mod adopt;
+mod facts;
 mod grub;
 mod layout;
+mod net;
 mod reset;
 mod run;
 mod state;
@@ -49,6 +50,22 @@ enum Cmd {
         #[command(subcommand)]
         scope: ResetCmd,
     },
+    /// Ask the master to accept this node, and wait for an admin's approval.
+    Enroll {
+        /// Master address, e.g. 192.168.1.10 or master.lab:7443.
+        #[arg(long)]
+        master: String,
+        /// Enrollment token from `labctl token`.
+        #[arg(long)]
+        token: String,
+        /// The lab CA certificate (`labctl token --ca-out`).
+        #[arg(long)]
+        ca: String,
+    },
+    /// Stay connected to the master and run its jobs (labagent.service).
+    Run,
+    /// Print the facts reported to the master.
+    Facts,
 }
 
 #[derive(Subcommand)]
@@ -109,6 +126,20 @@ fn real_main() -> Result<()> {
             adopt::adopt(&Runner { dry_run }, &facts, !no_reboot && !dry_run)
         }
         Cmd::Status => status(),
+        Cmd::Enroll { master, token, ca } => {
+            require_root()?;
+            net::install_crypto();
+            tokio_main(net::enroll(&master, &token, &ca))
+        }
+        Cmd::Run => {
+            require_root()?;
+            net::install_crypto();
+            tokio_main(net::run_forever())
+        }
+        Cmd::Facts => {
+            println!("{}", serde_json::to_string_pretty(&facts::gather())?);
+            Ok(())
+        }
         Cmd::Reset { scope: ResetCmd::System { image, dry_run, yes, no_reboot } } => {
             require_root()?;
             if !dry_run {
@@ -120,6 +151,10 @@ fn real_main() -> Result<()> {
             reset::reset_system(&Runner { dry_run }, &image, !no_reboot && !dry_run)
         }
     }
+}
+
+fn tokio_main<F: std::future::Future<Output = Result<()>>>(f: F) -> Result<()> {
+    tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(f)
 }
 
 fn require_root() -> Result<()> {

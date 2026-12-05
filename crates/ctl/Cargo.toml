@@ -1,0 +1,14 @@
+[package]
+name = "labctl"
+description = "Command-line tool for the BlankOn Labs master"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+tokio.workspace = true
+futures-util.workspace = true
+labproto.workspace = true
+labclient.workspace = true

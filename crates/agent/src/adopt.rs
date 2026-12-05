@@ -14,6 +14,7 @@ use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
 
 const FINALIZE_UNIT: &str = "labagent-adopt-finalize.service";
+const AGENT_UNIT: &str = "labagent.service";
 const PENDING_MARKER: &str = "adopt-pending";
 const UPDATE_GRUB: &str = "/usr/sbin/update-grub";
 const MIN_FREE_PERCENT: u64 = 30;
@@ -367,8 +368,27 @@ fn configure_new_root(r: &Runner, new_root: &Path, f: &Facts) -> Result<()> {
             layout::AGENT_BIN
         ),
     )?;
+    // The agent proper. It waits until the node is enrolled.
+    r.write(
+        &new_root.join("etc/systemd/system").join(AGENT_UNIT),
+        &format!(
+            "[Unit]\n\
+             Description=BlankOn Labs agent\n\
+             Wants=network-online.target\n\
+             After=network-online.target {FINALIZE_UNIT}\n\
+             \n\
+             [Service]\n\
+             ExecStart={} run\n\
+             Restart=always\n\
+             RestartSec=5\n\
+             \n\
+             [Install]\n\
+             WantedBy=multi-user.target\n",
+            layout::AGENT_BIN
+        ),
+    )?;
     let root_arg = format!("--root={}", new_root.display());
-    r.run("systemctl", &[&root_arg, "enable", FINALIZE_UNIT])?;
+    r.run("systemctl", &[&root_arg, "enable", FINALIZE_UNIT, AGENT_UNIT])?;
 
     // The master owns updates; unattended upgrades would race it.
     r.run_ok(

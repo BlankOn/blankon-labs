@@ -9,11 +9,42 @@ everything on the node.
   app (Rust + GTK4 + libadwaita); `labctl`: CLI
 - `labagent`: root agent on each node (systemd service)
 
-Status: early. `labagent` can adopt a stock Debian install into the node
-layout and reset it, tested on BIOS and UEFI VMs. Nothing talks to a master
-yet, and the master doesn't exist yet.
+Status: early. Working and tested on BIOS and UEFI VMs:
 
-## labagent (what works today)
+- `labagent` adopts a stock Debian install into the node layout and resets it.
+- `labmasterd` + `labctl`: nodes enroll with a token and an admin's approval
+  (by on-screen code), get a per-node certificate, stay connected, and run
+  jobs from the master: reset system, reboot, power off. Jobs for an offline
+  node wait until it reconnects. Removing a node revokes it.
+
+Not yet: the GTK desktop app, users and packages jobs, image transfer, the
+installer, teacher accounts.
+
+## Master (what works today)
+
+```
+labmasterd init --name 192.168.1.10 --name master.lab   # lab CA + master certificate
+labmasterd serve                                         # agents on :7443, admin socket in /run/labmaster
+
+labctl token --ca-out lab-ca.pem       # enrollment token; copy lab-ca.pem to the node
+labctl pending                         # nodes waiting, with their codes
+labctl approve K7-4M --name pc-01 --room lab1
+labctl nodes                           # online state, root, phase, logged-in users
+labctl reset --room lab1 --wait        # every PC in the room back to its baseline
+labctl reboot pc-01 | labctl poweroff --room lab1
+labctl jobs | labctl watch | labctl remove pc-01
+```
+
+On the node, once: `labagent enroll --master 192.168.1.10 --token <token> --ca lab-ca.pem`.
+It prints the code and waits for approval. `labagent.service` (installed by
+`adopt`) then keeps the connection. The node's identity lives on `@agent`, so it
+survives resets.
+
+Connection: WebSocket + JSON over TLS on port 7443. A private lab CA signs the
+master's certificate and one client certificate per node. Message types are in
+`crates/proto`.
+
+## labagent
 
 ```
 labagent adopt --check        # does this Debian install meet the requirements?
@@ -25,10 +56,11 @@ labagent status               # layout, phase, images, parked systems
 labagent reset system         # back to the local-baseline image, then reboot
 ```
 
-Build a static binary:
+Build (the agent is a static binary so it runs on any node image):
 
 ```
-cargo build --release --target x86_64-unknown-linux-musl
+cargo build --release --target x86_64-unknown-linux-musl -p labagent
+cargo build --release -p labmasterd -p labctl
 ```
 
 Test on real Debian installs in VMs (see [test/vm/README.md](test/vm/README.md)):
@@ -37,6 +69,7 @@ Test on real Debian installs in VMs (see [test/vm/README.md](test/vm/README.md))
 test/vm/install.sh bios          # once: unattended stock Debian install
 cp test/vm/work/bios.qcow2 test/vm/work/bios-clean.qcow2
 test/vm/adopt-e2e.sh bios        # adopt, reboot, verify, reset, confirm
+test/vm/master-e2e.sh bios       # real master: enroll, approve, reset/reboot jobs, revoke
 ```
 
 Same with `uefi` (also copy `uefi-vars.fd` to `uefi-vars-clean.fd`).

@@ -1,0 +1,4 @@
+[env]
+# ring (used by rustls) compiles some C. The host gcc works for the static
+# musl agent build, so no separate musl toolchain is needed.
+CC_x86_64_unknown_linux_musl = "gcc"

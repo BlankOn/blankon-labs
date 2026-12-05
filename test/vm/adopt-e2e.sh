@@ -36,7 +36,7 @@ reboot_vm() {
 }
 
 say "build labagent"
-(cd "$REPO" && cargo build --release --target x86_64-unknown-linux-musl 2>&1 | tail -1)
+(cd "$REPO" && cargo build --release --target x86_64-unknown-linux-musl -p labagent 2>&1 | tail -1)
 
 say "start $FW VM from the clean install"
 pkill -f "^qemu-system-x86_64.*file=$FW.qcow2" || true
