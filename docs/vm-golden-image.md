@@ -124,18 +124,10 @@ pick a template username and home path convention that makes this rare.
 Deploy is the existing switch job: receive, rename-swap, reboot, boot
 assessment, with a canary node first.
 
-**Bandwidth:** the first full image might be 10 to 20 GB. Sending 15 GB to 40
-nodes one by one is 600 GB, which takes well over an hour on 1 Gbit/s from one
-master. Options:
-
-- **Multicast for full images.** The send stream is the same bytes for every
-  node, so it can go out once with `udp-sender`/`udp-receiver` (udpcast, the
-  tool Clonezilla uses) and every node pipes it into `btrfs receive`.
-- **Incremental updates are small.** A teacher installing three packages
-  produces a stream of a few hundred MB, so plain unicast is fine for those.
-- Pre-stage: send in the background during class (nodes keep running) and
-  only do the rename-swap and reboot when the teacher clicks "Switch now" or
-  at a scheduled time.
+**Transfer:** a full image goes to a whole room in a few minutes with a
+chain relay or multicast, updates are incremental, and images can be
+pre-staged in the background so the switch itself takes under a minute.
+Details in [image-transfer.md](image-transfer.md).
 
 ## 4. Hardware differences: VM vs. real machines
 

@@ -132,23 +132,20 @@ teacher's laptop, for example) would be erased.
       second enrollment step);
    8. reports done and reboots.
 
-**The master starts the multicast once all approved PCs are ready to
-receive**, so a 15 GB image goes over the network once for the whole room.
+**The master starts the transfer once all approved PCs are ready to
+receive**, so a 15 GB image (about 8 GB compressed) goes over the network
+once for the whole room, not once per PC.
 At around 100 MB/s that's about 3 minutes, plus a few minutes for
 partitioning and GRUB. PCs that miss the session (crashed, joined late) fall
 back to unicast from the master.
 
 ## 7. Image transfer details
 
-- **Multicast:** `udp-sender` on the master, `udp-receiver` on the nodes,
-  piped into `btrfs receive`. This is the same tool Clonezilla uses, and it
-  handles lost packets and slow receivers.
-- **Unicast fallback:** the same send stream over HTTP or gRPC from the
-  master, for late PCs, single reinstalls, and networks where multicast
-  doesn't work.
-- **Verification:** the master publishes a checksum of the send stream, and
-  the installer refuses to continue if it doesn't match. `btrfs receive`
-  also fails on a corrupted stream.
+The bulk installer uses **multicast** when the network supports it, and the
+**chain relay** otherwise. Either way the room gets the image in a few
+minutes. The master publishes a checksum of the stream and the installer
+refuses to continue if it doesn't match. See
+[image-transfer.md](image-transfer.md).
 
 ## 8. First boot
 

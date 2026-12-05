@@ -50,5 +50,7 @@ Same with `uefi` (also copy `uefi-vars.fd` to `uefi-vars-clean.fd`).
   as nodes
 - [docs/adopt-walkthrough.md](docs/adopt-walkthrough.md): step-by-step
   example of turning a stock Debian install into a node
+- [docs/image-transfer.md](docs/image-transfer.md): sending images to a
+  room fast (compression, chain relay, multicast, pre-staging)
 - [docs/master-app.md](docs/master-app.md): the master desktop app (Rust +
   GTK4 + libadwaita), VM display, and snapshots
