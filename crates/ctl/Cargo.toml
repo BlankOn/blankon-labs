@@ -11,3 +11,4 @@ clap.workspace = true
 tokio.workspace = true
 labproto.workspace = true
 labclient.workspace = true
+libc = "0.2"

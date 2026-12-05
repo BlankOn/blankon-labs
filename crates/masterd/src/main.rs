@@ -72,7 +72,7 @@ async fn real_main() -> Result<()> {
 async fn serve(data_dir: PathBuf, listen: std::net::SocketAddr, socket: PathBuf) -> Result<()> {
     let pki = pki::load(&data_dir)?;
     let db = db::Db::open(&data_dir.join("master.db"))?;
-    let app = Arc::new(app::App::new(db, pki));
+    let app = Arc::new(app::App::new(db, pki, listen.port()));
 
     if let Some(dir) = socket.parent() {
         std::fs::create_dir_all(dir)?;

@@ -93,9 +93,17 @@ fn write_file(name: &str, content: &str, mode: u32) -> Result<()> {
 }
 
 /// "10.0.0.1" or "master.lab" gets the default port.
+/// "[fd00::1]:7543" and bare IPv6 addresses work too.
 fn split_master(master: &str) -> (String, u16) {
+    if let Some(rest) = master.strip_prefix('[') {
+        if let Some((h, tail)) = rest.split_once(']') {
+            let port = tail.strip_prefix(':').and_then(|p| p.parse().ok()).unwrap_or(MASTER_PORT);
+            return (h.to_string(), port);
+        }
+    }
     match master.rsplit_once(':') {
-        Some((h, p)) if p.parse::<u16>().is_ok() => (h.to_string(), p.parse().unwrap()),
+        // More than one colon without brackets: a bare IPv6 address.
+        Some((h, p)) if !h.contains(':') && p.parse::<u16>().is_ok() => (h.to_string(), p.parse().unwrap()),
         _ => (master.to_string(), MASTER_PORT),
     }
 }
@@ -114,7 +122,8 @@ async fn channel(master: &str, ca_pem: &str, client: Option<(&str, &str)>) -> Re
     if let Some((cert, key)) = client {
         tls = tls.identity(TlsIdentity::from_pem(cert, key));
     }
-    let ep = Endpoint::from_shared(format!("https://{host}:{port}"))?
+    let url_host = if host.contains(':') { format!("[{host}]") } else { host.clone() };
+    let ep = Endpoint::from_shared(format!("https://{url_host}:{port}"))?
         .tls_config(tls)?
         .connect_timeout(Duration::from_secs(10))
         .http2_keep_alive_interval(Duration::from_secs(15))
@@ -125,14 +134,19 @@ async fn channel(master: &str, ca_pem: &str, client: Option<(&str, &str)>) -> Re
 
 // --------------------------------------------------------------- enrollment
 
-pub async fn enroll(master: &str, token: &str, ca_file: &str) -> Result<()> {
+pub async fn enroll(master: &str, token: &str, ca_file: &str, force: bool) -> Result<()> {
     if let Some(id) = Identity::load()? {
-        bail!(
-            "already enrolled as {} with {}; remove {} to enroll again",
-            id.cfg.node_name,
-            id.cfg.master,
-            id_dir().display()
-        );
+        if !force {
+            bail!(
+                "already enrolled as {} with {}; use --force to replace that identity (e.g. after it was removed on the master)",
+                id.cfg.node_name,
+                id.cfg.master
+            );
+        }
+        // Keep the old identity aside instead of deleting it.
+        let old = PathBuf::from(STATE_DIR).join(format!("identity.old-{}", crate::adopt::now()));
+        std::fs::rename(id_dir(), &old)?;
+        eprintln!("moved the old identity ({}) to {}", id.cfg.node_name, old.display());
     }
     let ca_pem = std::fs::read_to_string(ca_file).with_context(|| format!("reading {ca_file}"))?;
     std::fs::create_dir_all(id_dir())?;
@@ -357,4 +371,17 @@ async fn run_job(out: Out, job_id: i64, job: Job) {
     };
     eprintln!("job {job_id}: {verb}");
     let _ = tokio::process::Command::new("systemctl").arg(verb).status().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_master;
+
+    #[test]
+    fn master_addresses() {
+        assert_eq!(split_master("10.0.0.1"), ("10.0.0.1".into(), 7443));
+        assert_eq!(split_master("master.lab:7543"), ("master.lab".into(), 7543));
+        assert_eq!(split_master("[fd00::1]:7543"), ("fd00::1".into(), 7543));
+        assert_eq!(split_master("fd00::1"), ("fd00::1".into(), 7443));
+    }
 }

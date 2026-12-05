@@ -61,6 +61,9 @@ enum Cmd {
         /// The lab CA certificate (`labctl token --ca-out`).
         #[arg(long)]
         ca: String,
+        /// Replace an existing identity, e.g. after the node was removed on the master.
+        #[arg(long)]
+        force: bool,
     },
     /// Stay connected to the master and run its jobs (labagent.service).
     Run,
@@ -126,10 +129,10 @@ fn real_main() -> Result<()> {
             adopt::adopt(&Runner { dry_run }, &facts, !no_reboot && !dry_run)
         }
         Cmd::Status => status(),
-        Cmd::Enroll { master, token, ca } => {
+        Cmd::Enroll { master, token, ca, force } => {
             require_root()?;
             net::install_crypto();
-            tokio_main(net::enroll(&master, &token, &ca))
+            tokio_main(net::enroll(&master, &token, &ca, force))
         }
         Cmd::Run => {
             require_root()?;

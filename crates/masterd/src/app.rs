@@ -23,6 +23,8 @@ struct Conn {
 pub struct App {
     db: Mutex<Db>,
     pub pki: Pki,
+    /// Port nodes connect to, for enrollment instructions.
+    pub port: u16,
     conns: Mutex<HashMap<String, Conn>>,
     /// Enrollment ids whose node is connected and waiting for an answer.
     pub enroll_waiting: Mutex<HashSet<String>>,
@@ -39,11 +41,12 @@ pub fn ev(kind: event::Kind) -> Event {
 }
 
 impl App {
-    pub fn new(db: Db, pki: Pki) -> App {
+    pub fn new(db: Db, pki: Pki, port: u16) -> App {
         let (events, _) = broadcast::channel(64);
         App {
             db: Mutex::new(db),
             pki,
+            port,
             conns: Mutex::new(HashMap::new()),
             enroll_waiting: Mutex::new(HashSet::new()),
             events,

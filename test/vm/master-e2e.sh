@@ -16,6 +16,8 @@ PORT=2222
 [ "$FW" = uefi ] && PORT=2223
 
 M=$WORK/master-$FW
+# Not 7443, so the test runs next to an installed master.
+MPORT=7743
 export LABMASTER_SOCKET=$M/labmaster.sock
 
 say() { printf '\n\033[1m### %s\033[0m\n' "$*"; }
@@ -73,7 +75,7 @@ say "build"
 say "start a master (agents reach it from the VM as 10.0.2.2)"
 rm -rf "$M" && mkdir -p "$M"
 "$MASTERD" --data-dir "$M" init --name 10.0.2.2 --name localhost
-"$MASTERD" --data-dir "$M" serve --listen 127.0.0.1:7443 --socket "$LABMASTER_SOCKET" >"$M/master.log" 2>&1 &
+"$MASTERD" --data-dir "$M" serve --listen 127.0.0.1:$MPORT --socket "$LABMASTER_SOCKET" >"$M/master.log" 2>&1 &
 MASTER_PID=$!
 eventually "master answers on its admin socket" 10 "$LABCTL" nodes
 
@@ -104,13 +106,13 @@ say "enroll"
 TOKEN=$(awk '/^Token:/ { print $2 }' "$M/token.txt")
 scp -q -i "$WORK/id_ed25519" -P "$PORT" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
 	"$M/ca-for-node.pem" labadmin@127.0.0.1:/tmp/lab-ca.pem
-WRONG=$(vm "sudo labagent enroll --master 10.0.2.2 --token wrong --ca /tmp/lab-ca.pem" 2>&1 || true)
+WRONG=$(vm "sudo labagent enroll --master 10.0.2.2:$MPORT --token wrong --ca /tmp/lab-ca.pem" 2>&1 || true)
 if grep -q 'invalid or expired token' <<<"$WRONG"; then
 	pass "a wrong token is refused"
 else
 	fail "a wrong token is refused"
 fi
-vm "sudo setsid nohup labagent enroll --master 10.0.2.2 --token $TOKEN --ca /tmp/lab-ca.pem </dev/null >/tmp/enroll.log 2>&1 &"
+vm "sudo setsid nohup labagent enroll --master 10.0.2.2:$MPORT --token $TOKEN --ca /tmp/lab-ca.pem </dev/null >/tmp/enroll.log 2>&1 &"
 eventually "the node waits for approval with a code" 20 sh -c '"$0" pending | grep -q "^[A-Z0-9][A-Z0-9]-"' "$LABCTL"
 "$LABCTL" pending
 CODE=$("$LABCTL" pending | awk 'NR == 1 { print $1 }')

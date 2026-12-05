@@ -1,0 +1,564 @@
+//! The main window.
+//!
+//! The app connects to labmasterd's admin socket, loads nodes, enrollments
+//! and jobs, and reloads whenever the master says something changed. Rows are
+//! updated in place when the set of computers stays the same, so open menus
+//! aren't closed by every update.
+
+use crate::fmt;
+use crate::rt::{run, spawn};
+use adw::prelude::*;
+use anyhow::{anyhow, Result};
+use gtk::{gio, glib};
+use labclient::Client;
+use labproto::{EnrollmentInfo, JobInfo, JobState, NodeInfo};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::time::Duration;
+
+#[derive(Default)]
+pub struct Data {
+    pub nodes: Vec<NodeInfo>,
+    pub enrollments: Vec<EnrollmentInfo>,
+    pub jobs: Vec<JobInfo>,
+}
+
+impl Data {
+    pub fn node(&self, name: &str) -> Option<&NodeInfo> {
+        self.nodes.iter().find(|n| n.name == name)
+    }
+    pub fn room(&self, room: &str) -> Vec<&NodeInfo> {
+        self.nodes.iter().filter(|n| n.room == room).collect()
+    }
+    pub fn rooms(&self) -> Vec<String> {
+        let mut r: Vec<String> = self.nodes.iter().map(|n| n.room.clone()).collect();
+        r.sort();
+        r.dedup();
+        r
+    }
+    /// The newest unfinished job of a node.
+    fn active_job(&self, node_id: &str) -> Option<&JobInfo> {
+        self.jobs.iter().find(|j| j.node_id == node_id && !j.state().is_done())
+    }
+}
+
+struct NodeRow {
+    row: adw::ActionRow,
+    dot: gtk::Box,
+    activity: gtk::Label,
+}
+
+#[derive(Default)]
+struct State {
+    client: Option<Client>,
+    data: Data,
+    /// What the computers page was built from (None: not built yet); it is
+    /// rebuilt only when this changes.
+    shape: Option<Vec<String>>,
+    rows: HashMap<String, NodeRow>,
+    groups: HashMap<String, adw::PreferencesGroup>,
+    /// Room typed in the last approval, offered again for the next one.
+    pub last_room: String,
+}
+
+pub struct Ui {
+    pub window: adw::ApplicationWindow,
+    toasts: adw::ToastOverlay,
+    main: gtk::Stack,
+    offline: adw::StatusPage,
+    computers_page: adw::ViewStackPage,
+    computers: gtk::Box,
+    jobs: gtk::Box,
+    add_button: gtk::Button,
+    state: RefCell<State>,
+}
+
+/// `LABMASTER_DEBUG=1` logs connection events and reloads to stderr.
+pub fn debug(msg: impl AsRef<str>) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var_os("LABMASTER_DEBUG").is_some()) {
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        eprintln!("[{}.{:03}] {}", t.as_secs() % 100_000, t.subsec_millis(), msg.as_ref());
+    }
+}
+
+pub fn build(app: &adw::Application) -> Rc<Ui> {
+    let stack = adw::ViewStack::new();
+
+    let computers = gtk::Box::new(gtk::Orientation::Vertical, 24);
+    let computers_page = stack.add_titled_with_icon(&page(&computers), Some("computers"), "Computers", "computer-symbolic");
+    let jobs = gtk::Box::new(gtk::Orientation::Vertical, 24);
+    stack.add_titled_with_icon(&page(&jobs), Some("jobs"), "Jobs", "view-list-symbolic");
+
+    let switcher = adw::ViewSwitcher::builder().stack(&stack).policy(adw::ViewSwitcherPolicy::Wide).build();
+    let header = adw::HeaderBar::builder().title_widget(&switcher).build();
+    let add_button = gtk::Button::builder()
+        .icon_name("list-add-symbolic")
+        .tooltip_text("Add a Computer")
+        .action_name("win.add-computer")
+        .build();
+    header.pack_start(&add_button);
+    let menu = gio::Menu::new();
+    menu.append(Some("_Refresh"), Some("win.refresh"));
+    menu.append(Some("_About BlankOn Labs"), Some("app.about"));
+    header.pack_end(
+        &gtk::MenuButton::builder()
+            .icon_name("open-menu-symbolic")
+            .menu_model(&menu)
+            .primary(true)
+            .tooltip_text("Main Menu")
+            .build(),
+    );
+
+    let connecting = adw::StatusPage::builder()
+        .title("Connecting to the Master…")
+        .child(&adw::Spinner::builder().width_request(32).height_request(32).build())
+        .build();
+    let offline = adw::StatusPage::builder()
+        .icon_name("network-offline-symbolic")
+        .title("Can’t Reach the Master")
+        .build();
+
+    let main = gtk::Stack::new();
+    main.add_named(&connecting, Some("connecting"));
+    main.add_named(&offline, Some("offline"));
+    main.add_named(&stack, Some("ready"));
+    main.set_visible_child_name("connecting");
+    // The page switcher only makes sense once connected.
+    switcher.set_visible(false);
+    main.connect_visible_child_name_notify(glib::clone!(
+        #[weak]
+        switcher,
+        move |m| switcher.set_visible(m.visible_child_name().as_deref() == Some("ready"))
+    ));
+
+    let toolbar = adw::ToolbarView::new();
+    toolbar.add_top_bar(&header);
+    toolbar.set_content(Some(&main));
+    let toasts = adw::ToastOverlay::new();
+    toasts.set_child(Some(&toolbar));
+
+    let window = adw::ApplicationWindow::builder()
+        .application(app)
+        .title("BlankOn Labs")
+        .default_width(920)
+        .default_height(720)
+        .width_request(360)
+        .height_request(400)
+        .content(&toasts)
+        .build();
+
+    // Narrow windows: tab icons above their labels.
+    let narrow = adw::Breakpoint::new(adw::BreakpointCondition::parse("max-width: 520sp").expect("valid condition"));
+    narrow.add_setter(&switcher, "policy", Some(&adw::ViewSwitcherPolicy::Narrow.to_value()));
+    window.add_breakpoint(narrow);
+
+    let ui = Rc::new(Ui {
+        window,
+        toasts,
+        main,
+        offline,
+        computers_page,
+        computers,
+        jobs,
+        add_button,
+        state: RefCell::new(State::default()),
+    });
+    crate::actions::install(&ui);
+    connect_loop(ui.clone());
+    // Keeps "last seen 5 min ago" current.
+    let weak = Rc::downgrade(&ui);
+    glib::timeout_add_seconds_local(20, move || match weak.upgrade() {
+        Some(ui) => {
+            ui.render();
+            glib::ControlFlow::Continue
+        }
+        None => glib::ControlFlow::Break,
+    });
+    ui
+}
+
+/// A scrollable, width-limited page whose content is `inner`.
+fn page(inner: &gtk::Box) -> gtk::ScrolledWindow {
+    inner.set_margin_top(24);
+    inner.set_margin_bottom(24);
+    inner.set_margin_start(12);
+    inner.set_margin_end(12);
+    let clamp = adw::Clamp::builder().maximum_size(860).child(inner).build();
+    gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).child(&clamp).build()
+}
+
+fn clear(b: &gtk::Box) {
+    while let Some(c) = b.first_child() {
+        b.remove(&c);
+    }
+}
+
+// ------------------------------------------------------------- connection
+
+fn connect_loop(ui: Rc<Ui>) {
+    glib::spawn_future_local(async move {
+        loop {
+            let socket = labclient::default_socket();
+            let shown = socket.display().to_string();
+            match run(async move { Client::connect(socket).await }).await {
+                Ok(client) => {
+                    ui.state.borrow_mut().client = Some(client.clone());
+                    let lost = session(&ui, client).await;
+                    ui.state.borrow_mut().client = None;
+                    ui.show_offline(&lost, &shown);
+                }
+                Err(e) => ui.show_offline(&e, &shown),
+            }
+            glib::timeout_future_seconds(3).await;
+        }
+    });
+}
+
+/// Loads everything and follows changes until the connection breaks.
+async fn session(ui: &Rc<Ui>, client: Client) -> anyhow::Error {
+    let (tx, rx) = async_channel::unbounded::<Result<()>>();
+    let task = spawn(async move {
+        let end = match client.watch().await {
+            Ok(mut stream) => loop {
+                match stream.message().await {
+                    Ok(Some(_)) => {
+                        if tx.send(Ok(())).await.is_err() {
+                            return;
+                        }
+                    }
+                    Ok(None) => break anyhow!("the master closed the connection"),
+                    Err(e) => break anyhow!("{}", e.message()),
+                }
+            },
+            Err(e) => e,
+        };
+        let _ = tx.send(Err(end)).await;
+    });
+
+    let err = loop {
+        if let Err(e) = ui.reload().await {
+            break e;
+        }
+        ui.main.set_visible_child_name("ready");
+        // Wait for a change, then let a burst of them settle.
+        match rx.recv().await {
+            Ok(Ok(())) => debug("change from the master"),
+            Ok(Err(e)) => break e,
+            Err(_) => break anyhow!("lost the master"),
+        }
+        glib::timeout_future(Duration::from_millis(150)).await;
+        while let Ok(m) = rx.try_recv() {
+            if let Err(e) = m {
+                task.abort();
+                return e;
+            }
+        }
+    };
+    task.abort();
+    err
+}
+
+impl Ui {
+    pub fn client(&self) -> Result<Client> {
+        self.state.borrow().client.clone().ok_or_else(|| anyhow!("not connected to the master"))
+    }
+
+    pub fn data<R>(&self, f: impl FnOnce(&Data) -> R) -> R {
+        f(&self.state.borrow().data)
+    }
+
+    pub fn last_room(&self) -> String {
+        self.state.borrow().last_room.clone()
+    }
+
+    pub fn set_last_room(&self, room: &str) {
+        self.state.borrow_mut().last_room = room.to_string();
+    }
+
+    pub fn toast(&self, text: impl AsRef<str>) {
+        let t = adw::Toast::builder().title(text.as_ref()).use_markup(false).timeout(4).build();
+        self.toasts.add_toast(t);
+    }
+
+    pub fn error(&self, what: &str, e: &anyhow::Error) {
+        self.toast(format!("{what}: {e:#}"));
+    }
+
+    pub async fn reload(&self) -> Result<()> {
+        let c = self.client()?;
+        let (nodes, enrollments, jobs) =
+            run(async move { Ok((c.nodes().await?, c.enrollments().await?, c.jobs().await?)) }).await?;
+        debug(format!("reloaded: {} nodes, {} waiting, {} jobs", nodes.len(), enrollments.len(), jobs.len()));
+        self.state.borrow_mut().data = Data { nodes, enrollments, jobs };
+        self.render();
+        Ok(())
+    }
+
+    fn show_offline(&self, e: &anyhow::Error, socket: &str) {
+        // Match on the error kind: messages are translated.
+        use std::io::ErrorKind;
+        let kind = e.chain().find_map(|c| c.downcast_ref::<std::io::Error>()).map(|io| io.kind());
+        let hint = match kind {
+            Some(ErrorKind::PermissionDenied) => {
+                "Your account may not use the master yet. Run\n<tt>sudo usermod -aG labmaster $USER</tt>\nthen log out and in again.".to_string()
+            }
+            Some(ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {
+                "The master service isn’t running. Start it with\n<tt>sudo systemctl enable --now labmasterd</tt>".to_string()
+            }
+            _ => glib::markup_escape_text(&format!("{e:#}")).to_string(),
+        };
+        self.offline.set_description(Some(&format!(
+            "{hint}\n\n<small>{}</small>\nTrying again every few seconds.",
+            glib::markup_escape_text(socket)
+        )));
+        self.main.set_visible_child_name("offline");
+        self.add_button.set_sensitive(false);
+    }
+
+    pub fn render(&self) {
+        if self.state.borrow().client.is_none() {
+            return;
+        }
+        self.add_button.set_sensitive(true);
+        self.render_computers();
+        self.render_jobs();
+    }
+
+    // ------------------------------------------------------ computers page
+
+    fn render_computers(&self) {
+        let shape = {
+            let st = self.state.borrow();
+            let mut shape: Vec<String> =
+                st.data.enrollments.iter().map(|e| format!("e:{}:{}", e.code, e.waiting)).collect();
+            shape.extend(st.data.nodes.iter().map(|n| format!("n:{}:{}", n.room, n.name)));
+            shape
+        };
+        let pending = self.state.borrow().data.enrollments.len();
+        self.computers_page.set_needs_attention(pending > 0);
+        self.computers_page.set_badge_number(pending as u32);
+        if self.state.borrow().shape.as_ref() != Some(&shape) {
+            self.rebuild_computers();
+            self.state.borrow_mut().shape = Some(shape);
+        }
+        self.update_rows();
+    }
+
+    fn rebuild_computers(&self) {
+        debug("rebuilding the computers page");
+        clear(&self.computers);
+        let mut st = self.state.borrow_mut();
+        st.rows.clear();
+        st.groups.clear();
+
+        if !st.data.enrollments.is_empty() {
+            self.computers.append(&pending_group(&st.data.enrollments));
+        }
+        if st.data.nodes.is_empty() && st.data.enrollments.is_empty() {
+            let add = gtk::Button::builder()
+                .label("Add a Computer")
+                .action_name("win.add-computer")
+                .halign(gtk::Align::Center)
+                .css_classes(["pill", "suggested-action"])
+                .build();
+            self.computers.append(
+                &adw::StatusPage::builder()
+                    .icon_name("computer-symbolic")
+                    .title("No Computers Yet")
+                    .description("Lab computers you add show up here, grouped by room.")
+                    .child(&add)
+                    .vexpand(true)
+                    .build(),
+            );
+            return;
+        }
+
+        for room in st.data.rooms() {
+            let group = adw::PreferencesGroup::builder().title(&room).build();
+            group.set_header_suffix(Some(&room_menu(&room)));
+            let names: Vec<String> = st.data.room(&room).iter().map(|n| n.name.clone()).collect();
+            for name in names {
+                let (row, widgets) = node_row(&name);
+                group.add(&row);
+                st.rows.insert(name, widgets);
+            }
+            self.computers.append(&group);
+            st.groups.insert(room, group);
+        }
+    }
+
+    /// Updates texts and states without rebuilding.
+    fn update_rows(&self) {
+        let st = self.state.borrow();
+        for n in &st.data.nodes {
+            let Some(w) = st.rows.get(&n.name) else { continue };
+            w.row.set_subtitle(&fmt::node_subtitle(n));
+            w.row.set_tooltip_text(Some(&fmt::node_details(n)));
+            w.dot.set_css_classes(if n.online { &["status-dot", "online"] } else { &["status-dot"] });
+            w.dot.set_tooltip_text(Some(if n.online { "Online" } else { "Offline" }));
+            match st.data.active_job(&n.id) {
+                Some(j) => {
+                    w.activity.set_label(&fmt::job_activity(j.job.as_ref(), j.state()));
+                    w.activity.set_visible(true);
+                }
+                None => w.activity.set_visible(false),
+            }
+        }
+        for (room, group) in &st.groups {
+            let nodes = st.data.room(room);
+            let online = nodes.iter().filter(|n| n.online).count();
+            let in_use = nodes.iter().filter(|n| n.online && n.facts.as_ref().is_some_and(|f| !f.users.is_empty())).count();
+            let mut d = format!("{online} of {} online", nodes.len());
+            if in_use > 0 {
+                d += &format!(" · {in_use} in use");
+            }
+            group.set_description(Some(&d));
+        }
+    }
+
+    // ----------------------------------------------------------- jobs page
+
+    fn render_jobs(&self) {
+        clear(&self.jobs);
+        let st = self.state.borrow();
+        if st.data.jobs.is_empty() {
+            self.jobs.append(
+                &adw::StatusPage::builder()
+                    .icon_name("view-list-symbolic")
+                    .title("No Jobs Yet")
+                    .description("Resets, reboots and other actions you send to computers show up here.")
+                    .vexpand(true)
+                    .build(),
+            );
+            return;
+        }
+        let group = adw::PreferencesGroup::builder()
+            .title("Recent Jobs")
+            .description("Jobs for an offline computer wait until it comes back.")
+            .build();
+        for j in st.data.jobs.iter().take(150) {
+            let state = j.state();
+            let mut subtitle = format!("{} · {}", fmt::state_title(state), fmt::ago(j.updated_at));
+            if !j.message.is_empty() {
+                subtitle += &format!(" · {}", j.message);
+            }
+            let row = adw::ActionRow::builder()
+                .title(format!("{} — {}", j.node_name, fmt::job_title(j.job.as_ref())))
+                .subtitle(subtitle)
+                .subtitle_lines(2)
+                .use_markup(false)
+                .build();
+            row.add_prefix(&state_icon(state));
+            group.add(&row);
+        }
+        self.jobs.append(&group);
+    }
+}
+
+fn state_icon(state: JobState) -> gtk::Widget {
+    let (icon, class, tip) = match state {
+        JobState::Running | JobState::Dispatched => {
+            let s = adw::Spinner::new();
+            s.set_tooltip_text(Some(fmt::state_title(state)));
+            return s.upcast();
+        }
+        JobState::Queued => ("alarm-symbolic", "dim-label", "Waiting for the computer"),
+        JobState::Succeeded => ("object-select-symbolic", "success", "Done"),
+        JobState::Failed => ("dialog-error-symbolic", "error", "Failed"),
+        JobState::Unspecified => ("dialog-question-symbolic", "dim-label", "Unknown"),
+    };
+    gtk::Image::builder().icon_name(icon).css_classes([class]).tooltip_text(tip).build().upcast()
+}
+
+fn pending_group(enrollments: &[EnrollmentInfo]) -> adw::PreferencesGroup {
+    let group = adw::PreferencesGroup::builder()
+        .title("Waiting for Approval")
+        .description("Approve a computer only if its screen shows the same code.")
+        .build();
+    for e in enrollments {
+        let f = e.facts.clone().unwrap_or_default();
+        let mac = f.links.first().map(|l| l.mac.clone()).unwrap_or_default();
+        let mut subtitle = [f.hostname.as_str(), mac.as_str()]
+            .iter()
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" · ");
+        if !e.waiting {
+            subtitle += " · not connected now";
+        }
+        let row = adw::ActionRow::builder().title(&e.code).subtitle(subtitle).use_markup(false).build();
+        row.add_css_class("enroll-row");
+        row.add_prefix(&gtk::Image::builder().icon_name("computer-symbolic").build());
+        let reject = gtk::Button::builder()
+            .label("Reject")
+            .valign(gtk::Align::Center)
+            .css_classes(["flat"])
+            .action_name("win.reject")
+            .action_target(&e.code.to_variant())
+            .build();
+        let approve = gtk::Button::builder()
+            .label("Approve…")
+            .valign(gtk::Align::Center)
+            .css_classes(["suggested-action"])
+            .action_name("win.approve")
+            .action_target(&e.code.to_variant())
+            .build();
+        row.add_suffix(&reject);
+        row.add_suffix(&approve);
+        group.add(&row);
+    }
+    group
+}
+
+fn item(label: &str, action: &str, target: &str) -> gio::MenuItem {
+    let i = gio::MenuItem::new(Some(label), None);
+    i.set_action_and_target_value(Some(action), Some(&target.to_variant()));
+    i
+}
+
+fn room_menu(room: &str) -> gtk::MenuButton {
+    let menu = gio::Menu::new();
+    let main = gio::Menu::new();
+    main.append_item(&item("_Reset All…", "win.room-reset", room));
+    main.append_item(&item("Re_boot All…", "win.room-reboot", room));
+    main.append_item(&item("_Power Off All…", "win.room-poweroff", room));
+    menu.append_section(None, &main);
+    gtk::MenuButton::builder()
+        .icon_name("view-more-symbolic")
+        .menu_model(&menu)
+        .valign(gtk::Align::Center)
+        .css_classes(["flat"])
+        .tooltip_text(format!("Actions for all computers in {room}"))
+        .build()
+}
+
+fn node_row(name: &str) -> (adw::ActionRow, NodeRow) {
+    let row = adw::ActionRow::builder().title(name).use_markup(false).build();
+    let dot = gtk::Box::builder().valign(gtk::Align::Center).css_classes(["status-dot"]).build();
+    row.add_prefix(&dot);
+    let activity = gtk::Label::builder().css_classes(["activity"]).visible(false).build();
+    row.add_suffix(&activity);
+
+    let menu = gio::Menu::new();
+    let main = gio::Menu::new();
+    main.append_item(&item("_Reset…", "win.node-reset", name));
+    main.append_item(&item("Re_boot", "win.node-reboot", name));
+    main.append_item(&item("_Power Off…", "win.node-poweroff", name));
+    menu.append_section(None, &main);
+    let danger = gio::Menu::new();
+    danger.append_item(&item("Re_move…", "win.node-remove", name));
+    menu.append_section(None, &danger);
+    row.add_suffix(
+        &gtk::MenuButton::builder()
+            .icon_name("view-more-symbolic")
+            .menu_model(&menu)
+            .valign(gtk::Align::Center)
+            .css_classes(["flat"])
+            .tooltip_text(format!("Actions for {name}"))
+            .build(),
+    );
+    (row.clone(), NodeRow { row, dot, activity })
+}

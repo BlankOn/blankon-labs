@@ -17,7 +17,12 @@ Status: early. Working and tested on BIOS and UEFI VMs:
   jobs from the master: reset system, reboot, power off. Jobs for an offline
   node wait until it reconnects. Removing a node revokes it.
 
-Not yet: the GTK desktop app, users and packages jobs, image transfer, the
+- `labmaster`, the desktop app (GTK4 + libadwaita): computers grouped by
+  room with live status and who's logged in, approving new computers by code,
+  adding a computer, reset / reboot / power off for one computer or a whole
+  room, removing a computer, and a jobs list.
+
+Not yet: users and packages jobs, image transfer, the VM editor, the
 installer, teacher accounts.
 
 ## Master (what works today)
@@ -29,10 +34,15 @@ make                      # as your user
 sudo make install         # labmasterd + systemd unit, labctl, labagent into /usr/local
 sudo labmasterd init --name <this PC's lab IP>
 sudo systemctl enable --now labmasterd
-sudo usermod -aG labmaster $USER   # labctl without sudo, after logging in again
+sudo usermod -aG labmaster $USER   # labctl and the app without sudo, after logging in again
 ```
 
-`sudo make uninstall` removes the programs and the unit but keeps
+Then open **BlankOn Labs** from the app menu, or run `labmaster`. It connects
+to the master's admin socket (`$LABMASTER_SOCKET` overrides the path) and
+tells you what's wrong if it can't. `LABMASTER_DEBUG=1 labmaster` logs
+updates to the terminal.
+
+`sudo make uninstall` removes the programs, the unit and the app's menu entry but keeps
 `/var/lib/labmaster` (the CA and database).
 
 
@@ -52,7 +62,8 @@ labctl watch                           # print changes as they happen
 labctl remove pc-01                    # revoke the node
 ```
 
-On the node, once: `labagent enroll --master 192.168.1.10 --token <token> --ca lab-ca.pem`.
+On the node, once: `labagent enroll --master 192.168.1.10 --token <token> --ca lab-ca.pem`
+(`--force` replaces an old identity, e.g. after the node was removed).
 It prints the code and waits for approval. `labagent.service` (installed by
 `adopt`) then keeps the connection. The node's identity lives on `@agent`, so it
 survives resets.

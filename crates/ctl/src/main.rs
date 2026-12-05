@@ -93,6 +93,11 @@ impl TargetArgs {
 
 #[tokio::main]
 async fn main() {
+    // Exit quietly when output goes to a closed pipe (`labctl jobs | head`).
+    // SAFETY: setting a signal disposition at startup, before other threads.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
     if let Err(e) = run().await {
         eprintln!("labctl: {e:#}");
         std::process::exit(1);
@@ -148,7 +153,11 @@ async fn run() -> Result<()> {
                 }
                 None => println!("Write the CA certificate to a file with --ca-out, and copy it to the node."),
             }
-            println!("On the node: labagent enroll --master <master-address> --token {} --ca <ca file>", t.token);
+            let mut master = t.master_addresses.first().cloned().unwrap_or_else(|| "<master-address>".into());
+            if t.master_port != 0 && t.master_port != u32::from(labproto::MASTER_PORT) {
+                master = format!("{master}:{}", t.master_port);
+            }
+            println!("On the node: sudo labagent enroll --master {master} --token {} --ca <ca file>", t.token);
         }
         Cmd::Pending => {
             let list = c.enrollments().await?;

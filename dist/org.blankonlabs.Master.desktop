@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=BlankOn Labs
+GenericName=Lab Computer Manager
+Comment=Manage the computers in your school’s labs
+Exec=labmaster
+Icon=computer
+Terminal=false
+Categories=Education;GTK;
+Keywords=lab;school;computer;reset;classroom;
+StartupNotify=true

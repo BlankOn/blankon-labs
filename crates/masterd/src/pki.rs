@@ -109,6 +109,31 @@ impl Pki {
     }
 }
 
+impl Pki {
+    /// DNS names and IP addresses in the master's certificate.
+    pub fn server_names(&self) -> Vec<String> {
+        use rustls_pki_types::pem::PemObject;
+        let Ok(der) = rustls_pki_types::CertificateDer::from_pem_slice(self.server_pem.as_bytes()) else {
+            return Vec::new();
+        };
+        let Ok((_, cert)) = x509_parser::parse_x509_certificate(&der) else { return Vec::new() };
+        let Ok(Some(san)) = cert.subject_alternative_name() else { return Vec::new() };
+        san.value
+            .general_names
+            .iter()
+            .filter_map(|n| match n {
+                x509_parser::extensions::GeneralName::DNSName(d) => Some(d.to_string()),
+                x509_parser::extensions::GeneralName::IPAddress(b) => match b.len() {
+                    4 => Some(std::net::Ipv4Addr::from(<[u8; 4]>::try_from(*b).ok()?).to_string()),
+                    16 => Some(std::net::Ipv6Addr::from(<[u8; 16]>::try_from(*b).ok()?).to_string()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    }
+}
+
 /// The node id (common name) from a client certificate rustls already verified.
 pub fn node_id_from_cert(der: &[u8]) -> Option<String> {
     let (_, cert) = x509_parser::parse_x509_certificate(der).ok()?;
@@ -138,5 +163,6 @@ mod tests {
         let der = CertificateDer::from_pem_slice(cert_pem.as_bytes()).unwrap();
         assert_eq!(node_id_from_cert(&der).as_deref(), Some("node-1234"));
         assert!(init(dir.path(), &[]).is_err(), "must not overwrite an existing CA");
+        assert_eq!(pki.server_names(), vec!["10.0.2.2".to_string(), "localhost".to_string()]);
     }
 }

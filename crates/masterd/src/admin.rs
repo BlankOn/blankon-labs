@@ -36,6 +36,17 @@ fn internal(e: anyhow::Error) -> Status {
     Status::internal(format!("{e:#}"))
 }
 
+pub fn valid_name(s: &str) -> bool {
+    let mut chars = s.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphanumeric())
+        && s.len() <= 32
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+}
+
+pub fn valid_room(s: &str) -> bool {
+    !s.is_empty() && s.chars().count() <= 40 && s.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '.' | '-' | '_'))
+}
+
 fn node_info(app: &App, n: Node) -> NodeInfo {
     NodeInfo {
         online: app.is_online(&n.id),
@@ -102,8 +113,13 @@ impl Admin for AdminService {
         let app = &self.app;
         let req = req.into_inner();
         let (name, room) = (req.name.trim(), req.room.trim());
-        if name.is_empty() || room.is_empty() {
-            return Err(Status::invalid_argument("name and room are required"));
+        if !valid_name(name) {
+            return Err(Status::invalid_argument(
+                "a name has 1-32 letters, digits, '.', '-' or '_', and starts with a letter or digit",
+            ));
+        }
+        if !valid_room(room) {
+            return Err(Status::invalid_argument("a room has 1-40 letters, digits, spaces, '.', '-' or '_'"));
         }
         let e = app
             .db()
@@ -148,7 +164,13 @@ impl Admin for AdminService {
         }
         let token = uuid::Uuid::new_v4().simple().to_string();
         let expires_at = self.app.db().add_token(&token, hours).map_err(internal)?;
-        Ok(Response::new(Token { token, expires_at, ca_pem: self.app.pki.ca_pem.clone() }))
+        Ok(Response::new(Token {
+            token,
+            expires_at,
+            ca_pem: self.app.pki.ca_pem.clone(),
+            master_addresses: self.app.pki.server_names(),
+            master_port: u32::from(self.app.port),
+        }))
     }
 
     async fn list_jobs(&self, _: Request<Empty>) -> Res<JobList> {
@@ -229,5 +251,18 @@ impl Admin for AdminService {
             }
         });
         Ok(Response::new(Box::pin(tokio_stream::wrappers::UnboundedReceiverStream::new(out))))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_and_rooms() {
+        assert!(valid_name("pc-01") && valid_name("PC_2.a"));
+        assert!(!valid_name("") && !valid_name("-pc") && !valid_name("pc 1") && !valid_name("a&b"));
+        assert!(valid_room("Lab 1") && valid_room("ruang-2"));
+        assert!(!valid_room("") && !valid_room("a<b>"));
     }
 }

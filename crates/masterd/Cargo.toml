@@ -16,7 +16,7 @@ labproto.workspace = true
 rusqlite = { version = "0.32", features = ["bundled"] }
 uuid = { version = "1", features = ["v4"] }
 x509-parser = "0.16"
+rustls-pki-types = { version = "1", features = ["std"] }
 
 [dev-dependencies]
 tempfile = "3"
-rustls-pki-types = { version = "1", features = ["std"] }
