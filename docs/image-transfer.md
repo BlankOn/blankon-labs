@@ -122,6 +122,29 @@ On top of that, the master checks a checksum of the whole stream, and
 `btrfs receive` rejects a corrupt stream, so a damaged image can never be
 switched to.
 
+**One slow PC slows the room.** In reliable mode the sender waits for every
+receiver to acknowledge a slice, so the session runs at the speed of the
+slowest PC. udpcast only drops receivers that stop answering, not ones that
+are merely slow. The usual causes are a bad cable or port that links at
+100 Mbit/s (cutting the whole room to a tenth of normal speed), a lossy link
+that keeps triggering re-sends, or, unlikely with SSDs, a slow disk.
+Handling:
+
+1. **Check before sending.** Agents report link speed and NIC error counters
+   in their facts. The master leaves out any PC below 1 Gbit/s or with many
+   errors, sends it a unicast copy afterwards, and flags it in the UI ("PC-07:
+   link at 100 Mbit/s, check the cable").
+2. **Drop laggards during the transfer.** Agents report progress on the
+   control channel. If the session runs well below normal speed and one PC is
+   clearly behind, the master tells that agent to leave the session; udpcast
+   drops it, the room speeds up again, and the PC gets a unicast copy later.
+3. `--fec` absorbs occasional loss without waiting for re-sends.
+4. Pre-staging (§4) makes most slowdowns harmless: the transfer finishes
+   later, but nobody is waiting on it.
+
+Other methods have the same coupling: in a chain, a slow PC slows every PC
+after it; unicast avoids it but makes the master's link the bottleneck.
+
 Caveats of multicast on an unmanaged switch:
 
 - **Flooding reaches every port**, including devices that aren't nodes.
