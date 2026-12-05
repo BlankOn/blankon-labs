@@ -91,12 +91,35 @@ Nodes exchange pieces among themselves.
 
 ### Recommendation
 
-- **Chain relay as the default** for everything: room switches, updates,
-  single reinstalls (a chain of one).
-- **Multicast as an option** where the network is known to handle it, mainly
-  for installing whole rooms.
-- **Unicast from the master** for one node, or for incremental updates small
-  enough that it doesn't matter.
+For our lab (**unmanaged switches, SSDs in every node**):
+
+- **Multicast is the default for room-wide transfers:** installs, switches,
+  and pre-staging. An unmanaged switch simply floods multicast to every port,
+  so it works with no setup, and every node receives the stream at line rate.
+  It also costs almost no code: the agent pipes `udp-receiver` into
+  `btrfs receive`, and the master runs `udp-sender`.
+- **Unicast from the master** for one node, for nodes that missed a
+  multicast session, and for small incremental updates.
+- **Chain relay** is the fallback, built only if multicast causes trouble
+  (see the caveats below). Nothing else in the design depends on it.
+
+Caveats of multicast on an unmanaged switch:
+
+- **Flooding reaches every port**, including devices that aren't nodes.
+  Fine on a dedicated lab network; on a shared one, the transfer competes
+  with everyone's traffic.
+- **No Wi-Fi access point on the lab switch.** Access points send multicast at
+  their lowest data rate, so a 1 Gbit/s multicast stream would take down the
+  Wi-Fi network for the whole transfer. Check this before the first room
+  install. If an access point must stay, use the chain relay instead.
+- **Rate-limit during class hours.** Pre-staging while students work floods
+  their links too. `udp-sender --max-bitrate` caps it (for example 300
+  Mbit/s during class, full speed outside class hours).
+- Cascaded unmanaged switches are fine: flooding crosses them.
+
+With SSDs the disk is never the bottleneck, so the network sets the pace:
+about 110 MB/s, or **about 75 seconds for an 8 GB compressed image, to the
+whole room at once**.
 
 ## 4. Make the transfer invisible: pre-stage, then switch
 
@@ -125,9 +148,10 @@ transfer speed only matters for how far ahead it has to be scheduled.
   check it as they receive, and `btrfs receive` also rejects corrupt
   streams. This costs almost nothing.
 
-## 6. Open questions
+## 6. Answers and open questions
 
-1. What network hardware does the lab have: one switch per room? Managed or
-   unmanaged? 1 Gbit/s to every PC?
-2. SSD or spinning disks in the nodes?
-3. Roughly how big will the first full image be?
+- Network: **unmanaged switches**. Disks: **SSD**. This made multicast the
+  default (§3).
+- Still open: is any Wi-Fi access point connected to the lab switches? Is
+  the lab network dedicated, or shared with offices? Roughly how big will the
+  first full image be?

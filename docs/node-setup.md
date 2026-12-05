@@ -141,8 +141,9 @@ or by unicast from the master.
 
 ## 7. Image transfer details
 
-The bulk installer uses **multicast** when the network supports it, and the
-**chain relay** otherwise. Either way the room gets the image in a few
+The bulk installer uses **multicast** (the lab's unmanaged switches flood it to
+every port, so no setup is needed), with unicast from the master for PCs that
+miss the session. Either way the room gets the image in a few
 minutes. The master publishes a checksum of the stream and the installer
 refuses to continue if it doesn't match. See
 [image-transfer.md](image-transfer.md).
