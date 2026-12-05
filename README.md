@@ -31,8 +31,11 @@ labctl pending                         # nodes waiting, with their codes
 labctl approve K7-4M --name pc-01 --room lab1
 labctl nodes                           # online state, root, phase, logged-in users
 labctl reset --room lab1 --wait        # every PC in the room back to its baseline
-labctl reboot pc-01 | labctl poweroff --room lab1
-labctl jobs | labctl watch | labctl remove pc-01
+labctl reboot pc-01
+labctl poweroff --room lab1
+labctl jobs                            # recent jobs and their results
+labctl watch                           # print changes as they happen
+labctl remove pc-01                    # revoke the node
 ```
 
 On the node, once: `labagent enroll --master 192.168.1.10 --token <token> --ca lab-ca.pem`.
