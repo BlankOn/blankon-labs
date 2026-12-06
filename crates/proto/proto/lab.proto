@@ -84,6 +84,10 @@ message InstallImage {
   // deleted, keeping the newest `keep` (at least the new and the previous).
   string prune_prefix = 10;
   uint32 keep = 11;
+  // Delete older images with prune_prefix BEFORE receiving (to make room),
+  // except `parent` and the image the running system came from; after
+  // installing, keep only the new one (and the running system's).
+  bool remove_old_first = 12;
 }
 
 // A udpcast session (udp-sender on the master). The receiver joins with
@@ -286,6 +290,9 @@ message DeployRequest {
   bool reboot_now = 3;  // false: computers switch at their next restart
   bool test_first = 4;  // one computer first; the rest once it is back
   uint32 version = 5;   // 0: the newest saved version
+  // Computers delete their older versions of this VM before receiving,
+  // to make room (they then can't go back without receiving again).
+  bool remove_old = 6;
 }
 
 message SaveVersionRequest {

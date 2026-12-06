@@ -77,6 +77,16 @@ pub fn install(r: &Runner, job: &InstallImage, source: Source, progress: &dyn Fn
                  deploy a newer version"
             );
         }
+        if job.remove_old_first {
+            // Make room first: older versions go, except what the stream
+            // builds on and the image the running system came from.
+            let running = running_image();
+            for name in old_images(&reset::list_images()?, &job.prune_prefix, &[image, &job.parent, &running]) {
+                progress(0, &format!("Removing the old {name} to make room"));
+                r.note(&format!("deleting old image {name} before receiving {image}"));
+                delete_subvol(&image_path(&name))?;
+            }
+        }
         if !job.parent.is_empty() && !image_path(&job.parent).is_dir() {
             bail!(
                 "this computer doesn't have {}, which {image} is a change to; it needs the whole image",
@@ -113,7 +123,12 @@ pub fn install(r: &Runner, job: &InstallImage, source: Source, progress: &dyn Fn
             }
         }
     };
-    if let Err(e) = prune(r, image, &job.prune_prefix, job.keep) {
+    let pruned = if job.remove_old_first {
+        prune_all(r, image, &job.prune_prefix)
+    } else {
+        prune(r, image, &job.prune_prefix, job.keep)
+    };
+    if let Err(e) = pruned {
         eprintln!("pruning old images: {e:#}");
     }
     Ok(Done { message, reboot })
@@ -518,6 +533,30 @@ fn to_prune(names: &[String], prefix: &str, keep: u32, protect: &[&str]) -> Vec<
         .collect()
 }
 
+/// Every image named `<prefix><number>` except `protect`.
+fn old_images(names: &[String], prefix: &str, protect: &[&str]) -> Vec<String> {
+    if prefix.is_empty() {
+        return Vec::new();
+    }
+    names
+        .iter()
+        .filter(|n| n.strip_prefix(prefix).is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit())))
+        .filter(|n| !protect.contains(&n.as_str()))
+        .cloned()
+        .collect()
+}
+
+/// After installing with remove_old_first: only the new image and the one
+/// the running system came from stay.
+fn prune_all(r: &Runner, new: &str, prefix: &str) -> Result<()> {
+    let running = running_image();
+    for name in old_images(&reset::list_images()?, prefix, &[new, &running]) {
+        r.note(&format!("deleting old image {name}"));
+        delete_subvol(&image_path(&name))?;
+    }
+    Ok(())
+}
+
 fn prune(r: &Runner, new: &str, prefix: &str, keep: u32) -> Result<()> {
     let running = running_image();
     for name in to_prune(&reset::list_images()?, prefix, keep, &[new, &running]) {
@@ -698,6 +737,14 @@ mod tests {
         let (job, file) = job_for(&plain());
         let e = pipe(&mut &file[..], &mut Broken, &job, &mut |_| {}).unwrap_err();
         assert!(format!("{e:#}").contains("writing to btrfs receive"), "{e:#}");
+    }
+
+    #[test]
+    fn old_images_to_remove() {
+        let names: Vec<String> =
+            ["vm-v1", "vm-v2", "vm-v3", "vm-v10", "vm-vx", "other-v1", "local-baseline"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(old_images(&names, "vm-v", &["vm-v3", "vm-v2", ""]), vec!["vm-v1", "vm-v10"]);
+        assert!(old_images(&names, "", &[]).is_empty());
     }
 
     #[test]

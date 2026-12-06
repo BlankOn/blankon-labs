@@ -43,6 +43,8 @@ pub struct Request {
     pub rooms: Vec<String>,
     pub reboot_now: bool,
     pub test_first: bool,
+    /// Computers delete their older versions before receiving.
+    pub remove_old: bool,
 }
 
 /// Nodes in any of `rooms` (case-insensitive), by name.
@@ -84,7 +86,8 @@ pub fn start(app: &Arc<App>, req: Request) -> Result<DeployRow> {
         }
     };
     let streams = app.db().streams_of(&version.image)?;
-    let plan = Plan::new(&req.vm, &version.image, streams);
+    let mut plan = Plan::new(&req.vm, &version.image, streams);
+    plan.remove_old = req.remove_old;
     let missing: Vec<&str> = targets.iter().filter(|n| plan.route(n) == Route::Missing).map(|n| n.name.as_str()).collect();
     if !missing.is_empty() {
         bail!(
@@ -216,6 +219,7 @@ enum Route {
 struct Plan {
     image: String,
     vm: String,
+    remove_old: bool,
     full: Option<StreamRow>,
     /// Changes since earlier versions (each from one parent).
     deltas: Vec<StreamRow>,
@@ -224,7 +228,7 @@ struct Plan {
 impl Plan {
     fn new(vm: &str, image: &str, streams: Vec<StreamRow>) -> Plan {
         let (full, deltas): (Vec<_>, Vec<_>) = streams.into_iter().partition(|s| s.parent.is_empty());
-        Plan { image: image.to_string(), vm: vm.to_string(), full: full.into_iter().next(), deltas }
+        Plan { image: image.to_string(), vm: vm.to_string(), remove_old: false, full: full.into_iter().next(), deltas }
     }
 
     fn delta_for(&self, n: &Node) -> Option<&StreamRow> {
@@ -271,6 +275,7 @@ impl Plan {
                 switch: switch as i32,
                 prune_prefix: format!("{}-v", self.vm),
                 keep: KEEP_IMAGES,
+                remove_old_first: self.remove_old,
             })),
         }
     }

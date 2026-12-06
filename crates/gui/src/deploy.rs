@@ -438,8 +438,16 @@ fn deploy_dialog(ui: Rc<Ui>, target: String) {
         .title("Try on one computer first")
         .subtitle("It restarts with the new version; the others get it once it is back")
         .build();
+    let remove_old = adw::SwitchRow::builder()
+        .title("Remove old versions on the computers first")
+        .subtitle(
+            "Makes room on small disks before receiving. Going back to an older version then means \
+             sending it again. Frees only what changed since those versions.",
+        )
+        .build();
     when_group.add(&when_row);
     when_group.add(&test_first);
+    when_group.add(&remove_old);
     page.append(&when_group);
     page.append(&warn_now);
 
@@ -513,6 +521,7 @@ fn deploy_dialog(ui: Rc<Ui>, target: String) {
             rooms: chosen,
             reboot_now: when_row.selected() == 1,
             test_first: test_first.is_active(),
+            remove_old: remove_old.is_active(),
         };
         pages.set_visible_child_name("busy");
         busy_text.set_label("Starting…");
@@ -526,7 +535,9 @@ fn deploy_dialog(ui: Rc<Ui>, target: String) {
             };
             match r {
                 Ok(d) => {
+                    // Follow it on the Jobs page, with its progress on top.
                     dialog.close();
+                    ui.show_page("jobs");
                     let _ = ui.reload().await;
                     progress_dialog(ui, d.id);
                 }
@@ -668,6 +679,7 @@ fn go_back(ui: Rc<Ui>, room: String) {
                     if jobs.is_empty() {
                         // A saved version: it goes as a deploy.
                         if let Some(d) = ui.data(|x| x.deploys.first().cloned()) {
+                            ui.show_page("jobs");
                             progress_dialog(ui.clone(), d.id);
                         }
                     } else {

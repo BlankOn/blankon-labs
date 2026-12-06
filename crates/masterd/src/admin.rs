@@ -452,6 +452,7 @@ impl Admin for AdminService {
                 rooms: r.rooms,
                 reboot_now: r.reboot_now,
                 test_first: r.test_first,
+                remove_old: r.remove_old,
             },
         )
         .map_err(|e| Status::failed_precondition(format!("{e:#}")))?;
@@ -508,7 +509,14 @@ impl Admin for AdminService {
         if let Some((vm, version)) = crate::deploy::version_of_image(app, &image).map_err(internal)? {
             let d = crate::deploy::start(
                 app,
-                crate::deploy::Request { vm, version, rooms: vec![room.clone()], reboot_now: true, test_first: false },
+                crate::deploy::Request {
+                    vm,
+                    version,
+                    rooms: vec![room.clone()],
+                    reboot_now: true,
+                    test_first: false,
+                    remove_old: false,
+                },
             )
             .map_err(|e| Status::failed_precondition(format!("{e:#}")))?;
             log(format!("{room}: going back to {image} (deploy {})", d.id));

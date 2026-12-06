@@ -107,6 +107,10 @@ enum Cmd {
         /// Try it on one computer first; the rest once it is back.
         #[arg(long)]
         test_first: bool,
+        /// Computers delete their older versions of the VM before receiving,
+        /// to make room (going back then means receiving them again).
+        #[arg(long)]
+        remove_old: bool,
         /// Wait until every online computer has it.
         #[arg(long)]
         wait: bool,
@@ -417,8 +421,8 @@ async fn run() -> Result<()> {
                 );
             }
         }
-        Cmd::Deploy { vm, version, rooms, now, test_first, wait } => {
-            let d = c.deploy(labproto::DeployRequest { vm, version, rooms, reboot_now: now, test_first }).await?;
+        Cmd::Deploy { vm, version, rooms, now, test_first, remove_old, wait } => {
+            let d = c.deploy(labproto::DeployRequest { vm, version, rooms, reboot_now: now, test_first, remove_old }).await?;
             let had = if d.already_had > 0 { format!(" ({} already have it and only switch)", d.already_had) } else { String::new() };
             println!("Deploy {}: sending {} to {}{had}.", d.id, d.image, d.rooms.join(", "));
             if wait {

@@ -83,6 +83,8 @@ pub struct Ui {
     jobs: gtk::Box,
     vms: gtk::Box,
     add_button: gtk::Button,
+    /// Computers / Virtual Machines / Jobs.
+    pages: adw::ViewStack,
     state: RefCell<State>,
 }
 
@@ -206,6 +208,7 @@ pub fn build(app: &adw::Application) -> Rc<Ui> {
         jobs,
         vms,
         add_button,
+        pages: stack.clone(),
         state: RefCell::new(State::default()),
     });
     crate::actions::install(&ui);
@@ -389,6 +392,11 @@ async fn session(ui: &Rc<Ui>, client: Client) -> anyhow::Error {
 }
 
 impl Ui {
+    /// Shows a page: "computers", "vms" or "jobs".
+    pub fn show_page(&self, name: &str) {
+        self.pages.set_visible_child_name(name);
+    }
+
     pub fn client(&self) -> Result<Client> {
         self.state.borrow().client.clone().ok_or_else(|| anyhow!("not connected to the master"))
     }
