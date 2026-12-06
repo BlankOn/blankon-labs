@@ -151,6 +151,17 @@ CREATE TABLE IF NOT EXISTS streams (
 );
 ";
 
+/// Tables added after the first release (CREATE ... IF NOT EXISTS).
+const SCHEMA_TEACHERS: &str = "
+CREATE TABLE IF NOT EXISTS teachers (
+    name       TEXT PRIMARY KEY,
+    account    TEXT NOT NULL,
+    cert_sha256 TEXT NOT NULL UNIQUE,
+    created_at INTEGER NOT NULL,
+    last_seen  INTEGER NOT NULL DEFAULT 0
+);
+";
+
 /// Columns added after the first release.
 fn migrate(conn: &Connection) -> Result<()> {
     let has = |table: &str, col: &str| -> Result<bool> {
@@ -158,6 +169,7 @@ fn migrate(conn: &Connection) -> Result<()> {
         let names = st.query_map([], |r| r.get::<_, String>(1))?.collect::<Result<Vec<_>, _>>()?;
         Ok(names.iter().any(|n| n == col))
     };
+    conn.execute_batch(SCHEMA_TEACHERS)?;
     if !has("jobs", "percent")? {
         conn.execute_batch("ALTER TABLE jobs ADD COLUMN percent INTEGER NOT NULL DEFAULT 0")?;
     }
@@ -171,6 +183,21 @@ fn enc<T: Message>(v: &T) -> Vec<u8> {
 
 fn facts_of(b: Vec<u8>) -> Facts {
     Facts::decode(b.as_slice()).unwrap_or_default()
+}
+
+#[derive(Debug, Clone)]
+pub struct TeacherRow {
+    pub name: String,
+    pub account: String,
+    pub cert_sha256: String,
+    pub created_at: i64,
+    pub last_seen: i64,
+}
+
+impl TeacherRow {
+    fn from_row(r: &rusqlite::Row) -> rusqlite::Result<TeacherRow> {
+        Ok(TeacherRow { name: r.get(0)?, account: r.get(1)?, cert_sha256: r.get(2)?, created_at: r.get(3)?, last_seen: r.get(4)? })
+    }
 }
 
 impl Db {
@@ -189,6 +216,52 @@ impl Db {
         conn.execute_batch(SCHEMA).unwrap();
         migrate(&conn).unwrap();
         Db { conn }
+    }
+
+    // ---------------------------------------------------------- teachers
+
+    pub fn add_teacher(&self, name: &str, account: &str, cert_sha256: &str) -> Result<()> {
+        if self.teacher(name)?.is_some() {
+            bail!("a teacher named {name} already exists; remove them first to make a new connection file");
+        }
+        self.conn.execute(
+            "INSERT INTO teachers (name, account, cert_sha256, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![name, account, cert_sha256, now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn teacher(&self, name: &str) -> Result<Option<TeacherRow>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT name, account, cert_sha256, created_at, last_seen FROM teachers WHERE name = ?1",
+                [name],
+                TeacherRow::from_row,
+            )
+            .optional()?)
+    }
+
+    pub fn teachers(&self) -> Result<Vec<TeacherRow>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT name, account, cert_sha256, created_at, last_seen FROM teachers ORDER BY name")?;
+        let rows = st.query_map([], TeacherRow::from_row)?.collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Whether this certificate belongs to this teacher (not removed).
+    pub fn teacher_cert_ok(&self, name: &str, cert_sha256: &str) -> Result<Option<TeacherRow>> {
+        Ok(self.teacher(name)?.filter(|t| t.cert_sha256 == cert_sha256))
+    }
+
+    pub fn touch_teacher(&self, name: &str) -> Result<()> {
+        self.conn.execute("UPDATE teachers SET last_seen = ?2 WHERE name = ?1", params![name, now()])?;
+        Ok(())
+    }
+
+    pub fn remove_teacher(&self, name: &str) -> Result<bool> {
+        Ok(self.conn.execute("DELETE FROM teachers WHERE name = ?1", [name])? > 0)
     }
 
     // ------------------------------------------------------------- nodes
@@ -523,6 +596,20 @@ impl Db {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn teachers() {
+        let db = Db::memory();
+        db.add_teacher("budi", "herpiko", "aa").unwrap();
+        assert!(db.add_teacher("budi", "x", "bb").is_err());
+        assert!(db.teacher_cert_ok("budi", "aa").unwrap().is_some());
+        assert!(db.teacher_cert_ok("budi", "bb").unwrap().is_none());
+        db.touch_teacher("budi").unwrap();
+        assert!(db.teachers().unwrap()[0].last_seen > 0);
+        assert!(db.remove_teacher("budi").unwrap());
+        assert!(db.teacher_cert_ok("budi", "aa").unwrap().is_none());
+        assert!(!db.remove_teacher("budi").unwrap());
+    }
 
     #[test]
     fn deploys_and_streams() {

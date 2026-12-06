@@ -51,7 +51,9 @@ Then open **BlankOn Labs** from the app menu, or run `labmaster`.
 logs updates to the terminal.
 
 Ports on the master, if a firewall is on: TCP 7443 (agents), TCP and UDP 7444
-(joining and discovery). VMs need `qemu-system-x86` (and `ovmf` for UEFI) on
+(joining and discovery), TCP 7445 (teachers' apps on other computers; off
+with `labmasterd serve --admin-listen off`), UDP 9100 and up (multicast
+deploys). VMs need `qemu-system-x86` (and `ovmf` for UEFI) on
 the master; their disks are in `/var/lib/labmaster/vms`. Restarting
 `labmasterd` (e.g. `make install`) stops running VMs.
 
@@ -95,7 +97,52 @@ labctl vm create image-1 --iso debian-13.iso --memory 4 --disk 40
 labctl vm start|shutdown|off|delete image-1
 labctl vm snapshot image-1 "before installing the IDE"
 labctl vm restore image-1 <snapshot id>
+
+labctl check-deploy image-1            # can this VM be deployed?
+labctl deploy image-1 --room "Lab 1" [--now] [--test-first] [--wait]
+labctl deploys                         # deploys and their progress
+labctl go-back --room "Lab 1"          # back to the version the room ran before
+
+labctl teacher add budi --out budi.blankonlabs   # connection file for the app
+labctl teacher list
+labctl teacher remove budi             # their connection file stops working
 ```
+
+### Deploying a VM to rooms
+
+Prepare the system in a VM (install software, settings), then **Deploy…** on
+the VM page: choose rooms, and whether computers switch now (they restart;
+students lose unsaved work) or at their next restart. The master shuts the
+VM down, saves its disk as the next version (`<vm>-v1`, `-v2`, …), and sends
+it to every computer in the rooms: by multicast when several computers share
+a network (`udpcast` on the master and in the image), otherwise one by one
+from the master. Computers that already have the previous version only get
+the changes. Computers that are off get it when they come back.
+
+- The VM's system must be on **btrfs, in one partition** (Debian's installer:
+  choose btrfs for `/`). `labctl check-deploy` tells what's wrong if not.
+- Each computer keeps its own name, network settings, machine id and SSH
+  keys; home folders and logs are its own subvolumes and aren't touched.
+- **Try on one computer first** sends it to one computer, waits until that
+  computer runs the new version, then does the rest.
+- **Go Back** (room menu) returns a room to the version before. If a computer
+  doesn't start after switching, choose **Previous system** in its boot menu.
+
+### Teachers on other computers (Windows app)
+
+The Windows app (in [windows/](windows/)) manages the labs from another
+computer over the network. For each teacher, on the master:
+
+```
+labctl teacher add budi --out budi.blankonlabs
+```
+
+Give them the file (it holds their key: treat it like a password); they
+import it in the app. It connects over TLS on port 7445, trusts only this
+lab's CA, and finds the master by broadcast if its address changed.
+`--account` chooses the local account whose file permissions the teacher
+gets for ISO and disk paths on the master (default: yours). `labctl teacher
+remove budi` makes the file stop working at once.
 
 ### How it connects
 
@@ -108,7 +155,9 @@ labctl vm restore image-1 <snapshot id>
   the fixed name `labmaster`, so its IP address can change; when it does,
   agents find it again by broadcast.
 - `labctl` and the desktop app use gRPC on the admin socket (`Admin`
-  service), and the VM screen is VNC carried over that.
+  service), and the VM screen is VNC carried over that. Teachers' apps on
+  other computers use the same service over TLS on port 7445 with a
+  per-teacher client certificate.
 - The protocol is [crates/proto/proto/lab.proto](crates/proto/proto/lab.proto),
   compiled with protox, so `protoc` isn't needed. Images don't go over gRPC:
   they go by multicast ([docs/image-transfer.md](docs/image-transfer.md)).

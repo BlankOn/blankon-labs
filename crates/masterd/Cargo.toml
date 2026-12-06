@@ -20,6 +20,7 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 uuid = { version = "1", features = ["v4"] }
 zstd = { version = "0.13", features = ["zstdmt"] }
 x509-parser = "0.16"
+sha2 = "0.10"
 rustls-pki-types = { version = "1", features = ["std"] }
 
 [dev-dependencies]

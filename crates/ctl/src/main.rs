@@ -103,6 +103,29 @@ enum Cmd {
     },
     /// Print changes as they happen.
     Watch,
+    /// Teachers using the app from another computer (e.g. the Windows app).
+    #[command(subcommand)]
+    Teacher(TeacherCmd),
+}
+
+#[derive(Subcommand)]
+enum TeacherCmd {
+    /// Add a teacher and write their connection file, to import into the
+    /// app. The file holds their key: hand it over like a password.
+    Add {
+        name: String,
+        /// Where to write the connection file.
+        #[arg(long)]
+        out: PathBuf,
+        /// Local account whose file permissions the teacher gets for ISO and
+        /// disk paths on the master. Default: yours.
+        #[arg(long, default_value = "")]
+        account: String,
+    },
+    /// List teachers.
+    List,
+    /// Remove a teacher: their connection file stops working at once.
+    Remove { name: String },
 }
 
 #[derive(Subcommand)]
@@ -369,6 +392,35 @@ async fn run() -> Result<()> {
             } else {
                 bail!("{}", r.problem);
             }
+        }
+        Cmd::Teacher(TeacherCmd::Add { name, out, account }) => {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            // Refuse before the master issues anything if the file exists.
+            if out.exists() {
+                anyhow::bail!("{} already exists", out.display());
+            }
+            let f = c.add_teacher(&name, &account).await?;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&out)
+                .with_context(|| format!("writing {}", out.display()))?;
+            file.write_all(f.json.as_bytes())?;
+            println!("Added teacher {}. Give them {} (it holds their key; keep it private).", f.name, out.display());
+            println!("They open it with \"Import Connection File…\" in the BlankOn Labs app.");
+        }
+        Cmd::Teacher(TeacherCmd::List) => {
+            println!("{:<20} {:<16} {:<18} LAST SEEN", "NAME", "ACCOUNT", "ADDED");
+            for t in c.teachers().await? {
+                let seen = if t.last_seen == 0 { "never".to_string() } else { ago(t.last_seen) };
+                println!("{:<20} {:<16} {:<18} {}", t.name, t.account, ago(t.created_at), seen);
+            }
+        }
+        Cmd::Teacher(TeacherCmd::Remove { name }) => {
+            c.remove_teacher(&name).await?;
+            println!("Removed teacher {name}; their connection file no longer works.");
         }
         Cmd::GoBack { room } => {
             for j in c.go_back(&room).await? {

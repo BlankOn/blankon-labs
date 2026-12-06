@@ -77,6 +77,22 @@ fn user_by_name(name: &str) -> Option<User> {
     Some(User { name: cname, gid: pw.pw_gid })
 }
 
+/// The uid of a local account.
+pub fn uid_of(name: &str) -> Option<u32> {
+    let cname = CString::new(name).ok()?;
+    let mut buf = vec![0 as libc::c_char; 16 * 1024];
+    // SAFETY: as in user_by_uid.
+    let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut res = std::ptr::null_mut();
+    let rc = unsafe { libc::getpwnam_r(cname.as_ptr(), &mut pw, buf.as_mut_ptr(), buf.len(), &mut res) };
+    (rc == 0 && !res.is_null()).then_some(pw.pw_uid)
+}
+
+/// The name of a local account.
+pub fn name_of(uid: u32) -> Option<String> {
+    user_by_uid(uid).map(|u| u.name.to_string_lossy().into_owned())
+}
+
 fn group_gid(name: &str) -> Option<libc::gid_t> {
     let cname = CString::new(name).ok()?;
     let mut buf = vec![0 as libc::c_char; 64 * 1024];

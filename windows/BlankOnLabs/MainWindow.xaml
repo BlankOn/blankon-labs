@@ -1,0 +1,157 @@
+<ui:FluentWindow
+    x:Class="BlankOnLabs.MainWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
+    xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+    xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+    xmlns:vm="clr-namespace:BlankOnLabs.ViewModels"
+    xmlns:views="clr-namespace:BlankOnLabs.Views"
+    mc:Ignorable="d"
+    d:DataContext="{d:DesignInstance Type=vm:MainViewModel}"
+    Title="BlankOn Labs"
+    Width="1000"
+    Height="740"
+    MinWidth="420"
+    MinHeight="420"
+    ExtendsContentIntoTitleBar="True"
+    WindowBackdropType="Mica"
+    WindowCornerPreference="Round"
+    WindowStartupLocation="CenterScreen">
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+
+        <ui:TitleBar Title="BlankOn Labs" Grid.Row="0">
+            <ui:TitleBar.Icon>
+                <ui:SymbolIcon Symbol="DesktopPulse24" />
+            </ui:TitleBar.Icon>
+        </ui:TitleBar>
+
+        <!-- Connected: the pages. -->
+        <ui:NavigationView
+            x:Name="Nav"
+            Grid.Row="1"
+            IsBackButtonVisible="Collapsed"
+            IsPaneToggleVisible="True"
+            OpenPaneLength="250"
+            PaneDisplayMode="Left"
+            Visibility="{Binding IsReady, Converter={StaticResource Visible}}">
+            <ui:NavigationView.MenuItems>
+                <ui:NavigationViewItem
+                    Content="Computers"
+                    Icon="{ui:SymbolIcon Desktop24}"
+                    TargetPageType="{x:Type views:ComputersPage}" />
+                <ui:NavigationViewItem
+                    Content="Virtual Machines"
+                    Icon="{ui:SymbolIcon Server24}"
+                    TargetPageType="{x:Type views:VmsPage}" />
+                <ui:NavigationViewItem
+                    Content="Jobs"
+                    Icon="{ui:SymbolIcon TaskListLtr24}"
+                    TargetPageType="{x:Type views:JobsPage}" />
+            </ui:NavigationView.MenuItems>
+            <ui:NavigationView.FooterMenuItems>
+                <ui:NavigationViewItem
+                    Content="{Binding ConnectionTitle}"
+                    Icon="{ui:SymbolIcon PlugConnected24}"
+                    TargetPageType="{x:Type views:ConnectionPage}"
+                    ToolTip="The lab you are connected to" />
+                <ui:NavigationViewItem
+                    Content="About"
+                    Icon="{ui:SymbolIcon Info24}"
+                    TargetPageType="{x:Type views:AboutPage}" />
+            </ui:NavigationView.FooterMenuItems>
+        </ui:NavigationView>
+
+        <!-- Connecting. -->
+        <StackPanel
+            Grid.Row="1"
+            HorizontalAlignment="Center"
+            VerticalAlignment="Center"
+            Visibility="{Binding IsConnecting, Converter={StaticResource Visible}}">
+            <ui:ProgressRing Width="40" Height="40" IsIndeterminate="True" />
+            <TextBlock
+                Margin="0,20,0,0"
+                HorizontalAlignment="Center"
+                FontSize="20"
+                FontWeight="SemiBold"
+                Text="Connecting to the Master…" />
+            <TextBlock
+                Margin="0,6,0,0"
+                HorizontalAlignment="Center"
+                Style="{StaticResource Dim}"
+                Text="{Binding Progress}" />
+        </StackPanel>
+
+        <!-- Can't reach the master: everything that went wrong, retrying. -->
+        <ScrollViewer
+            Grid.Row="1"
+            VerticalScrollBarVisibility="Auto"
+            Visibility="{Binding IsOffline, Converter={StaticResource Visible}}">
+            <StackPanel MaxWidth="640" Margin="24,48" HorizontalAlignment="Center">
+                <ui:SymbolIcon
+                    HorizontalAlignment="Center"
+                    FontSize="56"
+                    Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                    Symbol="PlugDisconnected24" />
+                <TextBlock
+                    Margin="0,16,0,0"
+                    HorizontalAlignment="Center"
+                    FontSize="24"
+                    FontWeight="SemiBold"
+                    Text="Can’t Reach the Master" />
+                <ui:InfoBar
+                    Margin="0,20,0,0"
+                    IsClosable="False"
+                    IsOpen="True"
+                    Message="{Binding OfflineMessage}"
+                    Severity="Warning"
+                    Title="{Binding ConnectionTitle}" />
+                <TextBlock
+                    Margin="0,12,0,0"
+                    HorizontalAlignment="Center"
+                    Style="{StaticResource Dim}"
+                    Text="Trying again every few seconds." />
+                <StackPanel Margin="0,20,0,0" HorizontalAlignment="Center" Orientation="Horizontal">
+                    <ui:Button Command="{Binding RetryCommand}" Content="Try Now" Icon="{ui:SymbolIcon ArrowSync24}" />
+                    <ui:Button
+                        Margin="8,0,0,0"
+                        Command="{Binding ImportCommand}"
+                        Content="Import Connection File…"
+                        Icon="{ui:SymbolIcon ArrowImport24}" />
+                    <ui:Button
+                        Margin="8,0,0,0"
+                        Appearance="Transparent"
+                        Command="{Binding RemoveConnectionCommand}"
+                        Content="Remove Connection…" />
+                </StackPanel>
+                <ItemsControl Margin="0,16,0,0" HorizontalAlignment="Center" ItemsSource="{Binding OtherConnections}">
+                    <ItemsControl.ItemTemplate>
+                        <DataTemplate DataType="{x:Type vm:ConnectionChoice}">
+                            <ui:HyperlinkButton Command="{Binding UseCommand}">
+                                <TextBlock>
+                                    <Run Text="Switch to" />
+                                    <Run Text="{Binding Title, Mode=OneWay}" />
+                                </TextBlock>
+                            </ui:HyperlinkButton>
+                        </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                </ItemsControl>
+            </StackPanel>
+        </ScrollViewer>
+
+        <!-- First start: no connection yet. -->
+        <ScrollViewer
+            Grid.Row="1"
+            VerticalScrollBarVisibility="Auto"
+            Visibility="{Binding IsNoConnection, Converter={StaticResource Visible}}">
+            <views:ConnectView Margin="24,48" />
+        </ScrollViewer>
+
+        <ui:SnackbarPresenter x:Name="Snackbars" Grid.Row="1" VerticalAlignment="Bottom" />
+        <ui:ContentDialogHost x:Name="DialogHost" Grid.Row="0" Grid.RowSpan="2" />
+    </Grid>
+</ui:FluentWindow>

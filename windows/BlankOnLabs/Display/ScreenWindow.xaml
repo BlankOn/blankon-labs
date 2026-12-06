@@ -1,0 +1,90 @@
+<ui:FluentWindow
+    x:Class="BlankOnLabs.Display.ScreenWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
+    xmlns:local="clr-namespace:BlankOnLabs.Display"
+    Width="1100"
+    Height="760"
+    MinWidth="480"
+    MinHeight="360"
+    ExtendsContentIntoTitleBar="True"
+    WindowBackdropType="Mica"
+    WindowStartupLocation="CenterScreen">
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+
+        <ui:TitleBar x:Name="TitleBar" Grid.Row="0">
+            <ui:TitleBar.Icon>
+                <ui:SymbolIcon Symbol="Window24" />
+            </ui:TitleBar.Icon>
+        </ui:TitleBar>
+
+        <!-- Toolbar: power, Ctrl+Alt+Del, snapshot. -->
+        <Grid Grid.Row="1" Margin="8,0,8,6">
+            <StackPanel Orientation="Horizontal">
+                <ui:DropDownButton Content="Power" Icon="{ui:SymbolIcon Power24}" ToolTip="Power">
+                    <ui:DropDownButton.Flyout>
+                        <ContextMenu>
+                            <MenuItem Click="OnShutDown" Header="Shut Down" />
+                            <MenuItem Click="OnForceOff" Header="Force Off…" />
+                        </ContextMenu>
+                    </ui:DropDownButton.Flyout>
+                </ui:DropDownButton>
+                <ui:Button
+                    Margin="6,0,0,0"
+                    Click="OnCtrlAltDel"
+                    Content="Ctrl+Alt+Del"
+                    Icon="{ui:SymbolIcon Keyboard24}"
+                    ToolTip="Send Ctrl+Alt+Del" />
+            </StackPanel>
+            <ui:Button
+                HorizontalAlignment="Right"
+                Click="OnSnapshot"
+                Content="Take Snapshot…"
+                Icon="{ui:SymbolIcon Camera24}"
+                ToolTip="Take Snapshot…" />
+        </Grid>
+
+        <local:VncView x:Name="View" Grid.Row="2" Visibility="Collapsed" />
+
+        <!-- Connecting, or why there's no screen. -->
+        <StackPanel
+            x:Name="StatusPanel"
+            Grid.Row="2"
+            MaxWidth="560"
+            Margin="24"
+            HorizontalAlignment="Center"
+            VerticalAlignment="Center">
+            <ui:ProgressRing x:Name="Spinner" Width="36" Height="36" IsIndeterminate="True" />
+            <TextBlock
+                x:Name="StatusTitle"
+                Margin="0,16,0,0"
+                HorizontalAlignment="Center"
+                FontSize="22"
+                FontWeight="SemiBold"
+                Text="Connecting…" />
+            <TextBlock
+                x:Name="StatusText"
+                Margin="0,8,0,0"
+                HorizontalAlignment="Center"
+                Style="{StaticResource Dim}"
+                TextAlignment="Center" />
+            <ui:Button
+                x:Name="ConnectButton"
+                Margin="0,20,0,0"
+                HorizontalAlignment="Center"
+                Appearance="Primary"
+                Click="OnStartAndConnect"
+                Content="Start and Connect"
+                Visibility="Collapsed" />
+        </StackPanel>
+
+        <ui:SnackbarPresenter x:Name="Snackbars" Grid.Row="2" VerticalAlignment="Bottom" />
+        <ui:ContentDialogHost x:Name="DialogHost" Grid.Row="0" Grid.RowSpan="3" />
+    </Grid>
+</ui:FluentWindow>

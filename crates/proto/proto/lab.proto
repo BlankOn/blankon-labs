@@ -234,6 +234,38 @@ service Admin {
   rpc CheckDeploy(VmName) returns (DeployCheck);
   // Back to the image a room ran before its last deploy (resets and reboots).
   rpc GoBack(GoBackRequest) returns (JobList);
+
+  // Teachers using the app from another computer (e.g. Windows): each gets
+  // a client certificate from the lab CA, in a connection file. Only local
+  // accounts (the admin socket) may add or remove them.
+  rpc AddTeacher(AddTeacherRequest) returns (TeacherFile);
+  rpc ListTeachers(Empty) returns (TeacherList);
+  rpc RemoveTeacher(TeacherName) returns (Empty);
+  // Who is calling: "local user <name>" or "teacher <name>".
+  rpc WhoAmI(Empty) returns (WhoAmIReply);
+}
+
+message AddTeacherRequest {
+  string name = 1;
+  // Local account whose file permissions the teacher gets (ISO and disk
+  // paths on the master). Empty: the caller's own account.
+  string account = 2;
+}
+message TeacherFile {
+  string name = 1;
+  string json = 2;  // the connection file (contains the private key)
+}
+message TeacherName { string name = 1; }
+message TeacherInfo {
+  string name = 1;
+  string account = 2;
+  int64 created_at = 3;
+  int64 last_seen = 4;  // 0: never connected
+}
+message TeacherList { repeated TeacherInfo teachers = 1; }
+message WhoAmIReply {
+  string who = 1;
+  string master_name = 2;
 }
 
 message VmName { string name = 1; }

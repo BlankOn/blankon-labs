@@ -124,6 +124,23 @@ impl Client {
         Ok(self.inner.clone().go_back(req).await.map_err(status)?.into_inner().jobs)
     }
 
+    // -------------------------------------------------------------- teachers
+
+    /// A new teacher and their connection file (JSON with their private key).
+    pub async fn add_teacher(&self, name: &str, account: &str) -> Result<labproto::TeacherFile> {
+        let req = labproto::AddTeacherRequest { name: name.into(), account: account.into() };
+        Ok(self.inner.clone().add_teacher(req).await.map_err(status)?.into_inner())
+    }
+
+    pub async fn teachers(&self) -> Result<Vec<labproto::TeacherInfo>> {
+        Ok(self.inner.clone().list_teachers(labproto::Empty {}).await.map_err(status)?.into_inner().teachers)
+    }
+
+    pub async fn remove_teacher(&self, name: &str) -> Result<()> {
+        self.inner.clone().remove_teacher(labproto::TeacherName { name: name.into() }).await.map_err(status)?;
+        Ok(())
+    }
+
     // ------------------------------------------------------------------ VMs
 
     pub async fn vms(&self) -> Result<Vec<VmInfo>> {

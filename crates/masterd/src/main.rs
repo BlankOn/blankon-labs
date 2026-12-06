@@ -3,7 +3,8 @@
 //! Holds all state (SQLite), the lab CA, and the connections to every node.
 //! Agents connect over gRPC + TLS on port 7443 and join (PIN pairing) and
 //! find the master (UDP discovery) on port 7444; `labctl` and the desktop app
-//! use gRPC on a Unix socket. Images go by multicast, not over gRPC.
+//! use gRPC on a Unix socket, and teachers' apps on other computers use the
+//! same service over TLS on port 7445. Images go by multicast, not over gRPC.
 
 mod access;
 mod admin;
@@ -62,6 +63,10 @@ enum Cmd {
         /// Admin socket for labctl and the desktop app.
         #[arg(long, default_value = labproto::DEFAULT_SOCKET)]
         socket: PathBuf,
+        /// Address of the Admin service over TLS for teachers' apps on other
+        /// computers (`labctl teacher add`). "off" to disable.
+        #[arg(long, default_value = "0.0.0.0:7445")]
+        admin_listen: String,
     },
 }
 
@@ -82,11 +87,23 @@ async fn real_main() -> Result<()> {
             Ok(())
         }
         Cmd::Setup { user, names } => access::setup(&cli.data_dir, user.as_deref(), names),
-        Cmd::Serve { listen, pair_listen, socket } => serve(cli.data_dir, listen, pair_listen, socket).await,
+        Cmd::Serve { listen, pair_listen, socket, admin_listen } => {
+            let admin_listen = match admin_listen.as_str() {
+                "off" | "" => None,
+                a => Some(a.parse().with_context(|| format!("--admin-listen {a}"))?),
+            };
+            serve(cli.data_dir, listen, pair_listen, socket, admin_listen).await
+        }
     }
 }
 
-async fn serve(data_dir: PathBuf, listen: std::net::SocketAddr, pair_listen: std::net::SocketAddr, socket: PathBuf) -> Result<()> {
+async fn serve(
+    data_dir: PathBuf,
+    listen: std::net::SocketAddr,
+    pair_listen: std::net::SocketAddr,
+    socket: PathBuf,
+    admin_listen: Option<std::net::SocketAddr>,
+) -> Result<()> {
     let pki = pki::load(&data_dir)?;
     let db = db::Db::open(&data_dir.join("master.db"))?;
     let vms = vm::Vms::new(&data_dir)?;
@@ -114,12 +131,29 @@ async fn serve(data_dir: PathBuf, listen: std::net::SocketAddr, pair_listen: std
     // labmaster group (checked per connection, so no re-login is needed).
     std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o666))?;
 
-    app::log(format!("agents: {listen}; pairing and discovery: {pair_listen}; admin socket: {}", socket.display()));
+    if let Some(a) = admin_listen {
+        app.set_admin_port(a.port());
+    }
+    let admin_tls = {
+        let app = app.clone();
+        async move {
+            match admin_listen {
+                Some(a) => admin::serve_tls(app, a).await,
+                None => std::future::pending().await,
+            }
+        }
+    };
+    app::log(format!(
+        "agents: {listen}; pairing and discovery: {pair_listen}; admin socket: {}; teachers' apps: {}",
+        socket.display(),
+        admin_listen.map_or("off".to_string(), |a| a.to_string())
+    ));
     tokio::select! {
         r = node::serve(app.clone(), listen) => r,
         r = node::serve_pairing(app.clone(), pair_listen) => r,
         r = node::serve_discovery(app.clone(), pair_listen) => r,
         r = admin::serve(app.clone(), admin) => r,
+        r = admin_tls => r,
         _ = tokio::signal::ctrl_c() => {
             app::log("shutting down");
             let _ = std::fs::remove_file(&socket);

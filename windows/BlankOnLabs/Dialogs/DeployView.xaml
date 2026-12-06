@@ -1,0 +1,94 @@
+<UserControl
+    x:Class="BlankOnLabs.Dialogs.DeployView"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
+    xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+    xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+    xmlns:local="clr-namespace:BlankOnLabs.Dialogs"
+    mc:Ignorable="d"
+    d:DataContext="{d:DesignInstance Type=local:DeployViewModel}"
+    MinWidth="460">
+    <Grid>
+        <!-- The form. -->
+        <StackPanel Visibility="{Binding Busy, Converter={StaticResource Hidden}}">
+            <TextBlock Text="{Binding Intro}" TextWrapping="Wrap" />
+
+            <TextBlock Margin="0,16,0,4" Style="{StaticResource SectionTitle}" Text="Rooms" />
+            <ItemsControl ItemsSource="{Binding Rooms}">
+                <ItemsControl.ItemTemplate>
+                    <DataTemplate DataType="{x:Type local:RoomChoice}">
+                        <Border Margin="0,0,0,4" Padding="12,8" Style="{StaticResource Card}">
+                            <CheckBox VerticalContentAlignment="Center" IsChecked="{Binding IsChecked}">
+                                <StackPanel>
+                                    <TextBlock Text="{Binding Name}" />
+                                    <TextBlock FontSize="12" Style="{StaticResource Dim}" Text="{Binding Subtitle}" />
+                                </StackPanel>
+                            </CheckBox>
+                        </Border>
+                    </DataTemplate>
+                </ItemsControl.ItemTemplate>
+            </ItemsControl>
+
+            <TextBlock Margin="0,16,0,4" Style="{StaticResource SectionTitle}" Text="Switching" />
+            <Border Padding="12,8" Style="{StaticResource Card}">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <TextBlock VerticalAlignment="Center" Text="Computers switch" />
+                    <ComboBox Grid.Column="1" MinWidth="200" ItemsSource="{Binding SwitchOptions}" SelectedIndex="{Binding SwitchIndex}" />
+                </Grid>
+            </Border>
+            <Border Margin="0,4,0,0" Padding="12,8" Style="{StaticResource Card}">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <StackPanel>
+                        <TextBlock Text="{Binding TestFirstTitle}" />
+                        <TextBlock FontSize="12" Style="{StaticResource Dim}" Text="{Binding TestFirstSubtitle}" />
+                    </StackPanel>
+                    <ui:ToggleSwitch Grid.Column="1" VerticalAlignment="Center" IsChecked="{Binding TestFirst}" />
+                </Grid>
+            </Border>
+            <TextBlock
+                Margin="0,8,0,0"
+                FontSize="12"
+                Style="{StaticResource Dim}"
+                Text="{Binding NowWarning}"
+                Visibility="{Binding SwitchNow, Converter={StaticResource Visible}}" />
+            <TextBlock
+                Margin="0,8,0,0"
+                Foreground="{DynamicResource SystemFillColorCautionBrush}"
+                Text="{Binding RunningNote}"
+                TextWrapping="Wrap"
+                Visibility="{Binding RunningNote, Converter={StaticResource VisibleIfText}}" />
+
+            <!-- Why the last try failed, in full. -->
+            <ui:InfoBar
+                Margin="0,12,0,0"
+                IsClosable="False"
+                IsOpen="{Binding HasProblem}"
+                Message="{Binding ProblemText}"
+                Severity="Error"
+                Title="{Binding ProblemTitle}" />
+        </StackPanel>
+
+        <!-- While preparing (shutting down, checking). -->
+        <StackPanel
+            Margin="0,24"
+            VerticalAlignment="Center"
+            Visibility="{Binding Busy, Converter={StaticResource Visible}}">
+            <ui:ProgressRing Width="48" Height="48" HorizontalAlignment="Center" IsIndeterminate="True" />
+            <TextBlock
+                Margin="0,16,0,0"
+                HorizontalAlignment="Center"
+                Text="{Binding BusyText}"
+                TextAlignment="Center"
+                TextWrapping="Wrap" />
+        </StackPanel>
+    </Grid>
+</UserControl>

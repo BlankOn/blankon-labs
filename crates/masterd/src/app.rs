@@ -48,6 +48,8 @@ pub struct App {
     pub data_dir: std::path::PathBuf,
     /// Port bases of the multicast sessions running now.
     pub multicast: Mutex<std::collections::HashSet<u32>>,
+    /// TCP port of the Admin service for teachers' apps (0: off).
+    admin_port: std::sync::atomic::AtomicU16,
 }
 
 pub fn log(msg: impl AsRef<str>) {
@@ -72,7 +74,16 @@ impl App {
             vms,
             data_dir,
             multicast: Mutex::new(Default::default()),
+            admin_port: std::sync::atomic::AtomicU16::new(0),
         }
+    }
+
+    pub fn admin_port(&self) -> u16 {
+        self.admin_port.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn set_admin_port(&self, port: u16) {
+        self.admin_port.store(port, std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn emit(&self, e: event::Kind) {

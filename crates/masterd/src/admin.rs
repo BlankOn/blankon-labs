@@ -1,7 +1,9 @@
-//! The `Admin` gRPC service for `labctl` and the desktop app, on a Unix socket.
+//! The `Admin` gRPC service for `labctl` and the desktop app.
 //!
-//! Anyone may open the socket; each call is checked against the caller's uid
-//! (root and the `labmaster` group). Per-teacher accounts and roles come later.
+//! On a Unix socket: anyone may open it; each call is checked against the
+//! caller's uid (root and the `labmaster` group). Over TCP + TLS (for the app
+//! on other computers, e.g. Windows): only teachers' client certificates
+//! from the lab CA that the master still knows (`AddTeacher`).
 
 use crate::app::{ev, log, App};
 use crate::db::{JobRow, Node};
@@ -32,17 +34,111 @@ pub async fn serve(app: Arc<App>, listener: tokio::net::UnixListener) -> anyhow:
         .context("admin service")
 }
 
+/// Who is calling, put into each request by the access checks.
+#[derive(Debug, Clone)]
+pub enum Caller {
+    /// A local account on the admin socket.
+    Local(u32),
+    /// A teacher over TLS; `uid` is the local account they act as for file
+    /// paths (None: that account no longer exists).
+    Teacher { name: String, uid: Option<u32> },
+}
+
 /// Only root and the labmaster group, by the caller's uid.
-fn check_access(req: tonic::Request<()>) -> Result<tonic::Request<()>, Status> {
+fn check_access(mut req: tonic::Request<()>) -> Result<tonic::Request<()>, Status> {
     let uid = req
         .extensions()
         .get::<tonic::transport::server::UdsConnectInfo>()
         .and_then(|i| i.peer_cred)
         .map(|c| c.uid());
     match uid {
-        Some(uid) if crate::access::allowed(uid) => Ok(req),
+        Some(uid) if crate::access::allowed(uid) => {
+            req.extensions_mut().insert(Caller::Local(uid));
+            Ok(req)
+        }
         _ => Err(Status::permission_denied(format!("this account isn't in the {} group", crate::access::GROUP))),
     }
+}
+
+/// Teachers over TLS: the certificate (already verified against the lab CA
+/// by rustls) must be a teacher's, and that teacher not removed.
+fn check_teacher(app: &App, mut req: tonic::Request<()>) -> Result<tonic::Request<()>, Status> {
+    let der = req
+        .peer_certs()
+        .and_then(|c| c.first().map(|c| c.as_ref().to_vec()))
+        .ok_or_else(|| Status::unauthenticated("a teacher's certificate is needed (import the connection file)"))?;
+    let name = crate::pki::teacher_from_cert(&der)
+        .ok_or_else(|| Status::permission_denied("this certificate isn't a teacher's"))?;
+    let db = app.db();
+    let t = db
+        .teacher_cert_ok(&name, &crate::pki::cert_fingerprint(&der))
+        .map_err(internal)?
+        .ok_or_else(|| {
+            Status::permission_denied(format!(
+                "the master no longer accepts this connection file for {name}; ask the lab admin for a new one"
+            ))
+        })?;
+    let _ = db.touch_teacher(&name);
+    drop(db);
+    let uid = crate::access::uid_of(&t.account);
+    req.extensions_mut().insert(Caller::Teacher { name, uid });
+    Ok(req)
+}
+
+/// The Admin service over TCP + TLS for teachers' apps on other computers.
+pub async fn serve_tls(app: Arc<App>, addr: std::net::SocketAddr) -> anyhow::Result<()> {
+    use tonic::transport::{Certificate, Identity, ServerTlsConfig};
+    let tls = ServerTlsConfig::new()
+        .identity(Identity::from_pem(format!("{}{}", app.pki.server_pem, app.pki.ca_pem), &app.pki.server_key_pem))
+        .client_ca_root(Certificate::from_pem(&app.pki.ca_pem));
+    let check = {
+        let app = app.clone();
+        move |req| check_teacher(&app, req)
+    };
+    tonic::transport::Server::builder()
+        .tls_config(tls)?
+        .http2_keepalive_interval(Some(std::time::Duration::from_secs(15)))
+        .http2_keepalive_timeout(Some(std::time::Duration::from_secs(20)))
+        .add_service(AdminServer::with_interceptor(AdminService { app }, check))
+        .serve(addr)
+        .await
+        .context("admin service (TLS)")
+}
+
+/// Only local accounts may manage teachers (a teacher can't make more).
+fn local_only<T>(req: &Request<T>) -> Result<u32, Status> {
+    match req.extensions().get::<Caller>() {
+        Some(Caller::Local(uid)) => Ok(*uid),
+        _ => Err(Status::permission_denied("only an account on the master can manage teachers")),
+    }
+}
+
+/// The connection file a teacher imports into the app (JSON; see
+/// windows/README.md). Holds the teacher's private key: hand it over like a
+/// password.
+fn connection_file(app: &App, teacher: &str, cert_pem: &str, key_pem: &str) -> String {
+    let port = app.admin_port();
+    let host = crate::access::hostname();
+    let mut addresses: Vec<String> = app
+        .pki
+        .server_names()
+        .into_iter()
+        .filter(|n| n != labproto::MASTER_TLS_NAME && n != "localhost" && n != "127.0.0.1" && n != "::1")
+        .map(|n| if n.contains(':') { format!("[{n}]:{port}") } else { format!("{n}:{port}") })
+        .collect();
+    addresses.push(format!("{host}.local:{port}"));
+    serde_json::to_string_pretty(&serde_json::json!({
+        "format": "blankonlabs-connection",
+        "version": 1,
+        "teacher": teacher,
+        "master_name": host,
+        "addresses": addresses,
+        "admin_port": port,
+        "ca_pem": app.pki.ca_pem,
+        "cert_pem": cert_pem,
+        "key_pem": key_pem,
+    }))
+    .unwrap_or_default()
 }
 
 fn internal(e: anyhow::Error) -> Status {
@@ -80,10 +176,10 @@ fn check_room(room: &str) -> Result<(), Status> {
 
 /// The uid of the process on the other end of the admin socket.
 fn caller<T>(req: &Request<T>) -> Option<u32> {
-    req.extensions()
-        .get::<tonic::transport::server::UdsConnectInfo>()
-        .and_then(|i| i.peer_cred)
-        .map(|c| c.uid())
+    match req.extensions().get::<Caller>()? {
+        Caller::Local(uid) => Some(*uid),
+        Caller::Teacher { uid, .. } => *uid,
+    }
 }
 
 /// A file named by the caller, checked to be one they may read (empty: none).
@@ -393,6 +489,64 @@ impl Admin for AdminService {
             .map(job_info)
             .collect();
         Ok(Response::new(JobList { jobs }))
+    }
+
+    async fn add_teacher(&self, req: Request<labproto::AddTeacherRequest>) -> Res<labproto::TeacherFile> {
+        let uid = local_only(&req)?;
+        let r = req.into_inner();
+        check_name(&r.name)?;
+        let account = if r.account.is_empty() {
+            crate::access::name_of(uid).ok_or_else(|| Status::internal("can't find your account's name"))?
+        } else {
+            crate::access::uid_of(&r.account)
+                .ok_or_else(|| Status::invalid_argument(format!("there's no account named {} on the master", r.account)))?;
+            r.account.clone()
+        };
+        let (cert_pem, key_pem) = self.app.pki.issue_teacher(&r.name).map_err(internal)?;
+        let der = {
+            use rustls_pki_types::pem::PemObject;
+            rustls_pki_types::CertificateDer::from_pem_slice(cert_pem.as_bytes())
+                .map_err(|e| Status::internal(e.to_string()))?
+        };
+        self.app
+            .db()
+            .add_teacher(&r.name, &account, &crate::pki::cert_fingerprint(&der))
+            .map_err(|e| Status::already_exists(e.to_string()))?;
+        let json = connection_file(&self.app, &r.name, &cert_pem, &key_pem);
+        log(format!("teacher {} added (acts as {account})", r.name));
+        Ok(Response::new(labproto::TeacherFile { name: r.name, json }))
+    }
+
+    async fn list_teachers(&self, req: Request<Empty>) -> Res<labproto::TeacherList> {
+        local_only(&req)?;
+        let teachers = self
+            .app
+            .db()
+            .teachers()
+            .map_err(internal)?
+            .into_iter()
+            .map(|t| labproto::TeacherInfo { name: t.name, account: t.account, created_at: t.created_at, last_seen: t.last_seen })
+            .collect();
+        Ok(Response::new(labproto::TeacherList { teachers }))
+    }
+
+    async fn remove_teacher(&self, req: Request<labproto::TeacherName>) -> Res<Empty> {
+        local_only(&req)?;
+        let name = req.into_inner().name;
+        if !self.app.db().remove_teacher(&name).map_err(internal)? {
+            return Err(Status::not_found(format!("no teacher named {name}")));
+        }
+        log(format!("teacher {name} removed"));
+        Ok(Response::new(Empty {}))
+    }
+
+    async fn who_am_i(&self, req: Request<Empty>) -> Res<labproto::WhoAmIReply> {
+        let who = match req.extensions().get::<Caller>() {
+            Some(Caller::Local(uid)) => format!("local user {}", crate::access::name_of(*uid).unwrap_or_else(|| uid.to_string())),
+            Some(Caller::Teacher { name, .. }) => format!("teacher {name}"),
+            None => "unknown".into(),
+        };
+        Ok(Response::new(labproto::WhoAmIReply { who, master_name: crate::access::hostname() }))
     }
 
     type VmDisplayStream = Pin<Box<dyn Stream<Item = Result<labproto::DisplayData, Status>> + Send>>;

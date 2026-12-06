@@ -1,0 +1,55 @@
+<UserControl
+    x:Class="BlankOnLabs.Dialogs.NewVmView"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
+    xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+    xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+    xmlns:local="clr-namespace:BlankOnLabs.Dialogs"
+    mc:Ignorable="d"
+    d:DataContext="{d:DesignInstance Type=local:NewVmViewModel}"
+    MinWidth="440">
+    <StackPanel>
+        <TextBlock Text="Name" FontWeight="SemiBold" />
+        <ui:TextBox Margin="0,4,0,0" Text="{Binding Name, UpdateSourceTrigger=PropertyChanged}" />
+
+        <Grid Margin="0,12,0,0">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="12" />
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="12" />
+                <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
+            <StackPanel>
+                <TextBlock Text="Memory (GB)" FontWeight="SemiBold" />
+                <ui:NumberBox Margin="0,4,0,0" Minimum="1" Maximum="64" MaxDecimalPlaces="0" SmallChange="1" Value="{Binding MemoryGb}" />
+            </StackPanel>
+            <StackPanel Grid.Column="2">
+                <TextBlock Text="Processors" FontWeight="SemiBold" />
+                <ui:NumberBox Margin="0,4,0,0" Minimum="1" Maximum="32" MaxDecimalPlaces="0" SmallChange="1" Value="{Binding Cpus}" />
+            </StackPanel>
+            <StackPanel Grid.Column="4">
+                <TextBlock Text="Disk (GB)" FontWeight="SemiBold" />
+                <ui:NumberBox Margin="0,4,0,0" Minimum="8" Maximum="2000" MaxDecimalPlaces="0" SmallChange="1" Value="{Binding DiskGb}" />
+            </StackPanel>
+        </Grid>
+
+        <TextBlock Margin="0,16,0,0" Text="Start From" FontWeight="SemiBold" />
+        <ComboBox Margin="0,4,0,0" ItemsSource="{Binding Sources}" SelectedIndex="{Binding SourceIndex}" />
+
+        <StackPanel Visibility="{Binding NeedsPath, Converter={StaticResource Visible}}">
+            <TextBlock Margin="0,12,0,0" Text="{Binding PathTitle}" FontWeight="SemiBold" />
+            <ui:TextBox
+                Margin="0,4,0,0"
+                FontFamily="Cascadia Mono, Consolas, Courier New"
+                PlaceholderText="{Binding PathHint}"
+                Text="{Binding Path, UpdateSourceTrigger=PropertyChanged}" />
+            <TextBlock
+                Margin="0,4,0,0"
+                FontSize="12"
+                Style="{StaticResource Dim}"
+                Text="The file must be on the master, not on this computer." />
+        </StackPanel>
+    </StackPanel>
+</UserControl>

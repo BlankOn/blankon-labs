@@ -1,0 +1,204 @@
+<Page
+    x:Class="BlankOnLabs.Views.VmsPage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
+    xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+    xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+    xmlns:local="clr-namespace:BlankOnLabs"
+    xmlns:core="clr-namespace:BlankOnLabs.Core;assembly=BlankOnLabs.Core"
+    xmlns:vm="clr-namespace:BlankOnLabs.ViewModels"
+    mc:Ignorable="d"
+    d:DataContext="{d:DesignInstance Type=vm:VmsViewModel}"
+    Title="Virtual Machines">
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+
+        <Grid Margin="24,16,24,8">
+            <TextBlock Style="{StaticResource PageTitle}" Text="Virtual Machines" />
+            <ui:Button
+                HorizontalAlignment="Right"
+                Appearance="Primary"
+                Command="{Binding NewVmCommand}"
+                Content="New Virtual Machine"
+                Icon="{ui:SymbolIcon Add24}"
+                ToolTip="New Virtual Machine" />
+        </Grid>
+
+        <ScrollViewer Grid.Row="1" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
+            <Grid MaxWidth="900" Margin="24,0,24,24">
+                <!-- No VMs yet. -->
+                <StackPanel
+                    MaxWidth="520"
+                    Margin="0,64,0,0"
+                    HorizontalAlignment="Center"
+                    Visibility="{Binding IsEmpty, Converter={StaticResource Visible}}">
+                    <ui:SymbolIcon
+                        HorizontalAlignment="Center"
+                        FontSize="56"
+                        Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                        Symbol="Desktop24" />
+                    <TextBlock
+                        Margin="0,16,0,0"
+                        HorizontalAlignment="Center"
+                        FontSize="22"
+                        FontWeight="SemiBold"
+                        Text="{x:Static core:Texts.NoVmsTitle}" />
+                    <TextBlock
+                        Margin="0,8,0,0"
+                        Style="{StaticResource Dim}"
+                        Text="{x:Static core:Texts.NoVmsBody}"
+                        TextAlignment="Center" />
+                    <ui:Button
+                        Margin="0,20,0,0"
+                        HorizontalAlignment="Center"
+                        Appearance="Primary"
+                        Command="{Binding NewVmCommand}"
+                        Content="New Virtual Machine" />
+                </StackPanel>
+
+                <ItemsControl ItemsSource="{Binding Vms}">
+                    <ItemsControl.ItemTemplate>
+                        <DataTemplate DataType="{x:Type vm:VmCardViewModel}">
+                            <StackPanel Margin="0,12,0,8">
+                                <!-- Heading: name, specs, buttons. -->
+                                <Grid Margin="0,0,0,8">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel VerticalAlignment="Center">
+                                        <TextBlock Style="{StaticResource SectionTitle}" Text="{Binding Name}" />
+                                        <TextBlock FontSize="12" Style="{StaticResource Dim}" Text="{Binding Specs}" />
+                                    </StackPanel>
+                                    <StackPanel Grid.Column="1" VerticalAlignment="Center" Orientation="Horizontal">
+                                        <ui:Button
+                                            Command="{Binding DeployCommand}"
+                                            Content="Deploy…"
+                                            IsEnabled="{Binding CanDeploy}"
+                                            ToolTip="{x:Static core:Texts.DeployTooltip}"
+                                            ToolTipService.ShowOnDisabled="True" />
+                                        <ui:Button
+                                            Margin="6,0,0,0"
+                                            Appearance="Primary"
+                                            Command="{Binding StartCommand}"
+                                            Content="Start"
+                                            Icon="{ui:SymbolIcon Play24}"
+                                            Visibility="{Binding IsOff, Converter={StaticResource Visible}}" />
+                                        <ui:Button
+                                            Margin="6,0,0,0"
+                                            Appearance="Primary"
+                                            Command="{Binding OpenScreenCommand}"
+                                            Content="Open Screen"
+                                            Icon="{ui:SymbolIcon Window24}"
+                                            Visibility="{Binding IsOn, Converter={StaticResource Visible}}" />
+                                        <ui:ProgressRing
+                                            Width="20"
+                                            Height="20"
+                                            Margin="12,0,6,0"
+                                            IsIndeterminate="True"
+                                            Visibility="{Binding IsTransitioning, Converter={StaticResource Visible}}" />
+                                        <ui:Button
+                                            Margin="6,0,0,0"
+                                            local:Menu.OpenOnClick="True"
+                                            Appearance="Transparent"
+                                            Icon="{ui:SymbolIcon MoreHorizontal24}"
+                                            ToolTip="More">
+                                            <ui:Button.ContextMenu>
+                                                <ContextMenu>
+                                                    <MenuItem Command="{Binding ShutdownCommand}" Header="Shut Down" Visibility="{Binding ShowPower, Converter={StaticResource Visible}}" />
+                                                    <MenuItem Command="{Binding ForceOffCommand}" Header="Force Off…" Visibility="{Binding ShowPower, Converter={StaticResource Visible}}" />
+                                                    <Separator Visibility="{Binding ShowPower, Converter={StaticResource Visible}}" />
+                                                    <MenuItem Command="{Binding InsertIsoCommand}" Header="Insert Installer ISO…" />
+                                                    <MenuItem Command="{Binding EjectCommand}" Header="Eject ISO" Visibility="{Binding HasIso, Converter={StaticResource Visible}}" />
+                                                    <Separator Visibility="{Binding IsOff, Converter={StaticResource Visible}}" />
+                                                    <MenuItem Command="{Binding DeleteCommand}" Header="Delete…" Visibility="{Binding IsOff, Converter={StaticResource Visible}}" />
+                                                </ContextMenu>
+                                            </ui:Button.ContextMenu>
+                                        </ui:Button>
+                                    </StackPanel>
+                                </Grid>
+
+                                <!-- The latest deploy: click for its progress. -->
+                                <ui:CardAction
+                                    Margin="0,0,0,4"
+                                    Command="{Binding Deploy.ShowCommand}"
+                                    Icon="{ui:SymbolIcon Send24}"
+                                    Visibility="{Binding HasDeploy, Converter={StaticResource Visible}}">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <StackPanel>
+                                            <TextBlock Text="{Binding Deploy.Title}" />
+                                            <TextBlock FontSize="12" Style="{StaticResource Dim}" Text="{Binding Deploy.Summary}" />
+                                        </StackPanel>
+                                        <ProgressBar
+                                            Grid.Column="1"
+                                            Width="90"
+                                            Height="4"
+                                            Margin="12,0"
+                                            VerticalAlignment="Center"
+                                            Maximum="100"
+                                            Value="{Binding Deploy.Progress, Mode=OneWay}"
+                                            Visibility="{Binding Deploy.Active, Converter={StaticResource Visible}}" />
+                                    </Grid>
+                                </ui:CardAction>
+
+                                <!-- Installer ISO. -->
+                                <ui:CardControl
+                                    Margin="0,0,0,4"
+                                    Icon="{ui:SymbolIcon Cd16}"
+                                    Visibility="{Binding HasIso, Converter={StaticResource Visible}}">
+                                    <ui:CardControl.Header>
+                                        <StackPanel ToolTip="{Binding IsoPath}">
+                                            <TextBlock Text="Installer ISO" />
+                                            <TextBlock FontSize="12" Style="{StaticResource Dim}" Text="{Binding IsoFile}" />
+                                        </StackPanel>
+                                    </ui:CardControl.Header>
+                                    <ui:Button Appearance="Transparent" Command="{Binding EjectCommand}" Content="Eject" />
+                                </ui:CardControl>
+
+                                <!-- Snapshots, newest first. -->
+                                <ItemsControl ItemsSource="{Binding Snapshots}">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate DataType="{x:Type vm:SnapshotRowViewModel}">
+                                            <ui:CardControl Margin="0,0,0,4" Icon="{ui:SymbolIcon Camera24}">
+                                                <ui:CardControl.Header>
+                                                    <StackPanel>
+                                                        <TextBlock Text="{Binding Label}" />
+                                                        <TextBlock FontSize="12" Style="{StaticResource Dim}" Text="{Binding Subtitle}" />
+                                                    </StackPanel>
+                                                </ui:CardControl.Header>
+                                                <StackPanel Orientation="Horizontal">
+                                                    <ui:Button Appearance="Transparent" Command="{Binding RestoreCommand}" Content="Restore…" />
+                                                    <ui:Button
+                                                        Margin="4,0,0,0"
+                                                        Appearance="Transparent"
+                                                        Command="{Binding DeleteCommand}"
+                                                        Icon="{ui:SymbolIcon Delete24}"
+                                                        ToolTip="Delete Snapshot" />
+                                                </StackPanel>
+                                            </ui:CardControl>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+
+                                <ui:CardAction
+                                    Command="{Binding TakeSnapshotCommand}"
+                                    Icon="{ui:SymbolIcon Camera24}"
+                                    IsChevronVisible="False">
+                                    <TextBlock Text="Take Snapshot…" />
+                                </ui:CardAction>
+                            </StackPanel>
+                        </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                </ItemsControl>
+            </Grid>
+        </ScrollViewer>
+    </Grid>
+</Page>

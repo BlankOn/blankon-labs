@@ -1,0 +1,64 @@
+<Page
+    x:Class="BlankOnLabs.Views.ConnectionPage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
+    xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+    xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+    xmlns:vm="clr-namespace:BlankOnLabs.ViewModels"
+    mc:Ignorable="d"
+    d:DataContext="{d:DesignInstance Type=vm:MainViewModel}"
+    Title="Connection">
+    <ScrollViewer HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
+        <StackPanel MaxWidth="900" Margin="24,16,24,24">
+            <TextBlock Style="{StaticResource PageTitle}" Text="Connection" />
+
+            <ui:CardControl Margin="0,16,0,4" Icon="{ui:SymbolIcon Server24}">
+                <ui:CardControl.Header>
+                    <StackPanel>
+                        <TextBlock Text="Master" />
+                        <TextBlock FontSize="12" Style="{StaticResource Dim}" Text="{Binding Address}" />
+                    </StackPanel>
+                </ui:CardControl.Header>
+                <TextBlock FontWeight="SemiBold" Text="{Binding MasterName}" />
+            </ui:CardControl>
+            <ui:CardControl Margin="0,0,0,4" Icon="{ui:SymbolIcon Person24}">
+                <ui:CardControl.Header>
+                    <StackPanel>
+                        <TextBlock Text="Teacher" />
+                        <TextBlock FontSize="12" Style="{StaticResource Dim}" Text="{Binding Who}" />
+                    </StackPanel>
+                </ui:CardControl.Header>
+                <TextBlock FontWeight="SemiBold" Text="{Binding Teacher}" />
+            </ui:CardControl>
+
+            <TextBlock Margin="0,20,0,8" Style="{StaticResource SectionTitle}" Text="Other Labs" Visibility="{Binding HasOtherConnections, Converter={StaticResource Visible}}" />
+            <ItemsControl ItemsSource="{Binding OtherConnections}">
+                <ItemsControl.ItemTemplate>
+                    <DataTemplate DataType="{x:Type vm:ConnectionChoice}">
+                        <ui:CardControl Margin="0,0,0,4" Icon="{ui:SymbolIcon PlugDisconnected24}">
+                            <ui:CardControl.Header>
+                                <TextBlock Text="{Binding Title}" />
+                            </ui:CardControl.Header>
+                            <ui:Button Command="{Binding UseCommand}" Content="Switch" />
+                        </ui:CardControl>
+                    </DataTemplate>
+                </ItemsControl.ItemTemplate>
+            </ItemsControl>
+
+            <StackPanel Margin="0,20,0,0" Orientation="Horizontal">
+                <ui:Button Command="{Binding ImportCommand}" Content="Import Connection File…" Icon="{ui:SymbolIcon ArrowImport24}" />
+                <ui:Button
+                    Margin="8,0,0,0"
+                    Appearance="Danger"
+                    Command="{Binding RemoveConnectionCommand}"
+                    Content="Remove This Connection…" />
+            </StackPanel>
+            <TextBlock
+                Margin="0,12,0,0"
+                FontSize="12"
+                Style="{StaticResource Dim}"
+                Text="Connection files are kept for your Windows account only. The lab admin makes them on the master with labctl teacher add." />
+        </StackPanel>
+    </ScrollViewer>
+</Page>

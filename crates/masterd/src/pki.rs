@@ -127,6 +127,37 @@ impl Pki {
     }
 }
 
+/// Common names of teacher certificates start with this; node ids never do.
+pub const TEACHER_CN_PREFIX: &str = "teacher:";
+
+impl Pki {
+    /// A new key and client certificate for a teacher using the app from
+    /// another computer: (certificate PEM, PKCS#8 key PEM). The key is made
+    /// here because it goes into a connection file the admin hands over.
+    pub fn issue_teacher(&self, name: &str) -> Result<(String, String)> {
+        let key = KeyPair::generate()?;
+        let mut params = CertificateParams::new(Vec::<String>::new())?;
+        params.distinguished_name = dn(&format!("{TEACHER_CN_PREFIX}{name}"));
+        params.is_ca = IsCa::ExplicitNoCa;
+        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        let cert = params.signed_by(&key, &self.ca_cert, &self.ca_key)?;
+        Ok((cert.pem(), key.serialize_pem()))
+    }
+}
+
+/// SHA-256 of a certificate (DER), hex: how the master recognises a
+/// teacher's certificate (removing the teacher forgets it).
+pub fn cert_fingerprint(der: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(der).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The teacher name in a verified client certificate, if it is a teacher's.
+pub fn teacher_from_cert(der: &[u8]) -> Option<String> {
+    node_id_from_cert(der)?.strip_prefix(TEACHER_CN_PREFIX).map(str::to_string)
+}
+
 impl Pki {
     /// DNS names and IP addresses in the master's certificate.
     pub fn server_names(&self) -> Vec<String> {
@@ -182,5 +213,12 @@ mod tests {
         assert_eq!(node_id_from_cert(&der).as_deref(), Some("node-1234"));
         assert!(init(dir.path(), &[]).is_err(), "must not overwrite an existing CA");
         assert_eq!(pki.server_names(), vec!["labmaster".to_string(), "10.0.2.2".to_string(), "localhost".to_string()]);
+
+        let (cert, key) = pki.issue_teacher("budi").unwrap();
+        assert!(key.contains("BEGIN PRIVATE KEY"));
+        let der = CertificateDer::from_pem_slice(cert.as_bytes()).unwrap();
+        assert_eq!(teacher_from_cert(&der).as_deref(), Some("budi"));
+        assert_eq!(teacher_from_cert(&CertificateDer::from_pem_slice(cert_pem.as_bytes()).unwrap()), None);
+        assert_eq!(cert_fingerprint(&der).len(), 64);
     }
 }

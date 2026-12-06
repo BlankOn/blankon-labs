@@ -85,6 +85,7 @@ pub async fn serve_discovery(app: Arc<App>, addr: std::net::SocketAddr) -> Resul
             pairing: app.current_pin().is_some(),
             ca: ca.clone(),
             name: name.clone(),
+            admin_port: app.admin_port(),
         };
         let _ = sock.send_to(&answer.encode(), from).await;
     }
