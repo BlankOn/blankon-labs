@@ -94,7 +94,38 @@ Fine for trying the app, not for running a lab.
 - the GTK app packaged with its runtime, or a native Windows client later;
 - an installer that sets up the service and firewall rules.
 
-## 6. Recommendation
+## 6. Desktop app on Windows: WPF (decided)
+
+GTK4 on Windows means shipping GLib, Pango, Cairo, HarfBuzz, libadwaita and
+icons (50–100 MB) and still looking like GNOME. Considered instead: Tauri
+(WebView2), Slint, a web UI served by the master, egui/iced, and native
+WinUI 3 / WPF.
+
+**Decision: a native WPF app (C#, .NET) for Windows.** GTK stays the app on
+Linux. Two clients of the same `Admin` service:
+
+- gRPC client generated from `crates/proto/proto/lab.proto` (Grpc.Net.Client
+  + Grpc.Tools); the proto stays the single source of truth, so both apps
+  get every new feature by regenerating.
+- Transport: the daemon's Admin service must be reachable from Windows:
+  localhost TCP when the master runs in WSL2 (mirrored networking shares
+  localhost) or on the network for a remote master (option 1). Either way
+  it needs TLS and teacher authentication instead of the Unix socket's
+  group check (e.g. a per-teacher client certificate from the lab CA, or
+  Windows sign-in mapped to allowed accounts).
+- VM screen: a small RFB client in C# (Raw + CopyRect + DesktopSize + Cursor,
+  as `crates/gui/src/vnc.rs` does: a few hundred lines) drawing into a
+  `WriteableBitmap`, carried over the `VmDisplay` stream as on Linux.
+- Same screens as the GTK app: computers by room, adding computers (PIN),
+  jobs, VMs with snapshots and the screen window, Deploy with progress.
+- Packaging: framework-dependent (.NET runtime installed once, small app) or
+  self-contained (~60 MB, nothing else needed); an MSI that also installs or
+  connects to the master.
+
+Cost: a second UI codebase to keep in step with the GTK one. Mitigation: all
+logic stays in the master; the apps only show state and send requests.
+
+## 7. Recommendation
 
 1. Option 1 first: remote admin over TLS with teacher accounts. Most of it is
    needed for several teachers anyway.
