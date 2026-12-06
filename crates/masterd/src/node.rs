@@ -164,6 +164,60 @@ async fn pair(app: Arc<App>, mut inbound: Streaming<PairMsg>, tx: mpsc::Unbounde
 impl Node for NodeService {
     type PairStream = Out<PairReply>;
     type SessionStream = Out<MasterMsg>;
+    type FetchImageStream = Out<labproto::ImageChunk>;
+
+    /// An image stream file, from an offset, for nodes with a certificate.
+    async fn fetch_image(
+        &self,
+        req: Request<labproto::FetchImageRequest>,
+    ) -> Result<Response<Self::FetchImageStream>, Status> {
+        let node_id = req
+            .peer_certs()
+            .and_then(|certs| certs.first().and_then(|c| node_id_from_cert(c.as_ref())))
+            .ok_or_else(|| Status::unauthenticated("client certificate required"))?;
+        let name = match self.app.db().node(&node_id).map_err(internal)? {
+            Some(n) => n.name,
+            None => return Err(Status::permission_denied("unknown or revoked node")),
+        };
+        let r = req.into_inner();
+        let stream = self
+            .app
+            .db()
+            .stream(&r.stream)
+            .map_err(internal)?
+            .ok_or_else(|| Status::not_found(format!("no image stream {}", r.stream)))?;
+        if r.offset > stream.size {
+            return Err(Status::out_of_range("offset past the end"));
+        }
+        let mut file = std::fs::File::open(&stream.path)
+            .map_err(|e| Status::not_found(format!("{}: {e}", stream.path)))?;
+        log(format!("{name} fetches {} from byte {}", r.stream, r.offset));
+        let (tx, rx) = mpsc::channel(8);
+        tokio::task::spawn_blocking(move || {
+            use std::io::{Read, Seek, SeekFrom};
+            if let Err(e) = file.seek(SeekFrom::Start(r.offset)) {
+                let _ = tx.blocking_send(Err(Status::internal(e.to_string())));
+                return;
+            }
+            let mut buf = vec![0u8; 256 * 1024];
+            loop {
+                match file.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let chunk = labproto::ImageChunk { data: buf[..n].to_vec() };
+                        if tx.blocking_send(Ok(chunk)).is_err() {
+                            break; // the node went away
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.blocking_send(Err(Status::internal(e.to_string())));
+                        break;
+                    }
+                }
+            }
+        });
+        Ok(Response::new(Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx))))
+    }
 
     async fn pair(&self, req: Request<Streaming<PairMsg>>) -> Result<Response<Self::PairStream>, Status> {
         let app = self.app.clone();
@@ -192,7 +246,7 @@ impl Node for NodeService {
         };
 
         let (tx, rx) = mpsc::unbounded_channel();
-        let (serial, mut killed) = app.connect(&node_id, tx.clone());
+        let (serial, mut killed) = app.connect(&node_id, tx.clone(), req.local_addr());
         log(format!("{name} connected"));
         let mut inbound = req.into_inner();
         tokio::spawn(async move {
@@ -260,7 +314,7 @@ fn handle(app: &App, node_id: &str, tx: &ToAgent, m: AgentMsg) -> Result<()> {
                 return Ok(());
             }
             let state = u.state();
-            app.db().set_job_state(u.job_id, state, &u.message)?;
+            app.db().set_job_progress(u.job_id, state, &u.message, u.percent)?;
             log(format!("job {}: {} {}", u.job_id, state.short(), u.message));
             app.emit(event::Kind::Jobs);
             if state.is_done() {

@@ -1,6 +1,6 @@
 //! labctl: command-line tool for the BlankOn Labs master.
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use labclient::{Client, Target};
 use labproto::{Job, JobInfo, JobState};
@@ -74,6 +74,32 @@ enum Cmd {
     Vm {
         #[command(subcommand)]
         cmd: VmCmd,
+    },
+    /// Save a VM as the next image version and send it to rooms. The VM
+    /// must be off.
+    Deploy {
+        vm: String,
+        /// Room to deploy to (repeatable).
+        #[arg(long = "room", required = true)]
+        rooms: Vec<String>,
+        /// Restart the computers now (default: they switch at their next restart).
+        #[arg(long)]
+        now: bool,
+        /// Try it on one computer first; the rest once it is back.
+        #[arg(long)]
+        test_first: bool,
+        /// Wait until every online computer has it.
+        #[arg(long)]
+        wait: bool,
+    },
+    /// Recent deploys.
+    Deploys,
+    /// Whether a VM can be deployed (it must be off).
+    CheckDeploy { vm: String },
+    /// Put a room back on the image it ran before its last deploy.
+    GoBack {
+        #[arg(long)]
+        room: String,
     },
     /// Print changes as they happen.
     Watch,
@@ -184,18 +210,22 @@ async fn run() -> Result<()> {
             if nodes.is_empty() {
                 println!("No nodes yet. Start adding computers with `labctl add --room <room>`.");
             }
-            println!("{:<10} {:<8} {:<8} {:<14} {:<10} {:<10} USERS", "NAME", "ROOM", "STATE", "HOST", "ROOT", "PHASE");
+            println!(
+                "{:<10} {:<8} {:<8} {:<14} {:<10} {:<10} {:<14} USERS",
+                "NAME", "ROOM", "STATE", "HOST", "ROOT", "PHASE", "IMAGE"
+            );
             for n in nodes {
                 let f = n.facts.clone().unwrap_or_default();
                 let state = if n.online { "online".to_string() } else { format!("off {}", ago(n.last_seen)) };
                 println!(
-                    "{:<10} {:<8} {:<8} {:<14} {:<10} {:<10} {}",
+                    "{:<10} {:<8} {:<8} {:<14} {:<10} {:<10} {:<14} {}",
                     n.name,
                     n.room,
                     state,
                     f.hostname,
                     f.root_subvol,
                     f.phase,
+                    if f.system_image.is_empty() { "-" } else { &f.system_image },
                     f.users.join(",")
                 );
             }
@@ -290,6 +320,61 @@ async fn run() -> Result<()> {
                 );
             }
         }
+        Cmd::Deploy { vm, rooms, now, test_first, wait } => {
+            let d = c.deploy(labproto::DeployRequest { vm, rooms, reboot_now: now, test_first }).await?;
+            println!("Deploy {}: saving {} as {}.", d.id, d.vm, d.image);
+            if wait {
+                let mut last = String::new();
+                let d = loop {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    let d = c.deploys().await?.into_iter().find(|x| x.id == d.id).context("the deploy vanished")?;
+                    let line = format!("{}: {}", deploy_state(&d), d.message);
+                    if line != last {
+                        println!("  {line}");
+                        last = line;
+                    }
+                    if matches!(d.state(), labproto::DeployState::Done | labproto::DeployState::Failed) {
+                        break d;
+                    }
+                };
+                if d.state() == labproto::DeployState::Failed {
+                    bail!("deploy failed");
+                }
+                let failed = c.jobs().await?.into_iter().any(|j| d.job_ids.contains(&j.id) && j.state() == JobState::Failed);
+                if failed {
+                    bail!("some computers failed");
+                }
+            }
+        }
+        Cmd::Deploys => {
+            println!("{:<4} {:<16} {:<18} {:<8} {:>9} {:>9}  ROOMS / MESSAGE", "ID", "IMAGE", "WHEN", "STATE", "WHOLE", "CHANGES");
+            for d in c.deploys().await? {
+                println!(
+                    "{:<4} {:<16} {:<18} {:<8} {:>9} {:>9}  {}: {}",
+                    d.id,
+                    d.image,
+                    ago(d.created_at),
+                    deploy_state(&d),
+                    mb(d.full_bytes),
+                    if d.delta_bytes > 0 { mb(d.delta_bytes) } else { "-".into() },
+                    d.rooms.join(", "),
+                    d.message
+                );
+            }
+        }
+        Cmd::CheckDeploy { vm } => {
+            let r = c.check_deploy(&vm).await?;
+            if r.ok {
+                println!("{vm} can be deployed: {} in {}.", r.os, r.subvolume);
+            } else {
+                bail!("{}", r.problem);
+            }
+        }
+        Cmd::GoBack { room } => {
+            for j in c.go_back(&room).await? {
+                println!("job {} for {}: {}", j.id, j.node_name, describe(&j));
+            }
+        }
         Cmd::Watch => {
             let mut events = c.watch().await?;
             println!("Watching (Ctrl+C to stop)...");
@@ -299,6 +384,21 @@ async fn run() -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn deploy_state(d: &labproto::DeployInfo) -> &'static str {
+    match d.state() {
+        labproto::DeployState::Saving => "saving",
+        labproto::DeployState::Testing => "testing",
+        labproto::DeployState::Sending => "sending",
+        labproto::DeployState::Done => "done",
+        labproto::DeployState::Failed => "failed",
+        labproto::DeployState::Unspecified => "?",
+    }
+}
+
+fn mb(b: u64) -> String {
+    format!("{} MB", b.div_ceil(1 << 20))
 }
 
 fn describe(j: &JobInfo) -> String {

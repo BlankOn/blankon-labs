@@ -16,6 +16,8 @@ struct Conn {
     /// Distinguishes a reconnect from the connection it replaces.
     serial: u64,
     tx: ToAgent,
+    /// This master's address on the connection: on the node's network.
+    local: Option<std::net::SocketAddr>,
     /// Dropping this ends the session (the reader waits on the other end).
     _kill: oneshot::Sender<()>,
 }
@@ -43,6 +45,9 @@ pub struct App {
     pub events: broadcast::Sender<event::Kind>,
     next_serial: Mutex<u64>,
     pub vms: Arc<crate::vm::Vms>,
+    pub data_dir: std::path::PathBuf,
+    /// Port bases of the multicast sessions running now.
+    pub multicast: Mutex<std::collections::HashSet<u32>>,
 }
 
 pub fn log(msg: impl AsRef<str>) {
@@ -54,7 +59,7 @@ pub fn ev(kind: event::Kind) -> Event {
 }
 
 impl App {
-    pub fn new(db: Db, pki: Pki, port: u16, vms: Arc<crate::vm::Vms>) -> App {
+    pub fn new(db: Db, pki: Pki, port: u16, vms: Arc<crate::vm::Vms>, data_dir: std::path::PathBuf) -> App {
         let (events, _) = broadcast::channel(64);
         App {
             db: Mutex::new(db),
@@ -65,6 +70,8 @@ impl App {
             events,
             next_serial: Mutex::new(0),
             vms,
+            data_dir,
+            multicast: Mutex::new(Default::default()),
         }
     }
 
@@ -82,15 +89,25 @@ impl App {
 
     /// Registers a connection, replacing (and so ending) any older one.
     /// The returned receiver fires when the session should end.
-    pub fn connect(&self, node_id: &str, tx: ToAgent) -> (u64, oneshot::Receiver<()>) {
+    pub fn connect(
+        &self,
+        node_id: &str,
+        tx: ToAgent,
+        local: Option<std::net::SocketAddr>,
+    ) -> (u64, oneshot::Receiver<()>) {
         let serial = {
             let mut n = self.next_serial.lock().expect("serial");
             *n += 1;
             *n
         };
         let (kill, killed) = oneshot::channel();
-        self.conns.lock().expect("conns").insert(node_id.to_string(), Conn { serial, tx, _kill: kill });
+        self.conns.lock().expect("conns").insert(node_id.to_string(), Conn { serial, tx, local, _kill: kill });
         (serial, killed)
+    }
+
+    /// The master's own address on a node's connection.
+    pub fn local_addr(&self, node_id: &str) -> Option<std::net::SocketAddr> {
+        self.conns.lock().expect("conns").get(node_id).and_then(|c| c.local)
     }
 
     /// Removes a connection unless a newer one already replaced it.
@@ -184,7 +201,18 @@ impl App {
             }
             db.next_queued_job(node_id)?
         };
-        if let Some(job) = next {
+        if let Some(mut job) = next {
+            // A multicast session that is over can't be joined: unicast.
+            if let Some(labproto::job::Kind::InstallImage(i)) = job.job.kind.as_mut() {
+                let over = i
+                    .multicast
+                    .as_ref()
+                    .is_some_and(|m| !self.multicast.lock().expect("multicast").contains(&m.portbase));
+                if over {
+                    i.multicast = None;
+                    self.db().set_job(job.id, &job.job)?;
+                }
+            }
             let msg = master_msg::Msg::RunJob(RunJob { job_id: job.id, job: Some(job.job.clone()) });
             if self.send(node_id, msg) {
                 self.db().set_job_state(job.id, JobState::Dispatched, "")?;

@@ -4,6 +4,7 @@
 //! /run/labmaster/labmaster.sock).
 
 mod actions;
+mod deploy;
 mod fmt;
 mod rt;
 mod ui;
@@ -30,6 +31,7 @@ const CSS: &str = "
   color: var(--accent-color, #3584e4);
 }
 .pin-code { font-family: monospace; font-size: 3.2em; font-weight: 800; letter-spacing: 6px; }
+.deploy-problem { padding: 12px; }
 .command {
   padding: 12px;
   border-radius: 12px;

@@ -342,14 +342,9 @@ fn configure_new_root(r: &Runner, new_root: &Path, f: &Facts) -> Result<()> {
     };
     r.write(&fstab_path, &new_fstab(&old))?;
 
-    for sv in MOUNTED {
-        r.mkdir(&new_root.join(rel(sv.mountpoint)))?;
-    }
+    install_agent(r, new_root)?;
 
-    // The agent itself, and the unit that finishes adoption on first boot.
-    let exe = std::env::current_exe().context("finding own executable")?;
-    let bin = new_root.join(rel(layout::AGENT_BIN));
-    r.run("install", &["-D", "-m", "0755", s(&exe), s(&bin)])?;
+    // The unit that finishes adoption on first boot (adoption only).
     r.write(
         &new_root.join("etc/systemd/system").join(FINALIZE_UNIT),
         &format!(
@@ -368,9 +363,39 @@ fn configure_new_root(r: &Runner, new_root: &Path, f: &Facts) -> Result<()> {
             layout::AGENT_BIN
         ),
     )?;
+    let root_arg = format!("--root={}", new_root.display());
+    r.run("systemctl", &[&root_arg, "enable", FINALIZE_UNIT])?;
+
+    // State lives on @agent, outside @.
+    let state_dir = at_top("@agent");
+    let state = State {
+        phase: Phase::PendingFinalize,
+        original_subvol: f.orig_subvol.clone(),
+        firmware: if f.uefi { "uefi" } else { "bios" }.into(),
+        boot_disk: f.disk.clone(),
+        adopted_at: now(),
+    };
+    r.write(&state_dir.join("state.json"), &state.to_json()?)?;
+    r.write(&state_dir.join(PENDING_MARKER), "")?;
+    Ok(())
+}
+
+/// Puts the agent machinery into the system tree at `root`: mountpoints for
+/// the subvolumes, the running agent binary, labagent.service (enabled), no
+/// unattended upgrades, and update-grub diverted. Used by adoption and by every
+/// switch to an image, which may come from a machine that was never adopted.
+pub fn install_agent(r: &Runner, root: &Path) -> Result<()> {
+    for sv in MOUNTED {
+        r.mkdir(&root.join(rel(sv.mountpoint)))?;
+    }
+
+    let exe = std::env::current_exe().context("finding own executable")?;
+    let bin = root.join(rel(layout::AGENT_BIN));
+    r.run("install", &["-D", "-m", "0755", s(&exe), s(&bin)])?;
     // The agent proper. It waits until the node is enrolled.
+    r.mkdir(&root.join("etc/systemd/system"))?;
     r.write(
-        &new_root.join("etc/systemd/system").join(AGENT_UNIT),
+        &root.join("etc/systemd/system").join(AGENT_UNIT),
         &format!(
             "[Unit]\n\
              Description=BlankOn Labs agent\n\
@@ -387,8 +412,8 @@ fn configure_new_root(r: &Runner, new_root: &Path, f: &Facts) -> Result<()> {
             layout::AGENT_BIN
         ),
     )?;
-    let root_arg = format!("--root={}", new_root.display());
-    r.run("systemctl", &[&root_arg, "enable", FINALIZE_UNIT, AGENT_UNIT])?;
+    let root_arg = format!("--root={}", root.display());
+    r.run("systemctl", &[&root_arg, "enable", AGENT_UNIT])?;
 
     // The master owns updates; unattended upgrades would race it.
     r.run_ok(
@@ -397,24 +422,18 @@ fn configure_new_root(r: &Runner, new_root: &Path, f: &Facts) -> Result<()> {
     );
 
     // Debian's grub and kernel packages call update-grub; the config is ours now.
-    let divert_root = format!("--root={}", new_root.display());
-    r.run(
-        "dpkg-divert",
-        &[&divert_root, "--local", "--rename", "--divert", "/usr/sbin/update-grub.distrib", "--add", UPDATE_GRUB],
-    )?;
-    r.run("ln", &["-sf", "/bin/true", s(&new_root.join(rel(UPDATE_GRUB)))])?;
-
-    // State lives on @agent, outside @.
-    let state_dir = at_top("@agent");
-    let state = State {
-        phase: Phase::PendingFinalize,
-        original_subvol: f.orig_subvol.clone(),
-        firmware: if f.uefi { "uefi" } else { "bios" }.into(),
-        boot_disk: f.disk.clone(),
-        adopted_at: now(),
-    };
-    r.write(&state_dir.join("state.json"), &state.to_json()?)?;
-    r.write(&state_dir.join(PENDING_MARKER), "")?;
+    let diverted = output("dpkg-divert", &[&root_arg, "--list", UPDATE_GRUB])
+        .map(|o| !o.trim().is_empty())
+        .unwrap_or(false);
+    if diverted {
+        r.note(&format!("{UPDATE_GRUB} is already diverted"));
+    } else {
+        r.run(
+            "dpkg-divert",
+            &[&root_arg, "--local", "--rename", "--divert", "/usr/sbin/update-grub.distrib", "--add", UPDATE_GRUB],
+        )?;
+    }
+    r.run("ln", &["-sf", "/bin/true", s(&root.join(rel(UPDATE_GRUB)))])?;
     Ok(())
 }
 
@@ -445,7 +464,7 @@ fn install_bootloader(r: &Runner, f: &Facts, fallback: Option<&str>) -> Result<(
     if system::mount_at("/boot/grub")?.is_none() {
         r.run("mount", &["-o", "subvol=@grub", &f.device, "/boot/grub"])?;
     }
-    write_grub_cfg(r, fallback)?;
+    write_adopt_grub_cfg(r, fallback)?;
     if f.uefi {
         r.run(
             "grub-install",
@@ -456,7 +475,7 @@ fn install_bootloader(r: &Runner, f: &Facts, fallback: Option<&str>) -> Result<(
     }
 }
 
-fn write_grub_cfg(r: &Runner, fallback: Option<&str>) -> Result<()> {
+fn write_adopt_grub_cfg(r: &Runner, fallback: Option<&str>) -> Result<()> {
     // Kernel arguments come from the new system; in a dry run it doesn't exist
     // yet, but it is a copy of the running one.
     let new_root = at_top(ROOT);
@@ -465,8 +484,43 @@ fn write_grub_cfg(r: &Runner, fallback: Option<&str>) -> Result<()> {
     } else {
         cmdline(Path::new("/"))
     };
-    let cfg = grub::render(&grub::Config { cmdline: &args, fallback_subvol: fallback });
+    write_grub_cfg(r, &args, fallback)
+}
+
+/// Writes /boot/grub/grub.cfg, with a "Previous system" entry for the last
+/// system that ran before the current `@`: the running one if it is parked
+/// (a switch happened since this boot), else the newest parked.
+pub fn write_grub_cfg(r: &Runner, args: &str, fallback: Option<&str>) -> Result<()> {
+    let running = system::root_mount().map(|m| system::subvol_name(&m)).unwrap_or_default();
+    let previous = if running != ROOT && layout::is_node_root(&running) {
+        Some(running)
+    } else {
+        crate::reset::list_parked().unwrap_or_default().pop().map(|p| format!("{SNAPSHOTS}/pre-reset/{p}"))
+    };
+    let cfg = grub::render(&grub::Config {
+        cmdline: args,
+        fallback_subvol: fallback,
+        previous_subvol: previous.as_deref(),
+    });
     r.write(Path::new("/boot/grub/grub.cfg"), &cfg)
+}
+
+/// Kernel arguments the node boots with now: from the agent's grub.cfg (the
+/// bootloader is the node's, whatever image runs), else /etc/default/grub of @.
+pub fn current_cmdline() -> String {
+    std::fs::read_to_string("/boot/grub/grub.cfg")
+        .ok()
+        .and_then(|t| cmdline_from_cfg(&t))
+        .unwrap_or_else(|| cmdline(&at_top(ROOT)))
+}
+
+fn cmdline_from_cfg(cfg: &str) -> Option<String> {
+    let want = format!("rootflags=subvol={ROOT}");
+    cfg.lines().map(str::trim).filter(|l| l.starts_with("linux ")).find_map(|l| {
+        let words: Vec<&str> = l.split_whitespace().collect();
+        let i = words.iter().position(|w| *w == want)?;
+        (words.get(i + 1) == Some(&"ro")).then(|| words[i + 2..].join(" "))
+    })
 }
 
 /// Runs on the first boot of `@` (from labagent-adopt-finalize.service).
@@ -549,7 +603,7 @@ pub fn confirm(r: &Runner) -> Result<()> {
     mount_top(r, &root.source)?;
 
     r.step(1, "drop the fallback entry from the GRUB menu");
-    write_grub_cfg(r, None)?;
+    write_grub_cfg(r, &current_cmdline(), None)?;
 
     r.step(2, &format!("move {} to {SNAPSHOTS}/pre-adopt, read-only", state.original_subvol));
     let dst = at_top(SNAPSHOTS).join("pre-adopt");
@@ -585,5 +639,18 @@ mod tests {
         assert!(new.contains("UUID=bbb /boot/efi"));
         assert!(new.contains("UUID=ccc none"));
         assert!(!new.contains("subvol=@rootfs"));
+    }
+
+    #[test]
+    fn reads_cmdline_from_grub_cfg() {
+        let cfg = grub::render(&grub::Config {
+            cmdline: "console=ttyS0,115200n8 quiet",
+            fallback_subvol: Some("@rootfs"),
+            previous_subvol: None,
+        });
+        assert_eq!(cmdline_from_cfg(&cfg).as_deref(), Some("console=ttyS0,115200n8 quiet"));
+        let bare = grub::render(&grub::Config { cmdline: "", fallback_subvol: None, previous_subvol: None });
+        assert_eq!(cmdline_from_cfg(&bare).as_deref(), Some(""));
+        assert_eq!(cmdline_from_cfg("set default=0\n"), None);
     }
 }

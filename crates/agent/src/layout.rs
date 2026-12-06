@@ -42,6 +42,14 @@ pub const SNAP_DIRS: &[&str] = &["images", "pre-apt", "pre-reset"];
 /// Read-only snapshot taken when a stock install is adopted.
 pub const BASELINE_IMAGE: &str = "local-baseline";
 
+/// Whether a root subvolume belongs to an adopted node: `@`, or a system
+/// parked in `@snapshots/pre-reset/` — what / shows after a switch until the
+/// reboot (the running system was renamed), or when the node was started from
+/// the "Previous system" boot entry.
+pub fn is_node_root(subvol: &str) -> bool {
+    subvol == ROOT || subvol.strip_prefix("@snapshots/pre-reset/").is_some_and(|s| !s.is_empty() && !s.contains('/'))
+}
+
 pub fn top() -> PathBuf {
     PathBuf::from(TOP_MOUNT)
 }
@@ -59,4 +67,17 @@ pub fn image_path(name: &str) -> PathBuf {
 /// Strips the leading slash from a mountpoint so it can be joined under a subvolume.
 pub fn rel(mountpoint: &str) -> &str {
     mountpoint.trim_start_matches('/')
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn node_roots() {
+        assert!(super::is_node_root("@"));
+        assert!(super::is_node_root("@snapshots/pre-reset/2026-12-06T134910"));
+        assert!(!super::is_node_root("@rootfs"));
+        assert!(!super::is_node_root("@snapshots/pre-reset/"));
+        assert!(!super::is_node_root("@snapshots/images/x"));
+        assert!(!super::is_node_root(""));
+    }
 }

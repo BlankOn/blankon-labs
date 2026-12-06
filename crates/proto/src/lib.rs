@@ -18,6 +18,7 @@ pub use prost::Message;
 
 pub mod discovery;
 pub mod pairing;
+pub mod stream;
 
 /// Bumped only for changes old agents can't cope with.
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -51,6 +52,10 @@ impl Job {
             Some(job::Kind::ResetSystem(r)) => format!("reset system to {}", r.image),
             Some(job::Kind::Reboot(_)) => "reboot".into(),
             Some(job::Kind::Poweroff(_)) => "power off".into(),
+            Some(job::Kind::InstallImage(i)) => {
+                let how = if i.parent.is_empty() { "whole system".to_string() } else { format!("changes since {}", i.parent) };
+                format!("install {} ({how})", i.image)
+            }
             None => "unknown job".into(),
         }
     }

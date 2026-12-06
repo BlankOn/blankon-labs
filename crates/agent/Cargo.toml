@@ -17,3 +17,5 @@ rustls.workspace = true
 rcgen.workspace = true
 labproto.workspace = true
 libc = "0.2"
+# Pure C, built by the cc crate: works for the static musl agent.
+zstd = { version = "0.13", default-features = false }

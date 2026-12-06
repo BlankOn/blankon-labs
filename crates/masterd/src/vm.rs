@@ -93,6 +93,10 @@ pub struct VmInfo {
     /// The QEMU guest agent in the VM answered a ping recently (false when
     /// off). With it, snapshots of a running VM are consistent.
     pub guest_agent: bool,
+    /// Why the VM's disk is in use by the master (see `Vms::hold`); empty
+    /// when it isn't. Starting, restoring, snapshotting, changing the ISO
+    /// and deleting fail meanwhile.
+    pub busy: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -164,6 +168,8 @@ struct Rt {
     proc: Option<Proc>,
     /// The guest agent answered the last ping.
     guest_agent: bool,
+    /// Set while a `VmHold` exists.
+    busy: Option<String>,
 }
 
 impl Default for Rt {
@@ -173,6 +179,7 @@ impl Default for Rt {
             gen: 0,
             proc: None,
             guest_agent: false,
+            busy: None,
         }
     }
 }
@@ -313,6 +320,37 @@ impl Vms {
             .map_err(|e| anyhow!("couldn't connect to the screen of {name}: {e}"))
     }
 
+    /// Reserves an off VM's disk for the master (e.g. to capture it). While
+    /// the returned guard lives, start, restore, snapshot, set_iso and delete
+    /// fail with "<name> is busy: <why>", and `VmInfo::busy` is `why`.
+    pub fn hold(&self, name: &str, why: &str) -> Result<VmHold> {
+        let inner = &self.inner;
+        inner.load_config(name)?;
+        let slot = inner.slot(name);
+        // An operation in progress (a snapshot copying the disk, a start)
+        // holds the op lock.
+        let Ok(_op) = slot.op.try_lock() else {
+            bail!("{name} is busy with another operation; try again in a moment");
+        };
+        {
+            let mut rt = slot.rt.lock().unwrap();
+            if let Some(other) = &rt.busy {
+                bail!("{name} is busy: {other}");
+            }
+            if rt.state != VmState::Off {
+                return Err(busy(name, rt.state));
+            }
+            rt.busy = Some(why.to_string());
+        }
+        drop(_op);
+        inner.changed();
+        Ok(VmHold {
+            inner: inner.clone(),
+            slot: slot.clone(),
+            disk: inner.vm_dir(name).join("disk.raw"),
+        })
+    }
+
     /// Fires on every change: VMs created or deleted, state changes
     /// (including a guest powering off by itself), snapshots, ISO changes.
     pub fn subscribe(&self) -> broadcast::Receiver<()> {
@@ -329,6 +367,27 @@ impl Vms {
         tokio::spawn(f(self.inner.clone()))
             .await
             .map_err(|e| anyhow!("internal error in the VM manager: {e}"))?
+    }
+}
+
+/// A VM's disk reserved by `Vms::hold`; dropping it releases the VM.
+pub struct VmHold {
+    inner: Arc<Inner>,
+    slot: Arc<Slot>,
+    disk: PathBuf,
+}
+
+impl VmHold {
+    /// The VM's raw disk image.
+    pub fn disk(&self) -> PathBuf {
+        self.disk.clone()
+    }
+}
+
+impl Drop for VmHold {
+    fn drop(&mut self) {
+        self.slot.rt.lock().unwrap().busy = None;
+        self.inner.changed();
     }
 }
 
@@ -350,14 +409,22 @@ impl Inner {
         let _ = self.changes.send(());
     }
 
-    /// State and whether the guest agent answers.
-    fn runtime(&self, name: &str) -> (VmState, bool) {
+    /// State, whether the guest agent answers, and why it is held.
+    fn runtime(&self, name: &str) -> (VmState, bool, Option<String>) {
         match self.slots.lock().unwrap().get(name) {
             Some(slot) => {
                 let rt = slot.rt.lock().unwrap();
-                (rt.state, rt.guest_agent)
+                (rt.state, rt.guest_agent, rt.busy.clone())
             }
-            None => (VmState::Off, false),
+            None => (VmState::Off, false, None),
+        }
+    }
+
+    /// Fails while the VM's disk is held.
+    fn ensure_free(&self, name: &str, slot: &Slot) -> Result<()> {
+        match &slot.rt.lock().unwrap().busy {
+            Some(why) => bail!("{name} is busy: {why}"),
+            None => Ok(()),
         }
     }
 
@@ -413,11 +480,12 @@ impl Inner {
     fn info(&self, name: &str) -> Result<VmInfo> {
         let cfg = self.load_config(name)?;
         let snaps = self.load_snaps(name)?;
-        let (state, guest_agent) = self.runtime(name);
+        let (state, guest_agent, busy) = self.runtime(name);
         Ok(VmInfo {
             name: name.to_string(),
             state,
             guest_agent,
+            busy: busy.unwrap_or_default(),
             memory_mb: cfg.memory_mb,
             cpus: cfg.cpus,
             disk_gb: cfg.disk_gb,
@@ -539,6 +607,7 @@ impl Inner {
         let slot = self.slot(&name);
         let _op = slot.op.lock().await;
         let mut cfg = self.load_config(&name)?;
+        self.ensure_free(&name, &slot)?;
         cfg.iso = iso.as_deref().map(check_iso).transpose()?;
         self.save_config(&name, &cfg)?;
         self.changed();
@@ -551,6 +620,7 @@ impl Inner {
         let slot = self.slot(&name);
         let _op = slot.op.lock().await;
         let cfg = self.load_config(&name)?;
+        self.ensure_free(&name, &slot)?;
         match slot.rt.lock().unwrap().state {
             VmState::Off => {}
             VmState::Stopping => bail!("{name} is shutting down; try again when it is off"),
@@ -835,6 +905,7 @@ impl Inner {
         let slot = self.slot(&name);
         let _op = slot.op.lock().await;
         let cfg = self.load_config(&name)?;
+        self.ensure_free(&name, &slot)?;
         let (state, gen, proc) = self.running_proc(&slot);
         let qmp = match state {
             VmState::Off => None,
@@ -956,6 +1027,7 @@ impl Inner {
         let slot = self.slot(&name);
         let _op = slot.op.lock().await;
         let cfg = self.load_config(&name)?;
+        self.ensure_free(&name, &slot)?;
         self.ensure_off(&name, &slot)?;
         let (snaps, idx) = self.find_snap(&name, &id)?;
         let label = &snaps[idx].label;
@@ -998,6 +1070,7 @@ impl Inner {
         let slot = self.slot(&name);
         let _op = slot.op.lock().await;
         self.load_config(&name)?;
+        self.ensure_free(&name, &slot)?;
         self.ensure_off(&name, &slot)?;
         let n = self.next_gen.fetch_add(1, Ordering::Relaxed);
         let trash = self.dir.join(format!(".del-{name}-{n}"));
@@ -2166,8 +2239,32 @@ mod tests {
             std::fs::rename(dir.join("vars.bak"), dir.join(VARS_FILE)).unwrap();
         }
 
+        {
+            let mut changes = vms.subscribe();
+            let hold = vms.hold("blank", "saving it as an image version").unwrap();
+            assert!(changes.try_recv().is_ok());
+            assert_eq!(hold.disk(), dir.join("disk.raw"));
+            assert_eq!(
+                vms.get("blank").unwrap().busy,
+                "saving it as an image version"
+            );
+            let err = vms.start("blank").await.unwrap_err().to_string();
+            assert_eq!(err, "blank is busy: saving it as an image version");
+            assert!(vms.delete("blank").await.is_err());
+            assert!(vms.snapshot("blank", "x").await.is_err());
+            assert!(vms.set_iso("blank", None).await.is_err());
+            assert!(vms.hold("blank", "again").is_err());
+        }
+        assert_eq!(vms.get("blank").unwrap().busy, "");
+
         vms.start("blank").await.unwrap();
         assert_eq!(vms.get("blank").unwrap().state, VmState::Running);
+        assert!(vms
+            .hold("blank", "x")
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("running"));
         assert!(vms
             .start("blank")
             .await

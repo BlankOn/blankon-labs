@@ -24,6 +24,67 @@ pub struct Node {
     pub last_seen: Option<i64>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeployState {
+    Saving,
+    Testing,
+    Sending,
+    Done,
+    Failed,
+}
+
+impl DeployState {
+    pub fn short(self) -> &'static str {
+        match self {
+            DeployState::Saving => "saving",
+            DeployState::Testing => "testing",
+            DeployState::Sending => "sending",
+            DeployState::Done => "done",
+            DeployState::Failed => "failed",
+        }
+    }
+    fn from_short(s: &str) -> DeployState {
+        match s {
+            "saving" => DeployState::Saving,
+            "testing" => DeployState::Testing,
+            "sending" => DeployState::Sending,
+            "done" => DeployState::Done,
+            _ => DeployState::Failed,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DeployRow {
+    pub id: i64,
+    pub vm: String,
+    pub version: u32,
+    pub image: String,
+    pub rooms: Vec<String>,
+    pub state: DeployState,
+    pub message: String,
+    pub percent: u32,
+    pub reboot_now: bool,
+    pub test_first: bool,
+    pub full_bytes: u64,
+    pub delta_bytes: u64,
+    pub job_ids: Vec<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct StreamRow {
+    pub id: String,
+    pub image: String,
+    pub parent: String,
+    pub path: String,
+    pub size: u64,
+    pub sha256: Vec<u8>,
+    pub key: Vec<u8>,
+    pub nonce: Vec<u8>,
+}
+
 pub struct JobRow {
     pub id: i64,
     pub node_id: String,
@@ -33,6 +94,7 @@ pub struct JobRow {
     pub message: String,
     pub created_at: i64,
     pub updated_at: i64,
+    pub percent: u32,
 }
 
 const SCHEMA: &str = "
@@ -58,7 +120,49 @@ CREATE TABLE IF NOT EXISTS jobs (
     updated_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS jobs_node_state ON jobs(node_id, state);
+-- A VM saved as an image version and sent to rooms.
+CREATE TABLE IF NOT EXISTS deploys (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    vm          TEXT NOT NULL,
+    version     INTEGER NOT NULL,
+    image       TEXT NOT NULL,
+    rooms       TEXT NOT NULL,          -- one per line
+    state       TEXT NOT NULL,          -- saving, testing, sending, done, failed
+    message     TEXT NOT NULL DEFAULT '',
+    percent     INTEGER NOT NULL DEFAULT 0,
+    reboot_now  INTEGER NOT NULL,
+    test_first  INTEGER NOT NULL,
+    full_bytes  INTEGER NOT NULL DEFAULT 0,
+    delta_bytes INTEGER NOT NULL DEFAULT 0,
+    job_ids     TEXT NOT NULL DEFAULT '',  -- comma-separated
+    created_at  INTEGER NOT NULL,
+    updated_at  INTEGER NOT NULL
+);
+-- Image stream files nodes fetch (Node.FetchImage) or get by multicast.
+CREATE TABLE IF NOT EXISTS streams (
+    id      TEXT PRIMARY KEY,
+    image   TEXT NOT NULL,
+    parent  TEXT NOT NULL,   -- '' for a whole system
+    path    TEXT NOT NULL,
+    size    INTEGER NOT NULL,
+    sha256  BLOB NOT NULL,
+    key     BLOB NOT NULL,
+    nonce   BLOB NOT NULL
+);
 ";
+
+/// Columns added after the first release.
+fn migrate(conn: &Connection) -> Result<()> {
+    let has = |table: &str, col: &str| -> Result<bool> {
+        let mut st = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let names = st.query_map([], |r| r.get::<_, String>(1))?.collect::<Result<Vec<_>, _>>()?;
+        Ok(names.iter().any(|n| n == col))
+    };
+    if !has("jobs", "percent")? {
+        conn.execute_batch("ALTER TABLE jobs ADD COLUMN percent INTEGER NOT NULL DEFAULT 0")?;
+    }
+    Ok(())
+}
 
 // Facts and jobs are stored as protobuf bytes.
 fn enc<T: Message>(v: &T) -> Vec<u8> {
@@ -74,6 +178,7 @@ impl Db {
         let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
         conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;")?;
         conn.execute_batch(SCHEMA)?;
+        migrate(&conn)?;
         Ok(Db { conn })
     }
 
@@ -82,6 +187,7 @@ impl Db {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
         conn.execute_batch(SCHEMA).unwrap();
+        migrate(&conn).unwrap();
         Db { conn }
     }
 
@@ -180,27 +286,39 @@ impl Db {
     }
 
     pub fn set_job_state(&self, id: i64, state: JobState, message: &str) -> Result<()> {
+        self.set_job_progress(id, state, message, 0)
+    }
+
+    pub fn set_job_progress(&self, id: i64, state: JobState, message: &str, percent: u32) -> Result<()> {
         self.conn.execute(
-            "UPDATE jobs SET state = ?2, message = ?3, updated_at = ?4 WHERE id = ?1",
-            params![id, state.short(), message, now()],
+            "UPDATE jobs SET state = ?2, message = ?3, updated_at = ?4, percent = ?5 WHERE id = ?1",
+            params![id, state.short(), message, now(), percent.min(100)],
         )?;
+        Ok(())
+    }
+
+    /// Replaces a queued job's content (e.g. dropping a multicast session
+    /// that is over).
+    pub fn set_job(&self, id: i64, job: &Job) -> Result<()> {
+        self.conn.execute("UPDATE jobs SET job = ?2 WHERE id = ?1", params![id, enc(job)])?;
         Ok(())
     }
 
     fn jobs_where(&self, clause: &str, args: &[&dyn rusqlite::ToSql]) -> Result<Vec<JobRow>> {
         let sql = format!(
-            "SELECT j.id, j.node_id, n.name, j.job, j.state, j.message, j.created_at, j.updated_at
+            "SELECT j.id, j.node_id, n.name, j.job, j.state, j.message, j.created_at, j.updated_at, j.percent
              FROM jobs j JOIN nodes n ON n.id = j.node_id WHERE {clause}"
         );
         let mut st = self.conn.prepare(&sql)?;
         let rows = st.query_map(args, |r| {
             let job: Vec<u8> = r.get(3)?;
             let state: String = r.get(4)?;
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, job, state, r.get(5)?, r.get(6)?, r.get(7)?))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, job, state, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (id, node_id, node_name, job, state, message, created_at, updated_at): (
+            #[allow(clippy::type_complexity)]
+            let (id, node_id, node_name, job, state, message, created_at, updated_at, percent): (
                 i64,
                 String,
                 String,
@@ -209,6 +327,7 @@ impl Db {
                 String,
                 i64,
                 i64,
+                u32,
             ) = row?;
             out.push(JobRow {
                 id,
@@ -219,6 +338,7 @@ impl Db {
                 message,
                 created_at,
                 updated_at,
+                percent,
             });
         }
         Ok(out)
@@ -237,6 +357,21 @@ impl Db {
         self.jobs_where("j.node_id = ?1 AND j.state IN ('dispatched', 'running')", &[&node_id])
     }
 
+    /// Queued jobs of a node (not yet sent).
+    pub fn queued_jobs(&self, node_id: &str) -> Result<Vec<JobRow>> {
+        self.jobs_where("j.node_id = ?1 AND j.state = 'queued' ORDER BY j.id", &[&node_id])
+    }
+
+    pub fn jobs_by_ids(&self, ids: &[i64]) -> Result<Vec<JobRow>> {
+        let mut out = Vec::new();
+        for id in ids {
+            if let Some(j) = self.job(*id)? {
+                out.push(j);
+            }
+        }
+        Ok(out)
+    }
+
     pub fn next_queued_job(&self, node_id: &str) -> Result<Option<JobRow>> {
         Ok(self
             .jobs_where("j.node_id = ?1 AND j.state = 'queued' ORDER BY j.id LIMIT 1", &[&node_id])?
@@ -244,9 +379,181 @@ impl Db {
     }
 }
 
+impl Db {
+    // ----------------------------------------------------------- deploys
+
+    /// The next version number for a VM's images.
+    pub fn next_version(&self, vm: &str) -> Result<u32> {
+        let max: Option<u32> =
+            self.conn.query_row("SELECT MAX(version) FROM deploys WHERE vm = ?1", params![vm], |r| r.get(0))?;
+        Ok(max.unwrap_or(0) + 1)
+    }
+
+    pub fn add_deploy(&self, vm: &str, version: u32, image: &str, rooms: &[String], reboot_now: bool, test_first: bool) -> Result<i64> {
+        let t = now();
+        self.conn.execute(
+            "INSERT INTO deploys (vm, version, image, rooms, state, reboot_now, test_first, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 'saving', ?5, ?6, ?7, ?7)",
+            params![vm, version, image, rooms.join("\n"), reboot_now, test_first, t],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn set_deploy_state(&self, id: i64, state: DeployState, message: &str, percent: u32) -> Result<()> {
+        self.conn.execute(
+            "UPDATE deploys SET state = ?2, message = ?3, percent = ?4, updated_at = ?5 WHERE id = ?1",
+            params![id, state.short(), message, percent.min(100), now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_deploy_sizes(&self, id: i64, full: u64, delta: u64) -> Result<()> {
+        self.conn
+            .execute("UPDATE deploys SET full_bytes = ?2, delta_bytes = ?3 WHERE id = ?1", params![id, full, delta])?;
+        Ok(())
+    }
+
+    pub fn add_deploy_jobs(&self, id: i64, jobs: &[i64]) -> Result<()> {
+        let mut all = self.deploy(id)?.map(|d| d.job_ids).unwrap_or_default();
+        all.extend_from_slice(jobs);
+        let s: Vec<String> = all.iter().map(|j| j.to_string()).collect();
+        self.conn.execute("UPDATE deploys SET job_ids = ?2 WHERE id = ?1", params![id, s.join(",")])?;
+        Ok(())
+    }
+
+    fn deploys_where(&self, clause: &str, args: &[&dyn rusqlite::ToSql]) -> Result<Vec<DeployRow>> {
+        let sql = format!(
+            "SELECT id, vm, version, image, rooms, state, message, percent, reboot_now, test_first,
+                    full_bytes, delta_bytes, job_ids, created_at, updated_at FROM deploys WHERE {clause}"
+        );
+        let mut st = self.conn.prepare(&sql)?;
+        let rows = st.query_map(args, |r| {
+            let rooms: String = r.get(4)?;
+            let state: String = r.get(5)?;
+            let jobs: String = r.get(12)?;
+            Ok(DeployRow {
+                id: r.get(0)?,
+                vm: r.get(1)?,
+                version: r.get(2)?,
+                image: r.get(3)?,
+                rooms: rooms.lines().map(String::from).collect(),
+                state: DeployState::from_short(&state),
+                message: r.get(6)?,
+                percent: r.get(7)?,
+                reboot_now: r.get(8)?,
+                test_first: r.get(9)?,
+                full_bytes: r.get(10)?,
+                delta_bytes: r.get(11)?,
+                job_ids: jobs.split(',').filter_map(|j| j.parse().ok()).collect(),
+                created_at: r.get(13)?,
+                updated_at: r.get(14)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn deploy(&self, id: i64) -> Result<Option<DeployRow>> {
+        Ok(self.deploys_where("id = ?1", &[&id])?.pop())
+    }
+
+    pub fn recent_deploys(&self, limit: i64) -> Result<Vec<DeployRow>> {
+        self.deploys_where("1 ORDER BY id DESC LIMIT ?1", &[&limit])
+    }
+
+    /// Deploys the master was in the middle of when it stopped.
+    pub fn fail_unfinished_saves(&self) -> Result<()> {
+        self.conn.execute(
+            "UPDATE deploys SET state = 'failed', message = 'The master stopped while saving the version.'
+             WHERE state IN ('saving', 'testing')",
+            [],
+        )?;
+        Ok(())
+    }
+
+    // ----------------------------------------------------------- streams
+
+    pub fn add_stream(&self, s: &StreamRow) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO streams (id, image, parent, path, size, sha256, key, nonce)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![s.id, s.image, s.parent, s.path, s.size, s.sha256, s.key, s.nonce],
+        )?;
+        Ok(())
+    }
+
+    pub fn stream(&self, id: &str) -> Result<Option<StreamRow>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, image, parent, path, size, sha256, key, nonce FROM streams WHERE id = ?1",
+                params![id],
+                |r| {
+                    Ok(StreamRow {
+                        id: r.get(0)?,
+                        image: r.get(1)?,
+                        parent: r.get(2)?,
+                        path: r.get(3)?,
+                        size: r.get(4)?,
+                        sha256: r.get(5)?,
+                        key: r.get(6)?,
+                        nonce: r.get(7)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Forgets streams whose files are gone (capture keeps only the newest
+    /// version's files per VM).
+    pub fn prune_streams(&self) -> Result<()> {
+        let ids: Vec<(String, String)> = {
+            let mut st = self.conn.prepare("SELECT id, path FROM streams")?;
+            let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect::<Result<_, _>>()?
+        };
+        for (id, path) in ids {
+            if !Path::new(&path).exists() {
+                self.conn.execute("DELETE FROM streams WHERE id = ?1", params![id])?;
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deploys_and_streams() {
+        let db = Db::memory();
+        assert_eq!(db.next_version("image-1").unwrap(), 1);
+        let rooms = vec!["Lab 1".to_string(), "Lab 2".to_string()];
+        let id = db.add_deploy("image-1", 1, "image-1-v1", &rooms, true, false).unwrap();
+        assert_eq!(db.next_version("image-1").unwrap(), 2);
+        assert_eq!(db.next_version("other").unwrap(), 1);
+        db.set_deploy_state(id, DeployState::Sending, "sending", 150).unwrap();
+        db.add_deploy_jobs(id, &[3, 4]).unwrap();
+        db.add_deploy_jobs(id, &[5]).unwrap();
+        let d = db.deploy(id).unwrap().unwrap();
+        assert_eq!(d.rooms, rooms);
+        assert_eq!((d.state, d.percent, d.reboot_now, d.test_first), (DeployState::Sending, 100, true, false));
+        assert_eq!(d.job_ids, vec![3, 4, 5]);
+        let s = StreamRow {
+            id: "image-1-v1.full".into(),
+            image: "image-1-v1".into(),
+            parent: String::new(),
+            path: "/nonexistent/x".into(),
+            size: 10,
+            sha256: vec![1; 32],
+            key: vec![2; 32],
+            nonce: vec![3; 12],
+        };
+        db.add_stream(&s).unwrap();
+        assert_eq!(db.stream("image-1-v1.full").unwrap().unwrap().nonce, vec![3; 12]);
+        db.prune_streams().unwrap();
+        assert!(db.stream("image-1-v1.full").unwrap().is_none());
+    }
 
     #[test]
     fn queues_jobs_per_node_in_order() {

@@ -155,6 +155,32 @@ pub fn detect_names() -> Vec<String> {
     names
 }
 
+/// The network interface that has address `ip`, e.g. "enp3s0".
+pub fn iface_with_ip(ip: std::net::IpAddr) -> Option<String> {
+    let mut found = None;
+    let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+    if unsafe { libc::getifaddrs(&mut ifap) } != 0 {
+        return None;
+    }
+    let mut p = ifap;
+    while !p.is_null() {
+        // SAFETY: p walks the list getifaddrs returned, freed below.
+        let ifa = unsafe { &*p };
+        p = ifa.ifa_next;
+        if ifa.ifa_addr.is_null() || unsafe { (*ifa.ifa_addr).sa_family } as i32 != libc::AF_INET {
+            continue;
+        }
+        let sin = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
+        let a = std::net::Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+        if std::net::IpAddr::V4(a) == ip {
+            found = Some(unsafe { CStr::from_ptr(ifa.ifa_name) }.to_string_lossy().into_owned());
+            break;
+        }
+    }
+    unsafe { libc::freeifaddrs(ifap) };
+    found
+}
+
 fn sh(cmd: &mut Command) -> Result<()> {
     let what = format!("{cmd:?}");
     let st = cmd.status().with_context(|| format!("running {what}"))?;

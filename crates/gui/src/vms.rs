@@ -7,7 +7,7 @@ use crate::vnc::VncView;
 use adw::prelude::*;
 use gtk::{gio, glib};
 use labproto::vm_action_request::Action;
-use labproto::{CreateVmRequest, VmInfo, VmState};
+use labproto::{CreateVmRequest, DeployInfo, VmInfo, VmState};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -96,17 +96,53 @@ fn item(label: &str, action: &str, target: &str) -> gio::MenuItem {
 
 /// What the page shows depends on this; it is rebuilt only when it changes
 /// (so an open menu survives unrelated updates).
-pub fn shape(vms: &[VmInfo]) -> String {
+pub fn shape(vms: &[VmInfo], deploys: &[DeployInfo]) -> String {
     vms.iter()
         .map(|v| {
             let snaps: Vec<&str> = v.snapshots.iter().map(|s| s.id.as_str()).collect();
-            format!("{}|{}|{}|{}|{}|{}", v.name, v.state, v.iso, v.memory_mb, v.disk_gb, snaps.join(","))
+            let d = crate::deploy::latest(deploys, &v.name).map(|d| format!("{}:{}", d.id, crate::deploy::is_active(&d)));
+            format!(
+                "{}|{}|{}|{}|{}|{}|{}|{:?}",
+                v.name,
+                v.state,
+                v.iso,
+                v.memory_mb,
+                v.disk_gb,
+                snaps.join(","),
+                v.busy,
+                d
+            )
         })
         .collect::<Vec<_>>()
         .join("\n")
 }
 
-pub fn render(container: &gtk::Box, vms: &[VmInfo]) {
+/// Deploy status rows, updated in place as progress comes in.
+struct DeployRow {
+    id: i64,
+    row: adw::ActionRow,
+    bar: gtk::ProgressBar,
+}
+
+thread_local! {
+    static DEPLOY_ROWS: RefCell<Vec<DeployRow>> = const { RefCell::new(Vec::new()) };
+}
+
+pub fn update_deploys(deploys: &[DeployInfo]) {
+    DEPLOY_ROWS.with(|rows| {
+        for r in rows.borrow().iter() {
+            if let Some(d) = deploys.iter().find(|d| d.id == r.id) {
+                r.row.set_title(&crate::deploy::state_title(d));
+                r.row.set_subtitle(&crate::deploy::summary(d));
+                r.bar.set_fraction(f64::from(d.percent.min(100)) / 100.0);
+                r.bar.set_visible(crate::deploy::is_active(d));
+            }
+        }
+    });
+}
+
+pub fn render(container: &gtk::Box, vms: &[VmInfo], deploys: &[DeployInfo]) {
+    DEPLOY_ROWS.with(|r| r.borrow_mut().clear());
     while let Some(c) = container.first_child() {
         container.remove(&c);
     }
@@ -132,15 +168,28 @@ pub fn render(container: &gtk::Box, vms: &[VmInfo]) {
         return;
     }
     for v in vms {
-        container.append(&vm_group(v));
+        container.append(&vm_group(v, crate::deploy::latest(deploys, &v.name)));
     }
 }
 
-fn vm_group(v: &VmInfo) -> adw::PreferencesGroup {
+fn vm_group(v: &VmInfo, deploy: Option<DeployInfo>) -> adw::PreferencesGroup {
     let name = v.name.as_str();
-    let group = adw::PreferencesGroup::builder().title(name).description(specs(v)).build();
+    let mut desc = specs(v);
+    if !v.busy.is_empty() {
+        desc += &format!(" · {}", v.busy);
+    }
+    let group = adw::PreferencesGroup::builder().title(name).description(desc).build();
 
     let suffix = gtk::Box::builder().spacing(6).valign(gtk::Align::Center).build();
+    suffix.append(
+        &gtk::Button::builder()
+            .label("Deploy…")
+            .tooltip_text("Save this VM as a new version and install it on a room’s computers")
+            .action_name("win.vm-deploy")
+            .action_target(&name.to_variant())
+            .sensitive(v.busy.is_empty())
+            .build(),
+    );
     match v.state() {
         VmState::Off | VmState::Unspecified => suffix.append(
             &gtk::Button::builder()
@@ -188,6 +237,26 @@ fn vm_group(v: &VmInfo) -> adw::PreferencesGroup {
             .build(),
     );
     group.set_header_suffix(Some(&suffix));
+
+    if let Some(d) = deploy {
+        let row = adw::ActionRow::builder()
+            .title(crate::deploy::state_title(&d))
+            .subtitle(crate::deploy::summary(&d))
+            .subtitle_lines(2)
+            .activatable(true)
+            .action_name("win.deploy-show")
+            .action_target(&d.id.to_string().to_variant())
+            .use_markup(false)
+            .build();
+        row.add_prefix(&gtk::Image::from_icon_name("send-to-symbolic"));
+        let bar = gtk::ProgressBar::builder().valign(gtk::Align::Center).width_request(90).build();
+        bar.set_fraction(f64::from(d.percent.min(100)) / 100.0);
+        bar.set_visible(crate::deploy::is_active(&d));
+        row.add_suffix(&bar);
+        row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
+        group.add(&row);
+        DEPLOY_ROWS.with(|r| r.borrow_mut().push(DeployRow { id: d.id, row, bar }));
+    }
 
     if !v.iso.is_empty() {
         let file = std::path::Path::new(&v.iso).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();

@@ -8,6 +8,8 @@
 mod access;
 mod admin;
 mod app;
+mod capture;
+mod deploy;
 mod db;
 mod node;
 mod pki;
@@ -88,7 +90,9 @@ async fn serve(data_dir: PathBuf, listen: std::net::SocketAddr, pair_listen: std
     let pki = pki::load(&data_dir)?;
     let db = db::Db::open(&data_dir.join("master.db"))?;
     let vms = vm::Vms::new(&data_dir)?;
-    let app = Arc::new(app::App::new(db, pki, listen.port(), vms.clone()));
+    db.fail_unfinished_saves()?;
+    db.prune_streams()?;
+    let app = Arc::new(app::App::new(db, pki, listen.port(), vms.clone(), data_dir.clone()));
     // VM changes (including a VM powering off by itself) go to Watch.
     {
         let (app, mut changes) = (app.clone(), vms.subscribe());

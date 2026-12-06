@@ -32,6 +32,9 @@ message Facts {
   repeated string images = 8;
   repeated NetLink links = 9;
   repeated string users = 10;  // logged in right now
+  // The image the running system came from (/etc/blankonlabs-image), e.g.
+  // "image-1-v3"; empty for a node's own install.
+  string system_image = 11;
 }
 
 message NetLink {
@@ -45,6 +48,7 @@ message Job {
     ResetSystem reset_system = 1;
     Reboot reboot = 2;
     Poweroff poweroff = 3;
+    InstallImage install_image = 4;
   }
 }
 
@@ -52,6 +56,43 @@ message Job {
 message ResetSystem { string image = 1; }
 message Reboot {}
 message Poweroff {}
+
+// Receive an image version from the master and switch to it.
+//
+// The stream is a file on the master: a `btrfs send` stream, compressed
+// with zstd, then encrypted with ChaCha20 (IETF: 32-byte key, 12-byte
+// nonce, counter from 0; labproto::stream::Cipher). The key travels only in
+// this job, over TLS; the multicast copy is useless without it. sha256 is
+// over the file as stored (encrypted), checked once it has all arrived.
+message InstallImage {
+  string image = 1;   // e.g. "image-1-v3": becomes @snapshots/images/<image>
+  string parent = 2;  // image the stream is relative to; empty: full stream
+  string stream = 3;  // the file's id, for Node.FetchImage
+  uint64 size = 4;
+  bytes sha256 = 5;
+  bytes key = 6;
+  bytes nonce = 7;
+  // Set: try this udpcast session first, then fall back to FetchImage.
+  Multicast multicast = 8;
+  enum Switch {
+    SWITCH_UNSPECIFIED = 0;  // only receive
+    SWITCH_NEXT_BOOT = 1;    // make it the system the next boot starts
+    SWITCH_NOW = 2;          // ... and reboot now
+  }
+  Switch switch = 9;
+  // Older images whose name starts with this prefix (e.g. "image-1-v") are
+  // deleted, keeping the newest `keep` (at least the new and the previous).
+  string prune_prefix = 10;
+  uint32 keep = 11;
+}
+
+// A udpcast session (udp-sender on the master). The receiver joins with
+// `udp-receiver --portbase <portbase> --interface <the interface that
+// routes to sender>`.
+message Multicast {
+  string sender = 1;  // the master's address on the lab network
+  uint32 portbase = 2;
+}
 
 enum JobState {
   JOB_STATE_UNSPECIFIED = 0;
@@ -76,7 +117,16 @@ service Node {
 
   // An enrolled node stays connected. Jobs go down, results come back.
   rpc Session(stream AgentMsg) returns (stream MasterMsg);
+
+  // An image stream by unicast, from `offset` (to resume), in chunks.
+  rpc FetchImage(FetchImageRequest) returns (stream ImageChunk);
 }
+
+message FetchImageRequest {
+  string stream = 1;
+  uint64 offset = 2;
+}
+message ImageChunk { bytes data = 1; }
 
 message PairMsg {
   oneof msg {
@@ -126,6 +176,7 @@ message JobUpdate {
   int64 job_id = 1;
   JobState state = 2;
   string message = 3;
+  uint32 percent = 4;  // progress of a running job, 0-100
 }
 
 message MasterMsg {
@@ -173,7 +224,63 @@ service Admin {
   // The VM's screen: a VNC (RFB) byte stream in both directions. The first
   // client message names the VM.
   rpc VmDisplay(stream DisplayData) returns (stream DisplayData);
+
+  // Deploying a VM to rooms: save its disk as the next image version
+  // (the VM must be off), then send it to every computer in the rooms and
+  // switch them to it. Returns at once; progress comes with KIND_DEPLOYS.
+  rpc Deploy(DeployRequest) returns (DeployInfo);
+  rpc ListDeploys(Empty) returns (DeployList);
+  // Whether a VM can be deployed (its disk has a usable btrfs system).
+  rpc CheckDeploy(VmName) returns (DeployCheck);
+  // Back to the image a room ran before its last deploy (resets and reboots).
+  rpc GoBack(GoBackRequest) returns (JobList);
 }
+
+message VmName { string name = 1; }
+
+message DeployRequest {
+  string vm = 1;
+  repeated string rooms = 2;
+  bool reboot_now = 3;  // false: computers switch at their next restart
+  bool test_first = 4;  // one computer first; the rest once it is back
+}
+
+enum DeployState {
+  DEPLOY_STATE_UNSPECIFIED = 0;
+  DEPLOY_STATE_SAVING = 1;   // capturing the VM's disk
+  DEPLOY_STATE_TESTING = 2;  // on the test computer
+  DEPLOY_STATE_SENDING = 3;
+  DEPLOY_STATE_DONE = 4;     // every computer has it (or failed: see jobs)
+  DEPLOY_STATE_FAILED = 5;
+}
+
+message DeployInfo {
+  int64 id = 1;
+  string vm = 2;
+  uint32 version = 3;
+  string image = 4;  // e.g. "image-1-v3"
+  repeated string rooms = 5;
+  DeployState state = 6;
+  string message = 7;
+  int64 created_at = 8;
+  int64 updated_at = 9;
+  uint64 full_bytes = 10;   // the whole system, as sent
+  uint64 delta_bytes = 11;  // changes since the previous version; 0: none
+  repeated int64 job_ids = 12;
+  bool reboot_now = 13;
+  uint32 percent = 14;
+  bool test_first = 15;
+}
+message DeployList { repeated DeployInfo deploys = 1; }  // newest first
+
+message DeployCheck {
+  bool ok = 1;
+  string problem = 2;    // why not, for people
+  string subvolume = 3;  // the system's subvolume in the VM, e.g. "@rootfs"
+  string os = 4;         // PRETTY_NAME of the VM's system
+}
+
+message GoBackRequest { string room = 1; }
 
 message Empty {}
 message NodeName { string name = 1; }
@@ -213,6 +320,7 @@ message JobInfo {
   string message = 6;
   int64 created_at = 7;
   int64 updated_at = 8;
+  uint32 percent = 9;
 }
 message JobList { repeated JobInfo jobs = 1; }
 
@@ -255,6 +363,9 @@ message VmInfo {
   int64 created = 9;
   repeated SnapshotInfo snapshots = 10;  // oldest first
   bool guest_agent = 11;  // qemu-guest-agent answers inside the VM
+  // Set while the master works on the VM's disk (e.g. saving a version to
+  // deploy); it can't start meanwhile.
+  string busy = 12;
 }
 message VmList { repeated VmInfo vms = 1; }
 
@@ -305,6 +416,7 @@ message Event {
     KIND_PIN = 2;
     KIND_JOBS = 3;
     KIND_VMS = 4;
+    KIND_DEPLOYS = 5;
   }
   Kind kind = 1;
 }

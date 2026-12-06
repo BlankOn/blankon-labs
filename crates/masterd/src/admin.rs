@@ -141,6 +141,7 @@ fn vm_info(v: crate::vm::VmInfo) -> labproto::VmInfo {
         created: v.created,
         snapshots: v.snapshots.into_iter().map(snapshot_info).collect(),
         guest_agent: v.guest_agent,
+        busy: v.busy,
     }
 }
 
@@ -162,6 +163,34 @@ fn node_info(app: &App, n: Node) -> NodeInfo {
     }
 }
 
+fn deploy_info(d: crate::db::DeployRow) -> labproto::DeployInfo {
+    use crate::db::DeployState as S;
+    let state = match d.state {
+        S::Saving => labproto::DeployState::Saving,
+        S::Testing => labproto::DeployState::Testing,
+        S::Sending => labproto::DeployState::Sending,
+        S::Done => labproto::DeployState::Done,
+        S::Failed => labproto::DeployState::Failed,
+    };
+    labproto::DeployInfo {
+        id: d.id,
+        vm: d.vm,
+        version: d.version,
+        image: d.image,
+        rooms: d.rooms,
+        state: state as i32,
+        message: d.message,
+        created_at: d.created_at,
+        updated_at: d.updated_at,
+        full_bytes: d.full_bytes,
+        delta_bytes: d.delta_bytes,
+        job_ids: d.job_ids,
+        reboot_now: d.reboot_now,
+        percent: d.percent,
+        test_first: d.test_first,
+    }
+}
+
 fn job_info(j: JobRow) -> JobInfo {
     JobInfo {
         id: j.id,
@@ -172,6 +201,7 @@ fn job_info(j: JobRow) -> JobInfo {
         message: j.message,
         created_at: j.created_at,
         updated_at: j.updated_at,
+        percent: j.percent,
     }
 }
 
@@ -299,6 +329,71 @@ impl Admin for AdminService {
     }
 
     type WatchStream = Pin<Box<dyn Stream<Item = Result<Event, Status>> + Send>>;
+
+    async fn deploy(&self, req: Request<labproto::DeployRequest>) -> Res<labproto::DeployInfo> {
+        let r = req.into_inner();
+        let d = crate::deploy::start(
+            &self.app,
+            crate::deploy::Request { vm: r.vm, rooms: r.rooms, reboot_now: r.reboot_now, test_first: r.test_first },
+        )
+        .map_err(|e| Status::failed_precondition(format!("{e:#}")))?;
+        Ok(Response::new(deploy_info(d)))
+    }
+
+    async fn list_deploys(&self, _req: Request<labproto::Empty>) -> Res<labproto::DeployList> {
+        let rows = self.app.db().recent_deploys(50).map_err(internal)?;
+        let mut deploys = Vec::new();
+        for d in rows {
+            deploys.push(deploy_info(crate::deploy::view(&self.app, d).map_err(internal)?));
+        }
+        Ok(Response::new(labproto::DeployList { deploys }))
+    }
+
+    async fn check_deploy(&self, req: Request<labproto::VmName>) -> Res<labproto::DeployCheck> {
+        let name = req.into_inner().name;
+        let hold = self
+            .app
+            .vms
+            .hold(&name, "Checking its disk")
+            .map_err(|e| Status::failed_precondition(format!("{e:#}")))?;
+        let r = tokio::task::spawn_blocking(move || crate::capture::check(&hold.disk()))
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
+        Ok(Response::new(match r {
+            Ok(c) => labproto::DeployCheck { ok: true, problem: String::new(), subvolume: c.subvolume, os: c.os },
+            Err(e) => labproto::DeployCheck { ok: false, problem: format!("{e:#}"), ..Default::default() },
+        }))
+    }
+
+    async fn go_back(&self, req: Request<labproto::GoBackRequest>) -> Res<JobList> {
+        let room = req.into_inner().room;
+        let app = &self.app;
+        let image = crate::deploy::previous_image(app, &room).map_err(|e| Status::failed_precondition(format!("{e:#}")))?;
+        let job = labproto::Job::reset_system(&image);
+        let nodes: Vec<Node> = app
+            .db()
+            .nodes()
+            .map_err(internal)?
+            .into_iter()
+            .filter(|n| n.room.eq_ignore_ascii_case(&room))
+            .collect();
+        let mut ids = Vec::new();
+        for n in &nodes {
+            ids.push(app.db().add_job(&n.id, &job).map_err(internal)?);
+        }
+        log(format!("{room}: going back to {image} on {} computers", nodes.len()));
+        for n in &nodes {
+            app.dispatch(&n.id).map_err(internal)?;
+        }
+        app.emit(labproto::event::Kind::Jobs);
+        let db = app.db();
+        let jobs = ids
+            .into_iter()
+            .filter_map(|id| db.job(id).ok().flatten())
+            .map(job_info)
+            .collect();
+        Ok(Response::new(JobList { jobs }))
+    }
 
     type VmDisplayStream = Pin<Box<dyn Stream<Item = Result<labproto::DisplayData, Status>> + Send>>;
 

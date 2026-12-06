@@ -24,6 +24,8 @@ pub struct Data {
     pub pin: Option<PinInfo>,
     pub jobs: Vec<JobInfo>,
     pub vms: Vec<VmInfo>,
+    /// Newest first.
+    pub deploys: Vec<labproto::DeployInfo>,
 }
 
 impl Data {
@@ -207,6 +209,7 @@ pub fn build(app: &adw::Application) -> Rc<Ui> {
     });
     crate::actions::install(&ui);
     crate::vms::install(&ui);
+    crate::deploy::install(&ui);
     ui.setup_button.connect_clicked(glib::clone!(
         #[weak]
         ui,
@@ -412,14 +415,15 @@ impl Ui {
 
     pub async fn reload(&self) -> Result<()> {
         let c = self.client()?;
-        let (nodes, pin, jobs, vms) = run(async move {
+        let (nodes, pin, jobs, vms, deploys) = run(async move {
             // A master without VM support (or an older one) still works.
             let vms = c.vms().await.unwrap_or_default();
-            Ok((c.nodes().await?, c.pin().await?, c.jobs().await?, vms))
+            let deploys = c.deploys().await.unwrap_or_default();
+            Ok((c.nodes().await?, c.pin().await?, c.jobs().await?, vms, deploys))
         })
         .await?;
         debug(format!("reloaded: {} nodes, {} jobs, {} VMs, pin {}", nodes.len(), jobs.len(), vms.len(), pin.is_some()));
-        self.state.borrow_mut().data = Data { nodes, pin, jobs, vms };
+        self.state.borrow_mut().data = Data { nodes, pin, jobs, vms, deploys };
         self.render();
         Ok(())
     }
@@ -544,7 +548,11 @@ impl Ui {
             w.dot.set_tooltip_text(Some(if n.online { "Online" } else { "Offline" }));
             match st.data.active_job(&n.id) {
                 Some(j) => {
-                    w.activity.set_label(&fmt::job_activity(j.job.as_ref(), j.state()));
+                    let mut text = fmt::job_activity(j.job.as_ref(), j.state());
+                    if j.state() == JobState::Running && j.percent > 0 && j.percent < 100 {
+                        text += &format!(" {}%", j.percent);
+                    }
+                    w.activity.set_label(&text);
                     w.activity.set_visible(true);
                 }
                 None => w.activity.set_visible(false),
@@ -558,6 +566,16 @@ impl Ui {
             if in_use > 0 {
                 d += &format!(" · {in_use} in use");
             }
+            // The image most of the room runs.
+            let mut counts: std::collections::BTreeMap<&str, usize> = Default::default();
+            for n in &nodes {
+                if let Some(img) = n.facts.as_ref().map(|f| f.system_image.as_str()).filter(|s| !s.is_empty()) {
+                    *counts.entry(img).or_default() += 1;
+                }
+            }
+            if let Some((img, k)) = counts.iter().max_by_key(|(_, k)| **k) {
+                d += &if *k == nodes.len() { format!(" · runs {img}") } else { format!(" · {k} run {img}") };
+            }
             group.set_description(Some(&d));
         }
     }
@@ -565,12 +583,17 @@ impl Ui {
     // ------------------------------------------------------------ VMs page
 
     fn render_vms(&self) {
-        let shape = crate::vms::shape(&self.state.borrow().data.vms);
-        if self.state.borrow().vm_shape.as_ref() == Some(&shape) {
-            return;
+        let shape = {
+            let st = self.state.borrow();
+            crate::vms::shape(&st.data.vms, &st.data.deploys)
+        };
+        if self.state.borrow().vm_shape.as_ref() != Some(&shape) {
+            let st = self.state.borrow();
+            crate::vms::render(&self.vms, &st.data.vms, &st.data.deploys);
+            drop(st);
+            self.state.borrow_mut().vm_shape = Some(shape);
         }
-        crate::vms::render(&self.vms, &self.state.borrow().data.vms);
-        self.state.borrow_mut().vm_shape = Some(shape);
+        crate::vms::update_deploys(&self.state.borrow().data.deploys);
     }
 
     // ----------------------------------------------------------- jobs page
@@ -606,13 +629,23 @@ impl Ui {
                 .use_markup(false)
                 .build();
             row.add_prefix(&state_icon(state));
+            // Image installs report how far they are.
+            if state == JobState::Running && j.percent > 0 {
+                let bar = gtk::ProgressBar::builder()
+                    .fraction(f64::from(j.percent.min(100)) / 100.0)
+                    .valign(gtk::Align::Center)
+                    .width_request(120)
+                    .build();
+                row.add_suffix(&gtk::Label::builder().label(format!("{}%", j.percent)).css_classes(["dim-label", "numeric"]).build());
+                row.add_suffix(&bar);
+            }
             group.add(&row);
         }
         self.jobs.append(&group);
     }
 }
 
-fn state_icon(state: JobState) -> gtk::Widget {
+pub fn state_icon(state: JobState) -> gtk::Widget {
     let (icon, class, tip) = match state {
         JobState::Running | JobState::Dispatched => {
             let s = adw::Spinner::new();
@@ -640,6 +673,9 @@ fn room_menu(room: &str) -> gtk::MenuButton {
     main.append_item(&item("Re_boot All…", "win.room-reboot", room));
     main.append_item(&item("_Power Off All…", "win.room-poweroff", room));
     menu.append_section(None, &main);
+    let back = gio::Menu::new();
+    back.append_item(&item("_Go Back to the Previous Version…", "win.room-go-back", room));
+    menu.append_section(None, &back);
     gtk::MenuButton::builder()
         .icon_name("view-more-symbolic")
         .menu_model(&menu)

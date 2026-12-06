@@ -82,7 +82,7 @@ say "build"
 say "lab network $TAP (10.77.$NET.1/24) and a master"
 sudo ip link del "$TAP" 2>/dev/null || true
 sudo ip tuntap add dev "$TAP" mode tap user "$(id -un)"
-sudo ip addr add "10.77.$NET.1/24" dev "$TAP"
+sudo ip addr add "10.77.$NET.1/24" brd + dev "$TAP"
 sudo ip link set "$TAP" up
 rm -rf "$M" && mkdir -p "$M"
 "$MASTERD" --data-dir "$M" init

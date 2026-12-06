@@ -1,6 +1,6 @@
 //! What the agent reports about its machine.
 
-use crate::layout::ROOT;
+use crate::layout::is_node_root;
 use crate::run::{output, Runner};
 use crate::{reset, state, system};
 use labproto::{Facts, NetLink};
@@ -24,7 +24,7 @@ pub fn gather() -> Facts {
 
     // Images live on the btrfs top level; mount it if this is an adopted node.
     let mut images = Vec::new();
-    if let Some(root) = root.as_ref().filter(|_| root_subvol == ROOT && system::is_root_user()) {
+    if let Some(root) = root.as_ref().filter(|_| is_node_root(&root_subvol) && system::is_root_user()) {
         let quiet = Runner { dry_run: false };
         if crate::adopt::mount_top(&quiet, &root.source).is_ok() {
             images = reset::list_images().unwrap_or_default();
@@ -42,6 +42,7 @@ pub fn gather() -> Facts {
         images,
         links: links(),
         users: users(),
+        system_image: crate::image::running_image(),
     }
 }
 

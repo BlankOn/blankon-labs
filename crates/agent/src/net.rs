@@ -7,7 +7,7 @@
 
 use crate::layout::STATE_DIR;
 use crate::run::Runner;
-use crate::{facts, reset};
+use crate::{facts, image, reset};
 use anyhow::{anyhow, bail, Context, Result};
 use labproto::node_client::NodeClient;
 use labproto::{
@@ -355,7 +355,11 @@ fn send(out: &Out, msg: agent_msg::Msg) {
 }
 
 fn update(out: &Out, job_id: i64, state: JobState, message: impl Into<String>) {
-    send(out, agent_msg::Msg::JobUpdate(JobUpdate { job_id, state: state as i32, message: message.into() }));
+    progress(out, job_id, state, message, 0);
+}
+
+fn progress(out: &Out, job_id: i64, state: JobState, message: impl Into<String>, percent: u32) {
+    send(out, agent_msg::Msg::JobUpdate(JobUpdate { job_id, state: state as i32, message: message.into(), percent }));
 }
 
 async fn session(id: &Identity) -> Result<()> {
@@ -371,7 +375,7 @@ async fn session(id: &Identity) -> Result<()> {
     let facts = tokio::task::spawn_blocking(facts::gather).await?;
     send(&out, agent_msg::Msg::Hello(Hello { protocol: PROTOCOL_VERSION, facts: Some(facts) }));
 
-    let mut inbound = match NodeClient::new(ch).session(UnboundedReceiverStream::new(rx)).await {
+    let mut inbound = match NodeClient::new(ch.clone()).session(UnboundedReceiverStream::new(rx)).await {
         Ok(r) => r.into_inner(),
         Err(s) => return Err(anyhow!("{} ({:?})", s.message(), s.code())),
     };
@@ -384,7 +388,7 @@ async fn session(id: &Identity) -> Result<()> {
                 send(&out, agent_msg::Msg::Facts(facts));
             }
             m = inbound.message() => match m {
-                Ok(Some(m)) => handle(&out, m.msg),
+                Ok(Some(m)) => handle(&out, &ch, m.msg),
                 Ok(None) => return Ok(()),
                 Err(s) => return Err(anyhow!("{} ({:?})", s.message(), s.code())),
             }
@@ -392,12 +396,11 @@ async fn session(id: &Identity) -> Result<()> {
     }
 }
 
-fn handle(out: &Out, msg: Option<master_msg::Msg>) {
+fn handle(out: &Out, ch: &Channel, msg: Option<master_msg::Msg>) {
     match msg {
         Some(master_msg::Msg::Welcome(w)) => eprintln!("connected as {} in room {}", w.node_name, w.room),
         Some(master_msg::Msg::RunJob(r)) => {
-            let out = out.clone();
-            tokio::spawn(run_job(out, r.job_id, r.job.unwrap_or_default()));
+            tokio::spawn(run_job(out.clone(), ch.clone(), r.job_id, r.job.unwrap_or_default()));
         }
         None => {}
     }
@@ -405,27 +408,40 @@ fn handle(out: &Out, msg: Option<master_msg::Msg>) {
 
 /// What to do once the result is reported.
 enum After {
+    Nothing,
     Reboot,
     Poweroff,
 }
 
-fn execute(job: &Job) -> Result<(String, After)> {
+/// Runs a job on a blocking thread. `report(percent, message)` sends progress.
+fn execute(job: &Job, ch: Channel, handle: tokio::runtime::Handle, report: &dyn Fn(u32, &str)) -> Result<(String, After)> {
+    let r = Runner { dry_run: false };
     match &job.kind {
-        Some(job::Kind::ResetSystem(r)) => {
-            reset::reset_system(&Runner { dry_run: false }, &r.image, false)?;
-            Ok((format!("reset to {}; rebooting", r.image), After::Reboot))
+        Some(job::Kind::ResetSystem(rs)) => {
+            reset::reset_system(&r, &rs.image, false)?;
+            Ok((format!("reset to {}; rebooting", rs.image), After::Reboot))
         }
         Some(job::Kind::Reboot(_)) => Ok(("rebooting".into(), After::Reboot)),
         Some(job::Kind::Poweroff(_)) => Ok(("powering off".into(), After::Poweroff)),
+        Some(job::Kind::InstallImage(i)) => {
+            let done = image::install(&r, i, image::Source::Network { unicast: Some((handle, ch)) }, report)?;
+            Ok((done.message, if done.reboot { After::Reboot } else { After::Nothing }))
+        }
         // Sent by a newer master; this agent (from an older image) can't run it.
         None => bail!("this agent ({}) doesn't know this job; update the node's image", env!("CARGO_PKG_VERSION")),
     }
 }
 
-async fn run_job(out: Out, job_id: i64, job: Job) {
+async fn run_job(out: Out, ch: Channel, job_id: i64, job: Job) {
     eprintln!("job {job_id}: {}", job.describe());
     update(&out, job_id, JobState::Running, "");
-    let result = tokio::task::spawn_blocking(move || execute(&job)).await;
+    let handle = tokio::runtime::Handle::current();
+    let out2 = out.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let report = |pct: u32, msg: &str| progress(&out2, job_id, JobState::Running, msg, pct);
+        execute(&job, ch, handle, &report)
+    })
+    .await;
     let (msg, after) = match result {
         Ok(Ok(v)) => v,
         Ok(Err(e)) => {
@@ -438,18 +454,23 @@ async fn run_job(out: Out, job_id: i64, job: Job) {
             return;
         }
     };
+    let verb = match after {
+        After::Nothing => {
+            eprintln!("job {job_id}: {msg}");
+            progress(&out, job_id, JobState::Succeeded, msg, 100);
+            return;
+        }
+        After::Reboot => "reboot",
+        After::Poweroff => "poweroff",
+    };
     // Keep the result on disk too: if it doesn't reach the master before the
     // reboot, it goes out again on the next connection.
     let report = LastReport { job_id, succeeded: true, message: msg.clone() };
     if let Ok(s) = serde_json::to_string(&report) {
         let _ = write_file("last-report.json", &s, 0o600);
     }
-    update(&out, job_id, JobState::Succeeded, msg);
+    progress(&out, job_id, JobState::Succeeded, msg, 100);
     tokio::time::sleep(Duration::from_secs(1)).await;
-    let verb = match after {
-        After::Reboot => "reboot",
-        After::Poweroff => "poweroff",
-    };
     eprintln!("job {job_id}: {verb}");
     let _ = tokio::process::Command::new("systemctl").arg(verb).status().await;
 }

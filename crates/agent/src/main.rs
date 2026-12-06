@@ -7,6 +7,7 @@ mod adopt;
 mod discover;
 mod facts;
 mod grub;
+mod image;
 mod layout;
 mod net;
 mod reset;
@@ -71,6 +72,61 @@ enum Cmd {
     Run,
     /// Print the facts reported to the master.
     Facts,
+    /// Install or pack image streams locally (for tests and manual installs).
+    #[command(hide = true)]
+    Image {
+        #[command(subcommand)]
+        action: ImageCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum ImageCmd {
+    /// Install an image stream from a file, as the InstallImage job does.
+    Install {
+        /// The stream: btrfs send | zstd | ChaCha20 (see `image pack`).
+        #[arg(long, required_unless_present = "multicast")]
+        file: Option<std::path::PathBuf>,
+        /// Receive it from a udpcast session of this sender instead (needs --size).
+        #[arg(long, requires = "size", conflicts_with = "file")]
+        multicast: Option<String>,
+        #[arg(long, default_value_t = 9000)]
+        portbase: u32,
+        /// Size of the stream in bytes (default: the file's).
+        #[arg(long)]
+        size: Option<u64>,
+        /// Name of the subvolume in the stream; becomes @snapshots/images/<image>.
+        #[arg(long)]
+        image: String,
+        /// The image the stream is relative to.
+        #[arg(long)]
+        parent: Option<String>,
+        /// Key, nonce and sha256 of the file, in hex.
+        #[arg(long)]
+        key: String,
+        #[arg(long)]
+        nonce: String,
+        #[arg(long)]
+        sha256: String,
+        /// Switch to it: next-boot, or now (reboots). Default: only receive.
+        #[arg(long, value_parser = ["next-boot", "now"])]
+        switch: Option<String>,
+        /// Delete older images named <prefix><number>, keeping the newest --keep.
+        #[arg(long, default_value = "")]
+        prune_prefix: String,
+        #[arg(long, default_value_t = 2)]
+        keep: u32,
+    },
+    /// Make an image stream from a read-only snapshot, with a new key.
+    Pack {
+        #[arg(long)]
+        snapshot: std::path::PathBuf,
+        /// Make a stream of the changes since this read-only snapshot.
+        #[arg(long)]
+        parent: Option<std::path::PathBuf>,
+        #[arg(long)]
+        out: std::path::PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -178,6 +234,78 @@ fn real_main() -> Result<()> {
             }
             reset::reset_system(&Runner { dry_run }, &image, !no_reboot && !dry_run)
         }
+        Cmd::Image { action } => {
+            require_root()?;
+            image_cmd(action)
+        }
+    }
+}
+
+fn image_cmd(action: ImageCmd) -> Result<()> {
+    use labproto::install_image::Switch;
+    match action {
+        ImageCmd::Install {
+            file,
+            multicast,
+            portbase,
+            size,
+            image,
+            parent,
+            key,
+            nonce,
+            sha256,
+            switch,
+            prune_prefix,
+            keep,
+        } => {
+            let size = match (size, &file) {
+                (Some(s), _) => s,
+                (None, Some(f)) => std::fs::metadata(f).map_err(|e| anyhow::anyhow!("{}: {e}", f.display()))?.len(),
+                (None, None) => bail!("--size is needed"),
+            };
+            let switch = match switch.as_deref() {
+                Some("next-boot") => Switch::NextBoot,
+                Some("now") => Switch::Now,
+                _ => Switch::Unspecified,
+            };
+            let job = labproto::InstallImage {
+                image,
+                parent: parent.unwrap_or_default(),
+                size,
+                sha256: image::unhex(&sha256)?,
+                key: image::unhex(&key)?,
+                nonce: image::unhex(&nonce)?,
+                switch: switch as i32,
+                prune_prefix,
+                keep,
+                multicast: multicast.map(|sender| labproto::Multicast { sender, portbase }),
+                ..Default::default()
+            };
+            let source = match file {
+                Some(f) => image::Source::File(f),
+                None => image::Source::Network { unicast: None },
+            };
+            let progress = |pct: u32, msg: &str| eprintln!("[{pct:>3}%] {msg}");
+            let done = image::install(&Runner { dry_run: false }, &job, source, &progress)?;
+            println!("{}", done.message);
+            if done.reboot {
+                run::output("systemctl", &["reboot"])?;
+            }
+            Ok(())
+        }
+        ImageCmd::Pack { snapshot, parent, out } => {
+            let name = snapshot
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .ok_or_else(|| anyhow::anyhow!("--snapshot needs a subvolume path"))?;
+            let p = image::pack(&snapshot, parent.as_deref(), &out)?;
+            println!("image={name}");
+            println!("size={}", p.size);
+            println!("key={}", image::hex(&p.key));
+            println!("nonce={}", image::hex(&p.nonce));
+            println!("sha256={}", image::hex(&p.sha256));
+            Ok(())
+        }
     }
 }
 
@@ -229,7 +357,13 @@ fn status() -> Result<()> {
         run::output("mount", &["-o", "subvolid=5", &root.source, layout::TOP_MOUNT])?;
     }
     let list = |v: Vec<String>| if v.is_empty() { "-".to_string() } else { v.join(", ") };
-    println!("images:    {}", list(reset::list_images()?));
+    let running = image::running_image();
+    println!("system:    {}", if running.is_empty() { "this computer's own install" } else { &running });
+    let images: Vec<String> = reset::list_images()?
+        .into_iter()
+        .map(|i| if i == running { format!("{i} (running)") } else { i })
+        .collect();
+    println!("images:    {}", list(images));
     println!("pre-reset: {}", list(reset::list_parked()?));
     Ok(())
 }

@@ -19,8 +19,22 @@ pub struct Client {
     inner: AdminClient<Channel>,
 }
 
+/// The master's message, or, when it gave none, what the code means.
 fn status(s: tonic::Status) -> anyhow::Error {
-    anyhow::anyhow!("{}", s.message())
+    use tonic::Code;
+    if !s.message().is_empty() && s.code() != Code::Unimplemented {
+        return anyhow::anyhow!("{}", s.message());
+    }
+    let why = match s.code() {
+        Code::Unimplemented => "The master is older than this program and can’t do this yet. \
+                                Update BlankOn Labs on the master (sudo make install)."
+            .to_string(),
+        Code::Unavailable => "The master isn’t answering. Is labmasterd running?".to_string(),
+        Code::PermissionDenied => "Your account isn’t allowed to manage the labs.".to_string(),
+        Code::DeadlineExceeded => "The master took too long to answer.".to_string(),
+        c => format!("The master refused ({c:?}) without saying why."),
+    };
+    anyhow::anyhow!("{why}")
 }
 
 /// `$LABMASTER_SOCKET`, or the default socket path.
@@ -88,6 +102,26 @@ impl Client {
     pub async fn submit(&self, target: Target, job: Job) -> Result<Vec<JobInfo>> {
         let req = SubmitJobRequest { nodes: target.nodes, room: target.room.unwrap_or_default(), job: Some(job) };
         Ok(self.inner.clone().submit_job(req).await.map_err(status)?.into_inner().jobs)
+    }
+
+    // -------------------------------------------------------------- deploys
+
+    pub async fn deploy(&self, req: labproto::DeployRequest) -> Result<labproto::DeployInfo> {
+        Ok(self.inner.clone().deploy(req).await.map_err(status)?.into_inner())
+    }
+
+    /// Newest first.
+    pub async fn deploys(&self) -> Result<Vec<labproto::DeployInfo>> {
+        Ok(self.inner.clone().list_deploys(labproto::Empty {}).await.map_err(status)?.into_inner().deploys)
+    }
+
+    pub async fn check_deploy(&self, vm: &str) -> Result<labproto::DeployCheck> {
+        Ok(self.inner.clone().check_deploy(labproto::VmName { name: vm.into() }).await.map_err(status)?.into_inner())
+    }
+
+    pub async fn go_back(&self, room: &str) -> Result<Vec<JobInfo>> {
+        let req = labproto::GoBackRequest { room: room.into() };
+        Ok(self.inner.clone().go_back(req).await.map_err(status)?.into_inner().jobs)
     }
 
     // ------------------------------------------------------------------ VMs

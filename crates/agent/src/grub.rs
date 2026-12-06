@@ -11,6 +11,9 @@ pub struct Config<'a> {
     pub cmdline: &'a str,
     /// Subvolume of the pre-adoption system, offered as a fallback entry.
     pub fallback_subvol: Option<&'a str>,
+    /// The system replaced by the last switch or reset
+    /// (`@snapshots/pre-reset/<stamp>`), offered in case the new one doesn't boot.
+    pub previous_subvol: Option<&'a str>,
 }
 
 pub fn render(c: &Config) -> String {
@@ -32,6 +35,9 @@ pub fn render(c: &Config) -> String {
         "initrd.img.old",
         c.cmdline,
     );
+    if let Some(sv) = c.previous_subvol {
+        s += &entry("Previous system", sv, "vmlinuz", "initrd.img", c.cmdline);
+    }
     if let Some(sv) = c.fallback_subvol {
         s += &entry(
             "Fallback: system before adoption",
@@ -61,13 +67,26 @@ mod tests {
 
     #[test]
     fn renders_static_config() {
-        let cfg = render(&Config { cmdline: "quiet", fallback_subvol: Some("@rootfs") });
+        let cfg = render(&Config { cmdline: "quiet", fallback_subvol: Some("@rootfs"), previous_subvol: None });
         assert!(cfg.contains("search --no-floppy --label labroot --set=root"));
         assert!(cfg.contains("linux  /@/vmlinuz root=LABEL=labroot rootflags=subvol=@ ro quiet"));
         assert!(cfg.contains("initrd /@/initrd.img.old"));
         assert!(cfg.contains("linux  /@rootfs/vmlinuz root=LABEL=labroot rootflags=subvol=@rootfs ro quiet"));
-        let no_fallback = render(&Config { cmdline: "", fallback_subvol: None });
+        assert!(!cfg.contains("Previous system"));
+        let no_fallback = render(&Config { cmdline: "", fallback_subvol: None, previous_subvol: None });
         assert!(!no_fallback.contains("Fallback"));
         assert!(no_fallback.contains("rootflags=subvol=@ ro\n"));
+    }
+
+    #[test]
+    fn renders_previous_system() {
+        let p = "@snapshots/pre-reset/2026-12-06T101500";
+        let cfg = render(&Config { cmdline: "quiet", fallback_subvol: Some("@rootfs"), previous_subvol: Some(p) });
+        assert!(cfg.contains("menuentry \"Previous system\""));
+        assert!(cfg.contains(&format!("linux  /{p}/vmlinuz root=LABEL=labroot rootflags=subvol={p} ro quiet")));
+        assert!(cfg.contains(&format!("initrd /{p}/initrd.img\n")));
+        // The new system stays the default, the pre-adoption fallback stays too.
+        assert!(cfg.find("\"BlankOn Labs\"").unwrap() < cfg.find("Previous system").unwrap());
+        assert!(cfg.contains("Fallback: system before adoption"));
     }
 }

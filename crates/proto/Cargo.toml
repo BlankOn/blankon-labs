@@ -13,6 +13,7 @@ spake2 = "0.4"
 hmac = "0.12"
 sha2 = "0.10"
 getrandom = "0.2"
+chacha20 = "0.9"
 
 [build-dependencies]
 tonic-prost-build = "0.14"

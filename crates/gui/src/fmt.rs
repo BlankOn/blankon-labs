@@ -28,6 +28,7 @@ pub fn job_title(job: Option<&Job>) -> String {
         Some(job::Kind::ResetSystem(r)) => format!("Reset to {}", r.image),
         Some(job::Kind::Reboot(_)) => "Reboot".into(),
         Some(job::Kind::Poweroff(_)) => "Power off".into(),
+        Some(job::Kind::InstallImage(i)) => format!("Install {}", i.image),
         None => "Unknown job".into(),
     }
 }
@@ -38,6 +39,7 @@ pub fn job_activity(job: Option<&Job>, state: JobState) -> String {
         Some(job::Kind::ResetSystem(_)) => ("Resetting…", "Reset"),
         Some(job::Kind::Reboot(_)) => ("Rebooting…", "Reboot"),
         Some(job::Kind::Poweroff(_)) => ("Powering off…", "Power off"),
+        Some(job::Kind::InstallImage(_)) => ("Receiving the new system…", "Install"),
         None => ("Working…", "Job"),
     };
     match state {
