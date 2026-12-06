@@ -138,7 +138,7 @@ Test on real Debian installs in VMs (see [test/vm/README.md](test/vm/README.md))
 test/vm/install.sh bios          # once: unattended stock Debian install
 cp test/vm/work/bios.qcow2 test/vm/work/bios-clean.qcow2
 test/vm/adopt-e2e.sh bios        # adopt, reboot, verify, reset, confirm
-test/vm/master-e2e.sh bios       # real master: enroll, approve, reset/reboot jobs, revoke
+test/vm/master-e2e.sh bios       # real master: join with a PIN, reset/reboot jobs, revoke
 ```
 
 Same with `uefi` (also copy `uefi-vars.fd` to `uefi-vars-clean.fd`).

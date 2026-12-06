@@ -8,7 +8,9 @@
 //! back to the server through a channel.
 //!
 //! Supported: protocol 3.3/3.7/3.8, security type None, Raw and CopyRect
-//! encodings, the DesktopSize pseudo-encoding.
+//! encodings, the DesktopSize and Cursor pseudo-encodings. The guest's
+//! pointer shape is shown as the widget's own cursor, so it moves without
+//! lag; until the guest sends one (e.g. on a text console) it is an arrow.
 
 use anyhow::{anyhow, bail, Context, Result};
 use gtk::prelude::*;
@@ -25,6 +27,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 const ENC_RAW: i32 = 0;
 const ENC_COPYRECT: i32 = 1;
 const ENC_DESKTOP_SIZE: i32 = -223;
+const ENC_CURSOR: i32 = -239;
 
 /// Bytes per pixel of the format we ask the server for.
 const BPP: usize = 4;
@@ -257,10 +260,44 @@ pub async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S) -> Result<S
 }
 
 /// What [`read_message`] found.
+/// The guest's pointer: RGBA pixels (straight alpha), and its hotspot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CursorImage {
+    pub width: u32,
+    pub height: u32,
+    pub hot_x: u32,
+    pub hot_y: u32,
+    pub rgba: Vec<u8>,
+}
+
+impl CursorImage {
+    /// A cursor with nothing to show (the guest hid its pointer).
+    pub fn is_empty(&self) -> bool {
+        self.width == 0 || self.height == 0 || self.rgba.chunks(4).all(|p| p[3] == 0)
+    }
+}
+
+/// Decodes a Cursor pseudo-encoding rectangle: `w*h` pixels in our pixel
+/// format (B,G,R,X), then a 1-bit mask, rows padded to whole bytes, MSB
+/// first.
+pub fn decode_cursor(w: u32, h: u32, hot_x: u32, hot_y: u32, pixels: &[u8], mask: &[u8]) -> CursorImage {
+    let row = (w as usize).div_ceil(8);
+    let mut rgba = Vec::with_capacity(w as usize * h as usize * 4);
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            let p = &pixels[(y * w as usize + x) * BPP..][..BPP];
+            let on = mask[y * row + x / 8] & (0x80 >> (x % 8)) != 0;
+            rgba.extend_from_slice(&[p[2], p[1], p[0], if on { 255 } else { 0 }]);
+        }
+    }
+    CursorImage { width: w, height: h, hot_x, hot_y, rgba }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum ServerMsg {
-    /// A complete FramebufferUpdate; `resized` if it contained DesktopSize.
-    Update { resized: bool },
+    /// A complete FramebufferUpdate; `resized` if it contained DesktopSize,
+    /// `cursor` the last pointer shape it contained.
+    Update { resized: bool, cursor: Option<CursorImage> },
     Other,
     Eof,
 }
@@ -276,6 +313,7 @@ async fn read_message<R: AsyncRead + Unpin>(r: &mut R, fb: &mut Framebuffer, buf
             read_u8(r).await?;
             let n = r.read_u16().await?;
             let mut resized = false;
+            let mut cursor = None;
             for _ in 0..n {
                 let x = r.read_u16().await? as u32;
                 let y = r.read_u16().await? as u32;
@@ -296,10 +334,18 @@ async fn read_message<R: AsyncRead + Unpin>(r: &mut R, fb: &mut Framebuffer, buf
                         fb.resize(w, h);
                         resized = true;
                     }
+                    ENC_CURSOR => {
+                        // x, y are the hotspot.
+                        let mut pixels = vec![0; w as usize * h as usize * BPP];
+                        r.read_exact(&mut pixels).await?;
+                        let mut mask = vec![0; (w as usize).div_ceil(8) * h as usize];
+                        r.read_exact(&mut mask).await?;
+                        cursor = Some(decode_cursor(w, h, x.min(w.saturating_sub(1)), y.min(h.saturating_sub(1)), &pixels, &mask));
+                    }
                     e => bail!("server sent unsupported encoding {e}"),
                 }
             }
-            Ok(ServerMsg::Update { resized })
+            Ok(ServerMsg::Update { resized, cursor })
         }
         1 => {
             // SetColourMapEntries: padding, first colour, count, 6 bytes each.
@@ -325,19 +371,21 @@ async fn read_message<R: AsyncRead + Unpin>(r: &mut R, fb: &mut Framebuffer, buf
 /// messages and writes client messages (from `cmds`) until either side
 /// stops. `cmd_tx` is a sender for `cmds`, used to request updates.
 /// `on_frame` is called with the framebuffer after setup and after every
-/// complete FramebufferUpdate.
+/// complete FramebufferUpdate; `on_cursor` when the guest's pointer changes.
 ///
 /// Returns Ok when the server closes the stream between messages or `cmds`
 /// is closed (a local disconnect).
-pub async fn run_session<S, F>(
+pub async fn run_session<S, F, C>(
     stream: S,
     cmds: async_channel::Receiver<Vec<u8>>,
     cmd_tx: async_channel::Sender<Vec<u8>>,
     mut on_frame: F,
+    mut on_cursor: C,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
     F: FnMut(&Framebuffer),
+    C: FnMut(CursorImage),
 {
     let mut stream = stream;
     let init = tokio::select! {
@@ -346,7 +394,7 @@ where
     };
     let mut fb = Framebuffer::new(init.width as u32, init.height as u32);
     let mut setup = encode_set_pixel_format();
-    setup.extend(encode_set_encodings(&[ENC_RAW, ENC_COPYRECT, ENC_DESKTOP_SIZE]));
+    setup.extend(encode_set_encodings(&[ENC_RAW, ENC_COPYRECT, ENC_DESKTOP_SIZE, ENC_CURSOR]));
     setup.extend(encode_update_request(false, 0, 0, init.width, init.height));
     stream.write_all(&setup).await?;
     stream.flush().await?;
@@ -358,7 +406,10 @@ where
         let mut buf = Vec::new();
         loop {
             match read_message(&mut r, &mut fb, &mut buf).await? {
-                ServerMsg::Update { resized } => {
+                ServerMsg::Update { resized, cursor } => {
+                    if let Some(c) = cursor {
+                        on_cursor(c);
+                    }
                     on_frame(&fb);
                     let req = encode_update_request(!resized, 0, 0, fb.width as u16, fb.height as u16);
                     if cmd_tx.send(req).await.is_err() {
@@ -408,6 +459,7 @@ struct Frame {
 enum Event {
     /// A new frame is waiting in the slot.
     Frame,
+    Cursor(CursorImage),
     Closed(Option<String>),
 }
 
@@ -666,6 +718,27 @@ impl Screen {
         self.queue_draw();
     }
 
+    /// Shows the guest's pointer as this widget's cursor; an arrow when the
+    /// guest has none to show, so the pointer never disappears.
+    fn set_guest_cursor(&self, c: Option<CursorImage>) {
+        let arrow = gdk::Cursor::from_name("default", None);
+        let cursor = match c {
+            Some(c) if !c.is_empty() => {
+                let bytes = glib::Bytes::from_owned(c.rgba);
+                let tex = gdk::MemoryTexture::new(
+                    c.width as i32,
+                    c.height as i32,
+                    gdk::MemoryFormat::R8g8b8a8,
+                    &bytes,
+                    c.width as usize * 4,
+                );
+                Some(gdk::Cursor::from_texture(&tex, c.hot_x as i32, c.hot_y as i32, arrow.as_ref()))
+            }
+            _ => arrow,
+        };
+        self.set_cursor(cursor.as_ref());
+    }
+
     fn on_closed(&self, err: Option<String>) {
         let imp = self.imp();
         imp.cmd.take();
@@ -722,6 +795,7 @@ impl VncView {
         imp.texture.take();
         imp.size.set(None);
         *imp.input.borrow_mut() = Input::default();
+        self.screen.set_guest_cursor(None);
         self.screen.queue_draw();
 
         let (cmd_tx, cmd_rx) = async_channel::unbounded::<Vec<u8>>();
@@ -745,7 +819,11 @@ impl VncView {
                     let _ = frame_tx.try_send(Event::Frame);
                 }
             };
-            let result = run_session(stream, cmd_rx, cmd_tx, on_frame).await;
+            let cursor_tx = ev_tx.clone();
+            let on_cursor = move |c| {
+                let _ = cursor_tx.try_send(Event::Cursor(c));
+            };
+            let result = run_session(stream, cmd_rx, cmd_tx, on_frame, on_cursor).await;
             let _ = ev_tx.send(Event::Closed(result.err().map(|e| format!("{e:#}")))).await;
         });
 
@@ -763,6 +841,7 @@ impl VncView {
                             screen.set_frame(f);
                         }
                     }
+                    Event::Cursor(c) => screen.set_guest_cursor(Some(c)),
                     Event::Closed(err) => {
                         screen.on_closed(err);
                         break;
@@ -938,12 +1017,14 @@ mod tests {
         let (tx, rx) = async_channel::unbounded();
         let frames = Arc::new(Mutex::new(Vec::<Framebuffer>::new()));
         let fr = frames.clone();
+        let cursors = Arc::new(Mutex::new(Vec::<CursorImage>::new()));
+        let cur = cursors.clone();
         let input_tx = tx.clone();
-        let session = tokio::spawn(run_session(client, rx, tx, move |fb| fr.lock().unwrap().push(fb.clone())));
+        let session = tokio::spawn(run_session(client, rx, tx, move |fb| fr.lock().unwrap().push(fb.clone()), move |c| cur.lock().unwrap().push(c)));
 
         server_handshake(&mut server, 4, 2).await;
         assert_eq!(read_n(&mut server, 20).await, encode_set_pixel_format());
-        assert_eq!(read_n(&mut server, 16).await, encode_set_encodings(&[0, 1, -223]));
+        assert_eq!(read_n(&mut server, 20).await, encode_set_encodings(&[0, 1, -223, -239]));
         assert_eq!(read_n(&mut server, 10).await, encode_update_request(false, 0, 0, 4, 2));
 
         // Update: raw 2x1 at (0,0), then CopyRect of it to (2,1).
@@ -980,6 +1061,28 @@ mod tests {
             assert_eq!((f[2].width, f[2].height, f[2].data.len()), (3, 3, 36));
         }
 
+        // A 9x2 pointer with its hotspot at (1,1): red pixels, mask rows
+        // padded to 2 bytes; only (0,0), (8,0) and (1,1) are visible.
+        let mut m = vec![0, 0, 0, 1];
+        m.extend(rect_header(1, 1, 9, 2, -239));
+        for _ in 0..18 {
+            m.extend([0, 0, 255, 0]);
+        }
+        m.extend([0b1000_0000, 0b1000_0000, 0b0100_0000, 0]);
+        server.write_all(&m).await.unwrap();
+        assert_eq!(read_n(&mut server, 10).await, encode_update_request(true, 0, 0, 3, 3));
+        {
+            let c = cursors.lock().unwrap();
+            assert_eq!(c.len(), 1);
+            let c = &c[0];
+            assert_eq!((c.width, c.height, c.hot_x, c.hot_y), (9, 2, 1, 1));
+            let alpha: Vec<u8> = c.rgba.chunks(4).map(|p| p[3]).collect();
+            let visible: Vec<usize> = alpha.iter().enumerate().filter(|(_, a)| **a == 255).map(|(i, _)| i).collect();
+            assert_eq!(visible, vec![0, 8, 10]);
+            assert_eq!(&c.rgba[0..4], &[255, 0, 0, 255]);
+            assert!(!c.is_empty());
+        }
+
         // Input travels through the command channel.
         input_tx.send(encode_key(true, 0xff52)).await.unwrap();
         assert_eq!(read_n(&mut server, 8).await, encode_key(true, 0xff52));
@@ -994,7 +1097,7 @@ mod tests {
         let (client, mut server) = tokio::io::duplex(1 << 16);
         let (tx, rx) = async_channel::unbounded();
         let closer = tx.clone();
-        let session = tokio::spawn(run_session(client, rx, tx, |_| {}));
+        let session = tokio::spawn(run_session(client, rx, tx, |_| {}, |_| {}));
         server_handshake(&mut server, 2, 2).await;
         read_n(&mut server, 46).await;
         closer.close();
@@ -1051,7 +1154,7 @@ mod tests {
     async fn unsupported_encoding_is_an_error() {
         let (client, mut server) = tokio::io::duplex(1 << 16);
         let (tx, rx) = async_channel::unbounded();
-        let session = tokio::spawn(run_session(client, rx, tx, |_| {}));
+        let session = tokio::spawn(run_session(client, rx, tx, |_| {}, |_| {}));
         server_handshake(&mut server, 2, 2).await;
         read_n(&mut server, 46).await;
         let mut m = vec![0, 0, 0, 1];

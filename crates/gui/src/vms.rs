@@ -687,8 +687,6 @@ fn open_screen(ui: Rc<Ui>, name: String) {
                 .await;
                 match r {
                     Ok(stream) => {
-                        // The guest draws its own pointer.
-                        view.widget().set_cursor_from_name(Some("none"));
                         view.connect(stream);
                         stack.set_visible_child_name("screen");
                         view.widget().grab_focus();
