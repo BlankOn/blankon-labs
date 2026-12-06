@@ -4,6 +4,7 @@
 //! Agents connect over gRPC + TLS on port 7443; `labctl` and the desktop app
 //! use gRPC on a Unix socket. Images go by multicast, not over gRPC.
 
+mod access;
 mod admin;
 mod app;
 mod db;
@@ -32,6 +33,17 @@ enum Cmd {
     Init {
         /// DNS names and IP addresses nodes use to reach the master. Repeatable.
         #[arg(long = "name", required = true)]
+        names: Vec<String>,
+    },
+    /// Set up this PC as the master: the lab CA (with this PC's addresses
+    /// unless --name is given), the running service, and access for --user.
+    /// Safe to run again.
+    Setup {
+        /// Account that may manage the labs (added to the labmaster group).
+        #[arg(long)]
+        user: Option<String>,
+        /// Addresses for the CA, if it doesn't exist yet. Default: detected.
+        #[arg(long = "name")]
         names: Vec<String>,
     },
     /// Run the daemon.
@@ -65,6 +77,7 @@ async fn real_main() -> Result<()> {
             );
             Ok(())
         }
+        Cmd::Setup { user, names } => access::setup(&cli.data_dir, user.as_deref(), names),
         Cmd::Serve { listen, socket } => serve(cli.data_dir, listen, socket).await,
     }
 }
@@ -80,7 +93,9 @@ async fn serve(data_dir: PathBuf, listen: std::net::SocketAddr, socket: PathBuf)
     let _ = std::fs::remove_file(&socket);
     let admin = tokio::net::UnixListener::bind(&socket)
         .with_context(|| format!("binding {}", socket.display()))?;
-    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o660))?;
+    // Any local user may connect; admin.rs refuses those not in the
+    // labmaster group (checked per connection, so no re-login is needed).
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o666))?;
 
     app::log(format!("agents: {listen}; admin socket: {}", socket.display()));
     tokio::select! {

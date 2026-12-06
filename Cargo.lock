@@ -1052,6 +1052,7 @@ dependencies = [
  "labproto",
  "libadwaita",
  "tokio",
+ "tonic",
 ]
 
 [[package]]
@@ -1061,6 +1062,7 @@ dependencies = [
  "anyhow",
  "clap",
  "labproto",
+ "libc",
  "rcgen",
  "rusqlite",
  "rustls-pki-types",

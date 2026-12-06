@@ -49,19 +49,14 @@ install:
 	install -D -m 0644 $(DESKTOP)  $(DESTDIR)$(APPSDIR)/org.blankonlabs.Master.desktop
 	install -D -m 0644 $(UNIT)     $(DESTDIR)$(UNITDIR)/labmasterd.service
 ifeq ($(DESTDIR),)
-	getent group labmaster >/dev/null || groupadd --system labmaster
 	systemctl daemon-reload
 	-update-desktop-database -q $(APPSDIR) 2>/dev/null
+	systemctl try-restart labmasterd.service
 	@echo
-	@echo "Installed. Next steps:"
-	@echo "  1. Create the lab CA, naming the addresses nodes use to reach this PC:"
-	@echo "       sudo labmasterd init --name <this PC's lab IP> [--name <hostname>]"
-	@echo "  2. Start the master:"
-	@echo "       sudo systemctl enable --now labmasterd"
-	@echo "  3. Let your user run labctl without sudo (then log in again):"
-	@echo "       sudo usermod -aG labmaster $${SUDO_USER:-$$USER}"
-	@echo "  4. Open TCP port 7443 to the lab network if a firewall is on."
-	@echo "  5. Open \"BlankOn Labs\" from the app menu (or run labmaster)."
+	$(SBINDIR)/labmasterd setup $${SUDO_USER:+--user $$SUDO_USER}
+	@echo
+	@echo "Open \"BlankOn Labs\" from the app menu (or run labmaster)."
+	@echo "If a firewall is on, open TCP port 7443 to the lab network."
 endif
 
 uninstall:

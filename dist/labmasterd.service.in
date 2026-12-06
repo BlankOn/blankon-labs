@@ -2,20 +2,19 @@
 Description=BlankOn Labs master
 After=network-online.target
 Wants=network-online.target
-# Created by `labmasterd init --name <address>`.
+# Created by `labmasterd setup` (or `labmasterd init --name <address>`).
 ConditionPathExists=/var/lib/labmaster/ca.key
 
 [Service]
 ExecStart=@SBINDIR@/labmasterd serve
 Restart=on-failure
 RestartSec=3
-# Runs as root; the admin socket in /run/labmaster is open to the labmaster group.
-Group=labmaster
-UMask=0007
+# Runs as root. Anyone may open the admin socket in /run/labmaster; the
+# daemon serves only root and the labmaster group.
 StateDirectory=labmaster
 StateDirectoryMode=0700
 RuntimeDirectory=labmaster
-RuntimeDirectoryMode=0750
+RuntimeDirectoryMode=0755
 
 [Install]
 WantedBy=multi-user.target

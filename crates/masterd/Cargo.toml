@@ -6,6 +6,7 @@ license.workspace = true
 version.workspace = true
 
 [dependencies]
+libc = "0.2"
 anyhow.workspace = true
 clap.workspace = true
 tokio.workspace = true

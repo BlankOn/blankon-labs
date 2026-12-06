@@ -6,6 +6,7 @@ license.workspace = true
 version.workspace = true
 
 [dependencies]
+tonic.workspace = true
 anyhow.workspace = true
 tokio.workspace = true
 labproto.workspace = true

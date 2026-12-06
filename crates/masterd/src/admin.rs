@@ -26,10 +26,23 @@ pub struct AdminService {
 
 pub async fn serve(app: Arc<App>, listener: tokio::net::UnixListener) -> anyhow::Result<()> {
     tonic::transport::Server::builder()
-        .add_service(AdminServer::new(AdminService { app }))
+        .add_service(AdminServer::with_interceptor(AdminService { app }, check_access))
         .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(listener))
         .await
         .context("admin service")
+}
+
+/// Only root and the labmaster group, by the caller's uid.
+fn check_access(req: tonic::Request<()>) -> Result<tonic::Request<()>, Status> {
+    let uid = req
+        .extensions()
+        .get::<tonic::transport::server::UdsConnectInfo>()
+        .and_then(|i| i.peer_cred)
+        .map(|c| c.uid());
+    match uid {
+        Some(uid) if crate::access::allowed(uid) => Ok(req),
+        _ => Err(Status::permission_denied(format!("this account isn't in the {} group", crate::access::GROUP))),
+    }
 }
 
 fn internal(e: anyhow::Error) -> Status {

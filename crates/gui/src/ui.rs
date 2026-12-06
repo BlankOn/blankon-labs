@@ -67,6 +67,9 @@ pub struct Ui {
     toasts: adw::ToastOverlay,
     main: gtk::Stack,
     offline: adw::StatusPage,
+    /// On the offline page: runs `labmasterd setup` through pkexec.
+    setup_button: gtk::Button,
+    setting_up: std::cell::Cell<bool>,
     computers_page: adw::ViewStackPage,
     computers: gtk::Box,
     jobs: gtk::Box,
@@ -119,6 +122,13 @@ pub fn build(app: &adw::Application) -> Rc<Ui> {
         .icon_name("network-offline-symbolic")
         .title("Can’t Reach the Master")
         .build();
+    let setup_button = gtk::Button::builder()
+        .label("Set Up…")
+        .halign(gtk::Align::Center)
+        .visible(false)
+        .css_classes(["pill", "suggested-action"])
+        .build();
+    offline.set_child(Some(&setup_button));
 
     let main = gtk::Stack::new();
     main.add_named(&connecting, Some("connecting"));
@@ -159,6 +169,8 @@ pub fn build(app: &adw::Application) -> Rc<Ui> {
         toasts,
         main,
         offline,
+        setup_button,
+        setting_up: std::cell::Cell::new(false),
         computers_page,
         computers,
         jobs,
@@ -166,6 +178,11 @@ pub fn build(app: &adw::Application) -> Rc<Ui> {
         state: RefCell::new(State::default()),
     });
     crate::actions::install(&ui);
+    ui.setup_button.connect_clicked(glib::clone!(
+        #[weak]
+        ui,
+        move |_| run_setup(ui)
+    ));
     connect_loop(ui.clone());
     // Keeps "last seen 5 min ago" current.
     let weak = Rc::downgrade(&ui);
@@ -196,6 +213,84 @@ fn clear(b: &gtk::Box) {
 }
 
 // ------------------------------------------------------------- connection
+
+enum Problem {
+    NoAccess,
+    NotRunning,
+    Other,
+}
+
+/// Matched on error kinds and codes: messages are translated.
+fn problem(e: &anyhow::Error) -> Problem {
+    use std::io::ErrorKind;
+    for c in e.chain() {
+        if let Some(st) = c.downcast_ref::<tonic::Status>() {
+            if st.code() == tonic::Code::PermissionDenied {
+                return Problem::NoAccess;
+            }
+        }
+        if let Some(io) = c.downcast_ref::<std::io::Error>() {
+            match io.kind() {
+                ErrorKind::PermissionDenied => return Problem::NoAccess,
+                ErrorKind::NotFound | ErrorKind::ConnectionRefused => return Problem::NotRunning,
+                _ => {}
+            }
+        }
+    }
+    Problem::Other
+}
+
+/// pkexec and labmasterd, if both are installed.
+fn setup_command() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    let pkexec = ["/usr/bin/pkexec", "/bin/pkexec"].iter().map(std::path::PathBuf::from).find(|p| p.exists())?;
+    let mut candidates = Vec::new();
+    if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())) {
+        candidates.push(dir.join("../sbin/labmasterd"));
+        candidates.push(dir.join("labmasterd"));
+    }
+    candidates.push("/usr/local/sbin/labmasterd".into());
+    candidates.push("/usr/sbin/labmasterd".into());
+    let masterd = candidates.into_iter().find(|p| p.exists())?;
+    Some((pkexec, masterd.canonicalize().ok()?))
+}
+
+/// Runs `labmasterd setup --user <me>` as root, asking for a password.
+fn run_setup(ui: Rc<Ui>) {
+    let Some((pkexec, masterd)) = setup_command() else { return };
+    let user = glib::user_name().to_string_lossy().into_owned();
+    ui.setting_up.set(true);
+    ui.setup_button.set_sensitive(false);
+    ui.setup_button.set_label("Setting Up…");
+    glib::spawn_future_local(async move {
+        let args = [pkexec.as_os_str(), masterd.as_os_str(), "setup".as_ref(), "--user".as_ref(), user.as_ref()];
+        let result = gio::Subprocess::newv(&args, gio::SubprocessFlags::STDOUT_PIPE | gio::SubprocessFlags::STDERR_MERGE);
+        let outcome = match result {
+            Ok(p) => match p.communicate_utf8_future(None).await {
+                Ok((out, _)) => {
+                    let out = out.map(|o| o.to_string()).unwrap_or_default();
+                    debug(format!("setup: {out}"));
+                    match p.exit_status() {
+                        0 => Ok(()),
+                        // pkexec: dialog dismissed, or not authorized.
+                        126 | 127 => Err("no administrator password was given".to_string()),
+                        _ => Err(out.lines().last().unwrap_or("failed").to_string()),
+                    }
+                }
+                Err(e) => Err(e.to_string()),
+            },
+            Err(e) => Err(e.to_string()),
+        };
+        ui.setting_up.set(false);
+        ui.setup_button.set_sensitive(true);
+        match outcome {
+            Ok(()) => {
+                ui.toast("BlankOn Labs is set up");
+                ui.main.set_visible_child_name("connecting");
+            }
+            Err(e) => ui.toast(format!("Not set up: {e}")),
+        }
+    });
+}
 
 fn connect_loop(ui: Rc<Ui>) {
     glib::spawn_future_local(async move {
@@ -297,24 +392,39 @@ impl Ui {
     }
 
     fn show_offline(&self, e: &anyhow::Error, socket: &str) {
-        // Match on the error kind: messages are translated.
-        use std::io::ErrorKind;
-        let kind = e.chain().find_map(|c| c.downcast_ref::<std::io::Error>()).map(|io| io.kind());
-        let hint = match kind {
-            Some(ErrorKind::PermissionDenied) => {
-                "Your account may not use the master yet. Run\n<tt>sudo usermod -aG labmaster $USER</tt>\nthen log out and in again.".to_string()
-            }
-            Some(ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {
-                "The master service isn’t running. Start it with\n<tt>sudo systemctl enable --now labmasterd</tt>".to_string()
-            }
-            _ => glib::markup_escape_text(&format!("{e:#}")).to_string(),
+        self.main.set_visible_child_name("offline");
+        self.add_button.set_sensitive(false);
+        if self.setting_up.get() {
+            return;
+        }
+        let setup = setup_command().is_some();
+        let (title, hint, button) = match problem(e) {
+            Problem::NoAccess if setup => (
+                "Allow Your Account?",
+                "Your account can’t manage the labs yet. Allowing it needs an administrator password.".to_string(),
+                Some("Allow My Account…"),
+            ),
+            Problem::NotRunning if setup => (
+                "Set Up BlankOn Labs?",
+                "This computer isn’t a lab master yet, or the master isn’t running. Setting it up needs an administrator password.".to_string(),
+                Some("Set Up…"),
+            ),
+            Problem::NoAccess | Problem::NotRunning => (
+                "Can’t Reach the Master",
+                "Set up the master and allow your account with\n<tt>sudo labmasterd setup --user $USER</tt>".to_string(),
+                None,
+            ),
+            Problem::Other => ("Can’t Reach the Master", glib::markup_escape_text(&format!("{e:#}")).to_string(), None),
         };
+        self.offline.set_title(title);
         self.offline.set_description(Some(&format!(
             "{hint}\n\n<small>{}</small>\nTrying again every few seconds.",
             glib::markup_escape_text(socket)
         )));
-        self.main.set_visible_child_name("offline");
-        self.add_button.set_sensitive(false);
+        self.setup_button.set_visible(button.is_some());
+        if let Some(label) = button {
+            self.setup_button.set_label(label);
+        }
     }
 
     pub fn render(&self) {

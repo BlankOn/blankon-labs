@@ -31,15 +31,21 @@ Install on the master PC:
 
 ```
 make                      # as your user
-sudo make install         # labmasterd + systemd unit, labctl, labagent into /usr/local
-sudo labmasterd init --name <this PC's lab IP>
-sudo systemctl enable --now labmasterd
-sudo usermod -aG labmaster $USER   # labctl and the app without sudo, after logging in again
+sudo make install         # programs, unit and menu entry into /usr/local, then setup
 ```
 
-Then open **BlankOn Labs** from the app menu, or run `labmaster`. It connects
-to the master's admin socket (`$LABMASTER_SOCKET` overrides the path) and
-tells you what's wrong if it can't. `LABMASTER_DEBUG=1 labmaster` logs
+`make install` ends with `labmasterd setup --user <you>`, which creates the
+lab CA for this PC's host name and addresses, starts the master, and adds
+you to the `labmaster` group. It is safe to run again, e.g. to allow another
+teacher: `sudo labmasterd setup --user <name>`. Pass `--name <address>`
+(repeatable) to choose the CA's addresses yourself.
+
+Then open **BlankOn Labs** from the app menu, or run `labmaster`. If the
+master isn't set up or your account isn't allowed yet, the app offers to do
+it and asks for an administrator password (pkexec). No logging out is
+needed: the master checks the group each time a user connects (the admin
+socket is open to everyone; the daemon serves only root and the group).
+`$LABMASTER_SOCKET` overrides the socket path. `LABMASTER_DEBUG=1 labmaster` logs
 updates to the terminal.
 
 `sudo make uninstall` removes the programs, the unit and the app's menu entry but keeps
