@@ -116,6 +116,12 @@ impl Client {
         Ok(self.inner.clone().save_version(req).await.map_err(status)?.into_inner())
     }
 
+    pub async fn delete_version(&self, vm: &str, version: u32) -> Result<()> {
+        let req = labproto::VersionRef { vm: vm.into(), version };
+        self.inner.clone().delete_version(req).await.map_err(status)?;
+        Ok(())
+    }
+
     /// Every VM's versions, newest first per VM.
     pub async fn versions(&self) -> Result<Vec<labproto::VersionInfo>> {
         Ok(self.inner.clone().list_versions(labproto::Empty {}).await.map_err(status)?.into_inner().versions)

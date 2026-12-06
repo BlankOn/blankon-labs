@@ -87,6 +87,8 @@ enum Cmd {
         #[arg(long)]
         wait: bool,
     },
+    /// Delete a saved version from the master (computers keep theirs).
+    DeleteVersion { vm: String, version: u32 },
     /// Saved versions of VMs.
     Versions {
         /// Only this VM's.
@@ -404,9 +406,18 @@ async fn run() -> Result<()> {
                 }
             }
         }
+        Cmd::DeleteVersion { vm, version } => {
+            c.delete_version(&vm, version).await?;
+            println!("Deleted {vm}-v{version}.");
+        }
         Cmd::Versions { vm } => {
             println!("{:<16} {:<10} {:<18} {:>9} {:>9} {:>5} {:>8}  NOTE / ROOMS RUNNING IT", "IMAGE", "STATE", "SAVED", "WHOLE", "CHANGES", "HAVE", "RUNNING");
-            for v in c.versions().await?.into_iter().filter(|v| vm.as_ref().is_none_or(|m| m == &v.vm)) {
+            for v in c
+                .versions()
+                .await?
+                .into_iter()
+                .filter(|v| vm.as_ref().is_none_or(|m| m == &v.vm) && v.state() != labproto::VersionState::Deleted)
+            {
                 let state = match v.state() {
                     labproto::VersionState::Saving => format!("{}%", v.percent),
                     labproto::VersionState::Ready if v.available => "ready".into(),

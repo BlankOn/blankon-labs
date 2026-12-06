@@ -25,6 +25,8 @@ const CSS: &str = "
   margin: 0 4px;
 }
 .status-dot.online { background: var(--success-bg-color, #2ec27e); }
+.status-dot.busy { background: var(--warning-bg-color, #e5a50a); }
+.status-dot.problem { background: var(--error-bg-color, #e01b24); }
 .activity {
   font-size: smaller;
   font-weight: bold;

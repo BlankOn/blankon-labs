@@ -155,7 +155,7 @@ pub fn build(app: &adw::Application) -> Rc<Ui> {
         .title("Can’t Reach the Master")
         .build();
     let setup_button = gtk::Button::builder()
-        .label("Set Up…")
+        .label("Set Up")
         .halign(gtk::Align::Center)
         .visible(false)
         .css_classes(["pill", "suggested-action"])
@@ -296,7 +296,7 @@ fn run_setup(ui: Rc<Ui>) {
     let user = glib::user_name().to_string_lossy().into_owned();
     ui.setting_up.set(true);
     ui.setup_button.set_sensitive(false);
-    ui.setup_button.set_label("Setting Up…");
+    ui.setup_button.set_label("Setting Up");
     glib::spawn_future_local(async move {
         let args = [pkexec.as_os_str(), masterd.as_os_str(), "setup".as_ref(), "--user".as_ref(), user.as_ref()];
         let result = gio::Subprocess::newv(&args, gio::SubprocessFlags::STDOUT_PIPE | gio::SubprocessFlags::STDERR_MERGE);
@@ -449,12 +449,12 @@ impl Ui {
             Problem::NoAccess if setup => (
                 "Allow Your Account?",
                 "Your account can’t manage the labs yet. Allowing it needs an administrator password.".to_string(),
-                Some("Allow My Account…"),
+                Some("Allow My Account"),
             ),
             Problem::NotRunning if setup => (
                 "Set Up BlankOn Labs?",
                 "This computer isn’t a lab master yet, or the master isn’t running. Setting it up needs an administrator password.".to_string(),
-                Some("Set Up…"),
+                Some("Set Up"),
             ),
             Problem::NoAccess | Problem::NotRunning => (
                 "Can’t Reach the Master",

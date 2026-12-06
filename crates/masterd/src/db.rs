@@ -80,6 +80,7 @@ pub enum VersionState {
     Saving,
     Ready,
     Failed,
+    Deleted,
 }
 
 impl VersionState {
@@ -88,12 +89,14 @@ impl VersionState {
             VersionState::Saving => "saving",
             VersionState::Ready => "ready",
             VersionState::Failed => "failed",
+            VersionState::Deleted => "deleted",
         }
     }
     fn from_short(s: &str) -> VersionState {
         match s {
             "saving" => VersionState::Saving,
             "ready" => VersionState::Ready,
+            "deleted" => VersionState::Deleted,
             _ => VersionState::Failed,
         }
     }

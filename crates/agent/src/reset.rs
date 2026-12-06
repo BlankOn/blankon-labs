@@ -17,7 +17,12 @@ pub const KEEP_PARKED: usize = 3;
 const CARRY_FILES: &[&str] =
     &["etc/fstab", "etc/hostname", "etc/hosts", "etc/machine-id", "etc/network/interfaces"];
 /// Node-specific directories, replaced as a whole when the node has them.
-const CARRY_DIRS: &[&str] = &["etc/network/interfaces.d", "etc/NetworkManager/system-connections"];
+const CARRY_DIRS: &[&str] = &[
+    "etc/network/interfaces.d",
+    "etc/NetworkManager/system-connections",
+    "etc/netplan",
+    "etc/systemd/network",
+];
 /// Only when it is a regular file (usually it is a symlink to /etc/machine-id).
 const DBUS_MACHINE_ID: &str = "var/lib/dbus/machine-id";
 

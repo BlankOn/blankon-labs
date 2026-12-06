@@ -78,6 +78,44 @@ async fn save(app: &Arc<App>, hold: crate::vm::VmHold, vm: &str, version: u32) -
     Ok(())
 }
 
+/// Deletes a saved version: its stream files on the master, and its copy
+/// in the VM's disk if the VM is off (else a later save prunes it).
+/// Computers that have it keep it.
+pub async fn delete(app: &Arc<App>, vm: &str, version: u32) -> Result<()> {
+    let v = app.db().version(vm, version)?.with_context(|| format!("{vm} has no version {version}"))?;
+    match v.state {
+        VersionState::Saving => anyhow::bail!("{} is still being saved.", v.image),
+        VersionState::Deleted => return Ok(()),
+        _ => {}
+    }
+    let busy = app
+        .db()
+        .recent_deploys(50)?
+        .into_iter()
+        .filter(|d| d.image == v.image)
+        .filter_map(|d| crate::deploy::view(app, d).ok())
+        .any(|d| matches!(d.state, crate::db::DeployState::Testing | crate::db::DeployState::Sending));
+    if busy {
+        anyhow::bail!("{} is being deployed right now. Wait until the deploy is done.", v.image);
+    }
+    for s in app.db().streams_of(&v.image)? {
+        let _ = std::fs::remove_file(&s.path);
+    }
+    app.db().prune_streams()?;
+    app.db().set_version_state(vm, version, VersionState::Deleted, "", 0)?;
+    // The copy inside the VM's disk, if the disk is free.
+    if let Ok(hold) = app.vms.hold(vm, "Deleting a version") {
+        let (vm2, image) = (vm.to_string(), v.image.clone());
+        let r = tokio::task::spawn_blocking(move || capture::delete_version(&hold.disk(), &vm2, &image)).await;
+        if let Ok(Err(e)) = r {
+            log(format!("deleting {} from {vm}'s disk: {e:#}", v.image));
+        }
+    }
+    log(format!("deleted {}", v.image));
+    app.emit(event::Kind::Versions);
+    Ok(())
+}
+
 /// A version as shown: whether the master can still send it, and which
 /// computers have and run it.
 pub fn info(app: &App, v: VersionRow, nodes: &[crate::db::Node]) -> labproto::VersionInfo {
@@ -92,6 +130,7 @@ pub fn info(app: &App, v: VersionRow, nodes: &[crate::db::Node]) -> labproto::Ve
         VersionState::Saving => labproto::VersionState::Saving,
         VersionState::Ready => labproto::VersionState::Ready,
         VersionState::Failed => labproto::VersionState::Failed,
+        VersionState::Deleted => labproto::VersionState::Deleted,
     };
     labproto::VersionInfo {
         vm: v.vm,

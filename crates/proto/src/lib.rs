@@ -62,6 +62,25 @@ impl Job {
     }
 }
 
+/// A finished job's message as it reads later: the agent reports "installed
+/// X; restarting now" just before it restarts, which is past by the time
+/// anyone reads it.
+pub fn settled_message(state: JobState, msg: &str) -> String {
+    if state != JobState::Succeeded {
+        return msg.to_string();
+    }
+    for (now, then) in [("; restarting now", "; restarted"), ("; rebooting", "; restarted"), ("; restarting it", "")] {
+        if let Some(head) = msg.strip_suffix(now) {
+            return format!("{head}{then}");
+        }
+    }
+    match msg {
+        "rebooting" => "restarted".into(),
+        "powering off" => "powered off".into(),
+        _ => msg.to_string(),
+    }
+}
+
 impl JobState {
     pub fn is_done(self) -> bool {
         matches!(self, JobState::Succeeded | JobState::Failed)
@@ -121,5 +140,21 @@ mod tests {
         for s in [JobState::Queued, JobState::Running, JobState::Failed] {
             assert_eq!(JobState::from_short(s.short()), s);
         }
+    }
+}
+
+#[cfg(test)]
+mod settled_tests {
+    use super::*;
+
+    #[test]
+    fn settles_restart_messages() {
+        let ok = JobState::Succeeded;
+        assert_eq!(settled_message(ok, "installed vm-v2; restarting now"), "installed vm-v2; restarted");
+        assert_eq!(settled_message(ok, "reset to local-baseline; rebooting"), "reset to local-baseline; restarted");
+        assert_eq!(settled_message(ok, "rebooting"), "restarted");
+        assert_eq!(settled_message(ok, "updated the agent to 85d620c11433; restarting it"), "updated the agent to 85d620c11433");
+        assert_eq!(settled_message(ok, "installed vm-v2; starts at the next restart"), "installed vm-v2; starts at the next restart");
+        assert_eq!(settled_message(JobState::Running, "rebooting"), "rebooting");
     }
 }

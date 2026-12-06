@@ -311,7 +311,7 @@ fn job_info(j: JobRow) -> JobInfo {
         node_name: j.node_name,
         job: Some(j.job),
         state: j.state as i32,
-        message: j.message,
+        message: labproto::settled_message(j.state, &j.message),
         created_at: j.created_at,
         updated_at: j.updated_at,
         percent: j.percent,
@@ -490,6 +490,14 @@ impl Admin for AdminService {
         let v = crate::version::start(&self.app, &r.vm, &r.note).map_err(|e| Status::failed_precondition(format!("{e:#}")))?;
         let nodes = self.app.db().nodes().map_err(internal)?;
         Ok(Response::new(crate::version::info(&self.app, v, &nodes)))
+    }
+
+    async fn delete_version(&self, req: Request<labproto::VersionRef>) -> Res<Empty> {
+        let r = req.into_inner();
+        crate::version::delete(&self.app, &r.vm, r.version)
+            .await
+            .map_err(|e| Status::failed_precondition(format!("{e:#}")))?;
+        Ok(Response::new(Empty {}))
     }
 
     async fn list_versions(&self, _req: Request<Empty>) -> Res<labproto::VersionList> {

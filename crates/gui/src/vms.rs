@@ -69,16 +69,28 @@ fn gb(bytes: u64) -> String {
     }
 }
 
+/// "4 CPUs\n8 GB memory\n40 GB storage (10 GB used)".
 fn specs(v: &VmInfo) -> String {
     let mem = if v.memory_mb.is_multiple_of(1024) { format!("{} GB", v.memory_mb / 1024) } else { format!("{} MB", v.memory_mb) };
     format!(
-        "{} · {mem} memory · {} CPU{} · {} GB disk ({} used)",
-        state_text(v.state()),
+        "{} CPU{}\n{mem} memory\n{} GB storage ({} used)",
         v.cpus,
         if v.cpus == 1 { "" } else { "s" },
         v.disk_gb,
         gb(v.disk_used_bytes)
     )
+}
+
+/// The VM's dot: green running, grey off, amber in between, red a problem.
+fn dot_class(v: &VmInfo, problem: bool) -> &'static str {
+    if problem {
+        return "problem";
+    }
+    match v.state() {
+        VmState::Running => "online",
+        VmState::Starting | VmState::Stopping | VmState::Paused => "busy",
+        VmState::Off | VmState::Unspecified => "",
+    }
 }
 
 fn when(t: i64) -> String {
@@ -199,19 +211,45 @@ pub fn render(container: &gtk::Box, vms: &[VmInfo], deploys: &[DeployInfo], vers
     }
 }
 
-fn vm_group(v: &VmInfo, deploy: Option<DeployInfo>, versions: Vec<VersionInfo>) -> adw::PreferencesGroup {
+fn vm_group(v: &VmInfo, deploy: Option<DeployInfo>, versions: Vec<VersionInfo>) -> gtk::Box {
     let name = v.name.as_str();
-    let mut desc = specs(v);
-    if !v.busy.is_empty() {
-        desc += &format!(" · {}", v.busy);
-    }
-    let group = adw::PreferencesGroup::builder().title(name).description(desc).build();
+    // A message under the specs: what the master is doing with it, or why
+    // the newest version failed.
+    let failed = versions.first().filter(|x| x.state() == VersionState::Failed).map(|x| format!("Version {} couldn’t be saved: {}", x.version, x.message));
+    let message = if !v.busy.is_empty() { Some((v.busy.clone(), false)) } else { failed.map(|m| (m, true)) };
+    let problem = message.as_ref().is_some_and(|(_, bad)| *bad);
 
-    let suffix = gtk::Box::builder().spacing(6).valign(gtk::Align::Center).build();
+    let title_line = gtk::Box::builder().spacing(8).build();
+    title_line.append(&gtk::Label::builder().label(name).xalign(0.0).css_classes(["title-4"]).build());
+    let dot = gtk::Box::builder().valign(gtk::Align::Center).css_classes(["status-dot"]).build();
+    let cls = dot_class(v, problem);
+    if !cls.is_empty() {
+        dot.add_css_class(cls);
+    }
+    title_line.append(&dot);
+    title_line.append(&gtk::Label::builder().label(state_text(v.state())).css_classes(["dim-label"]).build());
+    let info = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(4).hexpand(true).build();
+    info.append(&title_line);
+    info.append(&gtk::Label::builder().label(specs(v)).xalign(0.0).css_classes(["dim-label"]).build());
+    if let Some((text, bad)) = &message {
+        info.append(
+            &gtk::Label::builder()
+                .label(text)
+                .xalign(0.0)
+                .wrap(true)
+                .css_classes([if *bad { "error" } else { "warning" }])
+                .build(),
+        );
+    }
+    let header = gtk::Box::builder().spacing(12).build();
+    header.append(&info);
+
+    let group = adw::PreferencesGroup::new();
+    let suffix = gtk::Box::builder().spacing(6).valign(gtk::Align::Start).build();
     let saving = versions.iter().any(|x| x.state() == VersionState::Saving);
     suffix.append(
         &gtk::Button::builder()
-            .label("Save Version…")
+            .label("Save Version")
             .tooltip_text("Save this VM as its next version, ready to deploy to rooms")
             .action_name("win.vm-save")
             .action_target(&name.to_variant())
@@ -220,7 +258,7 @@ fn vm_group(v: &VmInfo, deploy: Option<DeployInfo>, versions: Vec<VersionInfo>) 
     );
     suffix.append(
         &gtk::Button::builder()
-            .label("Deploy…")
+            .label("Deploy")
             .tooltip_text("Install a saved version on a room’s computers")
             .action_name("win.vm-deploy")
             .action_target(&name.to_variant())
@@ -273,7 +311,7 @@ fn vm_group(v: &VmInfo, deploy: Option<DeployInfo>, versions: Vec<VersionInfo>) 
             .css_classes(["flat"])
             .build(),
     );
-    group.set_header_suffix(Some(&suffix));
+    header.append(&suffix);
 
     if let Some(d) = deploy {
         let row = adw::ActionRow::builder()
@@ -322,7 +360,7 @@ fn vm_group(v: &VmInfo, deploy: Option<DeployInfo>, versions: Vec<VersionInfo>) 
             }
             VersionState::Ready => row.add_suffix(
                 &gtk::Button::builder()
-                    .label("Deploy…")
+                    .label("Deploy")
                     .valign(gtk::Align::Center)
                     .css_classes(["flat"])
                     .action_name("win.vm-deploy")
@@ -330,6 +368,18 @@ fn vm_group(v: &VmInfo, deploy: Option<DeployInfo>, versions: Vec<VersionInfo>) 
                     .build(),
             ),
             _ => {}
+        }
+        if x.state() != VersionState::Saving {
+            row.add_suffix(
+                &gtk::Button::builder()
+                    .icon_name("user-trash-symbolic")
+                    .tooltip_text("Delete Version")
+                    .valign(gtk::Align::Center)
+                    .css_classes(["flat"])
+                    .action_name("win.version-delete")
+                    .action_target(&format!("{name}@{}", x.version).to_variant())
+                    .build(),
+            );
         }
         group.add(&row);
     }
@@ -369,7 +419,7 @@ fn vm_group(v: &VmInfo, deploy: Option<DeployInfo>, versions: Vec<VersionInfo>) 
         row.add_prefix(&gtk::Image::from_icon_name("camera-photo-symbolic"));
         row.add_suffix(
             &gtk::Button::builder()
-                .label("Restore…")
+                .label("Restore")
                 .valign(gtk::Align::Center)
                 .css_classes(["flat"])
                 .action_name("win.snapshot-restore")
@@ -389,13 +439,16 @@ fn vm_group(v: &VmInfo, deploy: Option<DeployInfo>, versions: Vec<VersionInfo>) 
         group.add(&row);
     }
     let snap = adw::ButtonRow::builder()
-        .title("Take Snapshot…")
+        .title("Take Snapshot")
         .start_icon_name("camera-photo-symbolic")
         .action_name("win.vm-snapshot")
         .action_target(&name.to_variant())
         .build();
     group.add(&snap);
-    group
+    let section = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(12).build();
+    section.append(&header);
+    section.append(&group);
+    section
 }
 
 // ------------------------------------------------------------------ actions
@@ -634,7 +687,7 @@ fn new_vm(ui: Rc<Ui>) {
         .model(&gtk::StringList::new(&["An installer ISO", "An existing disk image", "An empty disk"]))
         .build();
     let file_row = adw::ActionRow::builder().title("File").subtitle("None chosen").use_markup(false).build();
-    let choose = gtk::Button::builder().label("Choose…").valign(gtk::Align::Center).build();
+    let choose = gtk::Button::builder().label("Choose").valign(gtk::Align::Center).build();
     file_row.add_suffix(&choose);
     let start_group = adw::PreferencesGroup::new();
     start_group.add(&source);
@@ -775,7 +828,7 @@ fn open_screen(ui: Rc<Ui>, name: String) {
     let header = adw::HeaderBar::new();
     let snap = gtk::Button::builder()
         .icon_name("camera-photo-symbolic")
-        .tooltip_text("Take Snapshot…")
+        .tooltip_text("Take Snapshot")
         .action_name("win.vm-snapshot")
         .action_target(&name.to_variant())
         .build();

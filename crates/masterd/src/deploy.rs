@@ -82,6 +82,7 @@ pub fn start(app: &Arc<App>, req: Request) -> Result<DeployRow> {
                 VersionState::Ready => v,
                 VersionState::Saving => bail!("{} is still being saved.", v.image),
                 VersionState::Failed => bail!("{} wasn't saved: {}", v.image, v.message),
+                VersionState::Deleted => bail!("{} was deleted.", v.image),
             }
         }
     };

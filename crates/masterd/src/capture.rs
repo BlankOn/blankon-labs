@@ -162,6 +162,21 @@ pub fn capture(
     })
 }
 
+/// Deletes version `image` of `vm` from the VM's disk (VM off, held).
+pub fn delete_version(disk: &Path, vm: &str, image: &str) -> Result<()> {
+    crate::vm::valid_name(vm)?;
+    if version_of(vm, image).is_none() {
+        bail!("{image} isn't a version of {vm}");
+    }
+    let _lock = DISK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let m = Mounted::open(disk, vm, false)?;
+    let snap = m.top().join(LABIMAGES).join(image);
+    if snap.exists() {
+        delete_subvolume(&snap)?;
+    }
+    Ok(())
+}
+
 /// Reads a stream file back: decrypts and decompresses it into the plain
 /// `btrfs send` stream.
 #[cfg_attr(not(test), allow(dead_code))] // tests and tools
@@ -469,7 +484,20 @@ const EMPTIED: &[&str] = &[
     "var/lib/labagent",
     "tmp",
     "var/tmp",
+    // The VM's network identity: saved connections (they can hold a fixed
+    // IP or pin the VM's MAC address), extra interface files and DHCP
+    // leases. Each computer keeps its own (carried over when it switches);
+    // without them NetworkManager uses DHCP on every card.
+    "etc/NetworkManager/system-connections",
+    "etc/network/interfaces.d",
+    "etc/netplan",
+    "etc/systemd/network",
+    "var/lib/NetworkManager",
+    "var/lib/dhcp",
 ];
+
+/// Single files removed for the same reason (the VM's network cards).
+const REMOVED: &[&str] = &["etc/udev/rules.d/70-persistent-net.rules"];
 
 /// Removes the VM's identity and leftovers from the work copy `root`.
 fn seal(root: &Path, image: &str, vm: &str, version: u32) -> Result<()> {
@@ -504,6 +532,14 @@ fn seal(root: &Path, image: &str, vm: &str, version: u32) -> Result<()> {
     }
     for d in EMPTIED {
         empty_dir(root, d)?;
+    }
+    for f in REMOVED {
+        // Resolved inside the image: a symlink can't point us outside it.
+        if let Some(p) = resolve_in(root, f) {
+            if p.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                std::fs::remove_file(&p).with_context(|| format!("removing {f}"))?;
+            }
+        }
     }
     Ok(())
 }
@@ -1148,7 +1184,18 @@ mod tests {
         std::fs::write(outside.path().join("keep"), "x").unwrap();
         std::fs::create_dir_all(r.join("var/cache")).unwrap();
         symlink(outside.path(), r.join("var/cache/apt")).unwrap();
+        // The VM's network identity.
+        std::fs::create_dir_all(r.join("etc/NetworkManager/system-connections")).unwrap();
+        std::fs::write(r.join("etc/NetworkManager/system-connections/Wired.nmconnection"), "address1=10.0.2.15/24").unwrap();
+        std::fs::write(r.join("etc/NetworkManager/NetworkManager.conf"), "keep").unwrap();
+        std::fs::create_dir_all(r.join("etc/udev/rules.d")).unwrap();
+        std::fs::write(r.join("etc/udev/rules.d/70-persistent-net.rules"), "mac").unwrap();
+        std::fs::write(r.join("etc/udev/rules.d/99-other.rules"), "keep").unwrap();
         seal(r, "lab-v1", "lab", 1).unwrap();
+        assert_eq!(std::fs::read_dir(r.join("etc/NetworkManager/system-connections")).unwrap().count(), 0);
+        assert!(r.join("etc/NetworkManager/NetworkManager.conf").exists());
+        assert!(!r.join("etc/udev/rules.d/70-persistent-net.rules").exists());
+        assert!(r.join("etc/udev/rules.d/99-other.rules").exists());
         assert_eq!(
             std::fs::read_to_string(r.join("etc/machine-id")).unwrap(),
             ""

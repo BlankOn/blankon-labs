@@ -254,6 +254,9 @@ service Admin {
   rpc SaveVersion(SaveVersionRequest) returns (VersionInfo);
   // Saved versions of every VM, newest first per VM.
   rpc ListVersions(Empty) returns (VersionList);
+  // Deletes a saved version from the master (and from the VM's disk when
+  // the VM is off). Computers that have it keep it. Its number isn't reused.
+  rpc DeleteVersion(VersionRef) returns (Empty);
   // Deploying a saved version to rooms: every computer there switches to
   // it. Computers that already have it only switch; those with the
   // previous version get the changes; the rest the whole system. Returns at
@@ -314,6 +317,11 @@ message DeployRequest {
   bool remove_old = 6;
 }
 
+message VersionRef {
+  string vm = 1;
+  uint32 version = 2;
+}
+
 message SaveVersionRequest {
   string vm = 1;
   string note = 2;  // what changed, for people (optional)
@@ -324,6 +332,7 @@ enum VersionState {
   VERSION_STATE_SAVING = 1;
   VERSION_STATE_READY = 2;
   VERSION_STATE_FAILED = 3;
+  VERSION_STATE_DELETED = 4;
 }
 
 message VersionInfo {

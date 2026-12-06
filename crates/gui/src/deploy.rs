@@ -18,6 +18,7 @@ use std::time::Duration;
 pub fn install(ui: &Rc<Ui>) {
     with_name(ui, "vm-save", save_dialog);
     with_name(ui, "vm-deploy", deploy_dialog);
+    with_name(ui, "version-delete", delete_version);
     with_name(ui, "deploy-show", |ui, id| {
         if let Ok(id) = id.parse() {
             progress_dialog(ui, id);
@@ -47,6 +48,7 @@ pub fn shown_versions(versions: &[VersionInfo], vm: &str) -> Vec<VersionInfo> {
         .filter(|v| match v.state() {
             VersionState::Saving => true,
             VersionState::Ready => v.available || v.computers_have > 0,
+            VersionState::Deleted => false,
             _ => v.version > newest_ok && v.message != "Its VM was deleted.",
         })
         .take(6)
@@ -375,27 +377,20 @@ fn deploy_dialog(ui: Rc<Ui>, target: String) {
         &[],
     ));
 
+    // The version was chosen already (its row, or the newest).
+    let Some(v) = versions.iter().find(|v| v.version == want).or(versions.first()).cloned() else { return };
     let version_group = adw::PreferencesGroup::new();
-    let names: Vec<String> = versions
-        .iter()
-        .enumerate()
-        .map(|(i, v)| {
-            let mut s = format!("Version {}", v.version);
-            if !v.note.is_empty() {
-                s += &format!(" · {}", v.note);
-            }
-            if i == 0 {
-                s += " (newest)";
-            }
-            s
-        })
-        .collect();
-    let names: Vec<&str> = names.iter().map(String::as_str).collect();
-    let version_row = adw::ComboRow::builder()
-        .title("Version")
-        .model(&gtk::StringList::new(&names))
-        .selected(versions.iter().position(|v| v.version == want).unwrap_or(0) as u32)
+    let mut title = format!("Version {}", v.version);
+    if !v.note.is_empty() {
+        title += &format!(" · {}", v.note);
+    }
+    let version_row = adw::ActionRow::builder()
+        .title(title)
+        .subtitle(version_subtitle(&v))
+        .subtitle_lines(2)
+        .use_markup(false)
         .build();
+    version_row.add_prefix(&gtk::Image::from_icon_name("package-x-generic-symbolic"));
     version_group.add(&version_row);
     page.append(&version_group);
 
@@ -440,6 +435,7 @@ fn deploy_dialog(ui: Rc<Ui>, target: String) {
         .build();
     let remove_old = adw::SwitchRow::builder()
         .title("Remove old versions on the computers first")
+        .active(true)
         .subtitle(
             "Makes room on small disks before receiving. Going back to an older version then means \
              sending it again. Frees only what changed since those versions.",
@@ -460,12 +456,11 @@ fn deploy_dialog(ui: Rc<Ui>, target: String) {
     let update = {
         let (go, plan, ui) = (go.clone(), plan.clone(), ui.clone());
         let checks: Vec<(String, gtk::CheckButton)> = checks.clone();
-        let (versions, version_row) = (versions.clone(), version_row.clone());
+        let (versions, v) = (versions.clone(), v.clone());
         move || {
             let chosen: Vec<&String> = checks.iter().filter(|(_, c)| c.is_active()).map(|(r, _)| r).collect();
-            let Some(v) = versions.get(version_row.selected() as usize) else { return };
             // The changes are relative to the version saved just before it.
-            let prev = versions.iter().filter(|x| x.version < v.version).map(|x| x.image.clone()).next();
+            let prev = versions.iter().find(|x| x.version < v.version).map(|x| x.image.clone());
             let prev = prev.filter(|_| v.delta_bytes > 0);
             let r = ui.data(|d| {
                 let nodes: Vec<&NodeInfo> = d.nodes.iter().filter(|n| chosen.iter().any(|c| **c == n.room)).collect();
@@ -502,15 +497,10 @@ fn deploy_dialog(ui: Rc<Ui>, target: String) {
         let update = update.clone();
         c.connect_toggled(move |_| update());
     }
-    version_row.connect_selected_notify({
-        let update = update.clone();
-        move |_| update()
-    });
 
     let (dialog, pages, busy_text) = (p.dialog.clone(), p.pages.clone(), p.busy_text.clone());
     let ui0 = ui.clone();
     go.connect_clicked(move |_| {
-        let Some(v) = versions.get(version_row.selected() as usize) else { return };
         let chosen: Vec<String> = checks.iter().filter(|(_, c)| c.is_active()).map(|(r, _)| r.clone()).collect();
         if let Some(r) = chosen.first() {
             ui0.set_last_room(r);
@@ -658,6 +648,35 @@ fn progress_dialog(ui: Rc<Ui>, id: i64) {
         d2.close();
     });
     dialog.present(Some(&ui.window));
+}
+
+/// `target`: "<vm>@<version>".
+fn delete_version(ui: Rc<Ui>, target: String) {
+    let Some((vm, v)) = target.split_once('@') else { return };
+    let Ok(version) = v.parse::<u32>() else { return };
+    let have = ui.data(|d| d.versions.iter().find(|x| x.vm == vm && x.version == version).map(|x| x.computers_have)).unwrap_or(0);
+    let mut body = format!("The master no longer keeps version {version} of {vm}, so it can’t be deployed any more.");
+    if have > 0 {
+        body += &format!(
+            " The {} that have it keep it.",
+            if have == 1 { "computer".to_string() } else { format!("{have} computers") }
+        );
+    }
+    let (ui2, vm) = (ui.clone(), vm.to_string());
+    crate::actions::confirm(&ui, &format!("Delete Version {version}?"), &body, ("delete", "_Delete"), true, None, move || {
+        let (ui, vm) = (ui2.clone(), vm.clone());
+        glib::spawn_future_local(async move {
+            let Ok(c) = ui.client() else { return };
+            let n = vm.clone();
+            match run(async move { c.delete_version(&n, version).await }).await {
+                Ok(()) => {
+                    ui.toast(format!("Deleted version {version} of {vm}"));
+                    let _ = ui.reload().await;
+                }
+                Err(e) => ui.error("Couldn’t delete the version", &e),
+            }
+        });
+    });
 }
 
 fn go_back(ui: Rc<Ui>, room: String) {
