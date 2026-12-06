@@ -77,12 +77,12 @@ enum Cmd {
     },
     /// Save a VM as the next image version and send it to rooms. The VM
     /// must be off.
-    /// Save a VM (it must be off) as its next version, ready to deploy.
+    /// Take a named snapshot of a VM (it must be off): a copy of its disk to
+    /// restore, and the next version to deploy.
     Save {
         vm: String,
-        /// What changed in this version.
-        #[arg(long, default_value = "")]
-        note: String,
+        /// The snapshot's name, e.g. "Added GIMP".
+        name: String,
         /// Wait until it is saved.
         #[arg(long)]
         wait: bool,
@@ -119,6 +119,8 @@ enum Cmd {
     },
     /// Recent deploys.
     Deploys,
+    /// Stop a deploy that is still going on (its number is in `deploys`).
+    StopDeploy { id: i64 },
     /// Whether a VM can be deployed (it must be off).
     CheckDeploy { vm: String },
     /// Put a room back on the image it ran before its last deploy.
@@ -155,9 +157,15 @@ enum TeacherCmd {
 
 #[derive(Subcommand)]
 enum VmCmd {
+    /// Change the name people see of a VM (its id stays).
+    Rename { vm: String, name: String },
     /// Create a VM from an installer ISO, an existing disk image, or blank.
+    /// The name may have spaces ("Lab Komputer 1"); its id is made from it.
     Create {
         name: String,
+        /// The id (letters, digits, '.', '_', '-'), instead of one made from the name.
+        #[arg(long)]
+        id: Option<String>,
         #[arg(long, conflicts_with = "import")]
         iso: Option<PathBuf>,
         #[arg(long)]
@@ -338,9 +346,10 @@ async fn run() -> Result<()> {
         Cmd::Vm { cmd } => {
             use labproto::vm_action_request::Action;
             match cmd {
-                VmCmd::Create { name, iso, import, memory, cpus, disk } => {
+                VmCmd::Create { name, id, iso, import, memory, cpus, disk } => {
                     let req = labproto::CreateVmRequest {
-                        name,
+                        name: id.unwrap_or_default(),
+                        title: name,
                         memory_mb: memory * 1024,
                         cpus,
                         disk_gb: disk,
@@ -348,8 +357,9 @@ async fn run() -> Result<()> {
                         import_path: abs(import)?,
                     };
                     let v = c.create_vm(req).await?;
-                    println!("Created {} ({} GB disk).", v.name, v.disk_gb);
+                    println!("Created “{}” (id {}, {} GB disk).", v.title, v.name, v.disk_gb);
                 }
+                VmCmd::Rename { vm, name } => c.rename_vm(&vm, &name).await?,
                 VmCmd::Start { name } => c.vm_action(&name, Action::Start).await?,
                 VmCmd::Shutdown { name } => c.vm_action(&name, Action::Shutdown).await?,
                 VmCmd::Off { name } => c.vm_action(&name, Action::ForceOff).await?,
@@ -376,9 +386,9 @@ async fn run() -> Result<()> {
                 );
             }
         }
-        Cmd::Save { vm, note, wait } => {
-            let v = c.save_version(&vm, &note).await?;
-            println!("Saving {} as {}.", v.vm, v.image);
+        Cmd::Save { vm, name, wait } => {
+            let v = c.save_version(&vm, &name).await?;
+            println!("Taking snapshot “{}” of {} ({}).", v.name, v.vm, v.image);
             if wait {
                 let mut last = String::new();
                 loop {
@@ -424,7 +434,7 @@ async fn run() -> Result<()> {
                     labproto::VersionState::Ready => "not kept".into(),
                     _ => "failed".into(),
                 };
-                let mut extra = v.note.clone();
+                let mut extra = v.name.clone();
                 if !v.rooms_running.is_empty() {
                     if !extra.is_empty() {
                         extra.push_str(" · ");
@@ -466,6 +476,10 @@ async fn run() -> Result<()> {
                     bail!("some computers failed");
                 }
             }
+        }
+        Cmd::StopDeploy { id } => {
+            let d = c.stop_deploy(id).await?;
+            println!("Deploy {}: {}", d.id, d.message);
         }
         Cmd::Deploys => {
             println!("{:<4} {:<16} {:<18} {:<8} {:>9} {:>9}  ROOMS / MESSAGE", "ID", "IMAGE", "WHEN", "STATE", "WHOLE", "CHANGES");

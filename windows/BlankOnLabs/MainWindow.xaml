@@ -41,7 +41,7 @@
             Visibility="{Binding IsReady, Converter={StaticResource Visible}}">
             <ui:NavigationView.MenuItems>
                 <ui:NavigationViewItem
-                    Content="Computers"
+                    Content="Labs"
                     Icon="{ui:SymbolIcon Desktop24}"
                     TargetPageType="{x:Type views:ComputersPage}" />
                 <ui:NavigationViewItem
@@ -49,7 +49,7 @@
                     Icon="{ui:SymbolIcon Server24}"
                     TargetPageType="{x:Type views:VmsPage}" />
                 <ui:NavigationViewItem
-                    Content="Jobs"
+                    Content="Deployments"
                     Icon="{ui:SymbolIcon TaskListLtr24}"
                     TargetPageType="{x:Type views:JobsPage}" />
             </ui:NavigationView.MenuItems>

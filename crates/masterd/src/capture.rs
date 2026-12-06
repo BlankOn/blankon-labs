@@ -14,7 +14,8 @@
 use anyhow::{anyhow, bail, Context, Result};
 use labproto::stream::{new_key, Cipher, Hasher, KEY_LEN, NONCE_LEN};
 use std::io::{BufReader, BufWriter, Read, Write};
-use std::path::{Component, Path, PathBuf};
+use labproto::sysroot::{self, plain_dir, resolve_in, Boot};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -28,6 +29,9 @@ const KEEP_VERSIONS: usize = 3;
 
 const NOT_BTRFS: &str = "The VM's system isn't on btrfs. Reinstall it and choose btrfs for / \
                          with all files in one partition.";
+
+const NO_SYSTEM: &str = "The VM's disk is on btrfs, but no system was found in it (looked in its \
+                         default subvolume, @, @rootfs, root and the top level). Is it installed yet?";
 
 /// One disk at a time: VM disks cloned from one install share btrfs UUIDs,
 /// and the kernel can't have two of them mounted at once.
@@ -70,7 +74,7 @@ pub fn check(disk: &Path) -> Result<Check> {
     let _lock = DISK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let name = format!("check-{}", std::process::id());
     let m = Mounted::open(disk, &name, true)?;
-    let sys = find_system(m.top())?;
+    let sys = find_system(m.top(), default_subvolume(m.top()).as_deref())?;
     Ok(Check {
         subvolume: sys.label(),
         os: sys.os,
@@ -83,6 +87,8 @@ pub fn capture(
     disk: &Path,
     vm: &str,
     version: u32,
+    // The names people see: the VM's and the snapshot's (boot menu).
+    titles: (&str, &str),
     out_dir: &Path,
     progress: &mut dyn FnMut(&str, u32),
 ) -> Result<Captured> {
@@ -95,7 +101,7 @@ pub fn capture(
     let _lock = DISK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let m = Mounted::open(disk, vm, false)?;
     let top = m.top();
-    let sys = find_system(top)?;
+    let sys = find_system(top, default_subvolume(top).as_deref())?;
 
     let labimages = top.join(LABIMAGES);
     if !labimages.exists() {
@@ -111,7 +117,8 @@ pub fn capture(
 
     progress("Sealing the system", 1);
     btrfs(&["subvolume", "snapshot", s(&sys.path)?, s(&work)?])?;
-    let sealed = seal(&work, &image, vm, version)
+    let sealed = collect_extra(&sys, &work, progress)
+        .and_then(|()| seal(&work, &image, vm, version, titles))
         .and_then(|()| btrfs(&["subvolume", "snapshot", "-r", s(&work)?, s(&snap)?]).map(drop));
     let cleaned = delete_subvolume(&work);
     sealed?;
@@ -143,15 +150,14 @@ pub fn capture(
         }
     };
 
-    // Old versions in the VM's disk, and the stream files of versions it no
-    // longer has (the master keeps the files of every version still there,
-    // so any of them can be deployed without the VM).
+    // Old versions in the VM's disk (the newest few are kept, as parents
+    // for the changes of the next one).
     let pruned = prune(&existing, version, parent_version(&existing, version));
     for k in &pruned {
         let _ = delete_subvolume(&labimages.join(image_name(vm, *k)));
     }
-    let remaining: Vec<u32> = existing.iter().copied().filter(|k| !pruned.contains(k)).collect();
-    remove_old_streams(out_dir, vm, &remaining);
+    // Stream files of older versions are the master's to keep or drop
+    // (version.rs): restoring a disk snapshot rewinds what this disk has.
     progress("Saved", 100);
     Ok(Captured {
         image,
@@ -350,10 +356,18 @@ fn unescape_mount(s: &str) -> String {
 // Finding and checking the system
 
 struct System {
-    /// Subvolume name, empty for the top level.
+    /// Subvolume path from the top level, empty for the top level itself.
     subvol: String,
     path: PathBuf,
     os: String,
+    /// Parts of the system the installer put in subvolumes of their own
+    /// (openSUSE: /var, /usr/local, ...): mount point without the leading
+    /// slash, and where the subvolume is. An image is one subvolume, so
+    /// they are copied into it.
+    extra: Vec<(String, PathBuf)>,
+    /// How it boots; nodes prepare `Boot::Dracut` systems themselves.
+    #[allow(dead_code)]
+    boot: Boot,
 }
 
 impl System {
@@ -366,28 +380,40 @@ impl System {
     }
 }
 
-fn find_system(top: &Path) -> Result<System> {
-    let subvol = ["@", "@rootfs", ""]
+/// The subvolume the filesystem mounts when none is asked for, when that
+/// isn't the top level. openSUSE boots this one (a snapshot made by snapper).
+fn default_subvolume(top: &Path) -> Option<String> {
+    let out = btrfs(&["subvolume", "get-default", s(top).ok()?]).ok()?;
+    parse_default(&out)
+}
+
+/// "ID 266 gen 48 top level 265 path @/.snapshots/1/snapshot" → the path;
+/// "ID 5 (FS_TREE)" → none.
+fn parse_default(out: &str) -> Option<String> {
+    let (_, path) = out.trim().split_once(" path ")?;
+    let path = path.trim().trim_start_matches("<FS_TREE>/").trim_matches('/');
+    (!path.is_empty()).then(|| path.to_string())
+}
+
+/// Finds the system in the VM's btrfs (mounted at `top`) and checks that
+/// nodes can boot it. Where it is depends on the installer:
+/// Debian `@rootfs`, Fedora `root`, openSUSE the default subvolume, others
+/// `@` or the top level. See docs/vm-golden-image.md §10.
+fn find_system(top: &Path, default: Option<&str>) -> Result<System> {
+    let (subvol, path) = default
         .into_iter()
-        .find(|sv| top.join(sv).join("etc/os-release").exists())
-        .ok_or_else(|| anyhow!(NOT_BTRFS))?;
-    let path = if subvol.is_empty() {
-        top.to_path_buf()
-    } else {
-        top.join(subvol)
-    };
+        .chain(["@", "@rootfs", "root", ""])
+        .filter(|sv| !sv.starts_with(LABIMAGES))
+        .find_map(|sv| {
+            let path = plain_dir(top, sv)?;
+            resolve_in(&path, "etc/os-release").map(|_| (sv.to_string(), path))
+        })
+        .ok_or_else(|| anyhow!(NO_SYSTEM))?;
     let os_release = resolve_in(&path, "etc/os-release")
         .and_then(|p| std::fs::read_to_string(p).ok())
-        .ok_or_else(|| anyhow!(NOT_BTRFS))?;
+        .ok_or_else(|| anyhow!(NO_SYSTEM))?;
     let os = pretty_name(&os_release).unwrap_or_else(|| "Linux".to_string());
-    for k in ["vmlinuz", "initrd.img"] {
-        if resolve_in(&path, k).is_none() {
-            bail!(
-                "The VM's kernel isn't inside its system (/{k} is missing). It probably has a \
-                 separate /boot partition; reinstall it with /boot on the same btrfs partition."
-            );
-        }
-    }
+    let boot = sysroot::boot_of(&path).map_err(|e| anyhow!(e))?;
     let inits = [
         "sbin/init",
         "usr/sbin/init",
@@ -397,11 +423,36 @@ fn find_system(top: &Path) -> Result<System> {
     if !inits.iter().any(|i| resolve_in(&path, i).is_some()) {
         bail!("The VM's system has no init program (systemd); it can't boot.");
     }
+    let fstab = resolve_in(&path, "etc/fstab").and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
+    let extra = sysroot::extra_subvolumes(&fstab)
+        .into_iter()
+        .filter(|(_, sv)| !sv.starts_with(LABIMAGES))
+        .filter_map(|(mount, sv)| Some((mount, plain_dir(top, &sv)?)))
+        .filter(|(_, src)| *src != path)
+        .collect();
     Ok(System {
-        subvol: subvol.to_string(),
+        subvol,
         path,
         os,
+        extra,
+        boot,
     })
+}
+
+/// Copies the parts of the system kept in other subvolumes into the work
+/// copy `work` (shared blocks where possible, so it is quick and takes
+/// little space).
+fn collect_extra(sys: &System, work: &Path, progress: &mut dyn FnMut(&str, u32)) -> Result<()> {
+    for (mount, src) in &sys.extra {
+        // Only into a real directory of the copy: never through a symlink.
+        let Some(dst) = plain_dir(work, mount) else {
+            continue;
+        };
+        progress(&format!("Collecting /{mount}"), 1);
+        let (from, to) = (format!("{}/.", s(src)?), format!("{}/", s(&dst)?));
+        run("cp", &["-a", "--reflink=auto", &from, &to]).with_context(|| format!("copying /{mount} into the system"))?;
+    }
+    Ok(())
 }
 
 fn pretty_name(os_release: &str) -> Option<String> {
@@ -417,60 +468,6 @@ fn pretty_name(os_release: &str) -> Option<String> {
     })
 }
 
-/// Resolves `rel` inside `root` as if `root` were `/`: symlinks (absolute
-/// ones too) never leave it. Returns the path of the regular file it names.
-fn resolve_in(root: &Path, rel: &str) -> Option<PathBuf> {
-    let mut todo: Vec<String> = rel
-        .split('/')
-        .filter(|c| !c.is_empty())
-        .map(str::to_string)
-        .rev()
-        .collect();
-    let mut cur: Vec<String> = Vec::new();
-    let mut hops = 0;
-    while let Some(c) = todo.pop() {
-        match c.as_str() {
-            "." => continue,
-            ".." => {
-                cur.pop();
-                continue;
-            }
-            _ => {}
-        }
-        let mut p = root.to_path_buf();
-        p.extend(&cur);
-        p.push(&c);
-        let meta = std::fs::symlink_metadata(&p).ok()?;
-        if meta.file_type().is_symlink() {
-            hops += 1;
-            if hops > 40 {
-                return None;
-            }
-            let target = std::fs::read_link(&p).ok()?;
-            if target.is_absolute() {
-                cur.clear();
-            }
-            let parts: Vec<String> = target
-                .components()
-                .filter_map(|c| match c {
-                    Component::Normal(n) => Some(n.to_string_lossy().into_owned()),
-                    Component::ParentDir => Some("..".into()),
-                    _ => None,
-                })
-                .collect();
-            todo.extend(parts.into_iter().rev());
-        } else {
-            cur.push(c);
-        }
-    }
-    let mut p = root.to_path_buf();
-    p.extend(&cur);
-    std::fs::metadata(&p)
-        .ok()
-        .filter(|m| m.is_file())
-        .map(|_| p)
-}
-
 // ---------------------------------------------------------------------------
 // Sealing
 
@@ -480,6 +477,10 @@ const EMPTIED: &[&str] = &[
     "home",
     "var/log",
     "var/cache/apt",
+    "var/cache/zypp",
+    "var/cache/dnf",
+    "var/cache/libdnf5",
+    "var/cache/PackageKit",
     "boot/grub",
     "var/lib/labagent",
     "tmp",
@@ -494,13 +495,20 @@ const EMPTIED: &[&str] = &[
     "etc/systemd/network",
     "var/lib/NetworkManager",
     "var/lib/dhcp",
+    "var/lib/wicked",
 ];
 
 /// Single files removed for the same reason (the VM's network cards).
 const REMOVED: &[&str] = &["etc/udev/rules.d/70-persistent-net.rules"];
 
 /// Removes the VM's identity and leftovers from the work copy `root`.
-fn seal(root: &Path, image: &str, vm: &str, version: u32) -> Result<()> {
+/// A value for /etc/blankonlabs-image: one line, no quotes (it is read like
+/// a shell variable).
+fn one_line(s: &str) -> String {
+    s.chars().map(|c| if c.is_control() || matches!(c, '"' | '\'') { ' ' } else { c }).collect()
+}
+
+fn seal(root: &Path, image: &str, vm: &str, version: u32, (vm_title, title): (&str, &str)) -> Result<()> {
     let etc = root.join("etc");
     if etc.is_symlink() || !etc.is_dir() {
         bail!("the VM's system has no /etc");
@@ -508,7 +516,9 @@ fn seal(root: &Path, image: &str, vm: &str, version: u32) -> Result<()> {
     write_new(
         &etc.join("blankonlabs-image"),
         &format!(
-            "name={image}\nvm={vm}\nversion={version}\ncreated={}\n",
+            "name={image}\nvm={vm}\nversion={version}\nvm_title={}\ntitle={}\ncreated={}\n",
+            one_line(vm_title),
+            one_line(title),
             rfc3339(now())
         ),
     )?;
@@ -641,41 +651,6 @@ fn prune(existing: &[u32], version: u32, parent: Option<u32>) -> Vec<u32> {
     others.sort_unstable_by(|a, b| b.cmp(a));
     let room = KEEP_VERSIONS.saturating_sub(keep.len());
     others.into_iter().skip(room).collect()
-}
-
-/// Stream files in `out_dir` of versions of `vm` not in `keep` (and our
-/// unfinished leftovers).
-fn old_stream_files(names: &[String], vm: &str, keep: &[u32]) -> Vec<String> {
-    names
-        .iter()
-        .filter(|n| {
-            let (n, part) = match n.strip_prefix('.').and_then(|n| n.strip_suffix(".part")) {
-                Some(inner) => (inner, true),
-                None => (n.as_str(), false),
-            };
-            let Some(dot) = n.find('.') else { return false };
-            let (img, rest) = n.split_at(dot);
-            let ours = rest == ".full" || rest.starts_with(".from-");
-            match version_of(vm, img) {
-                Some(k) if ours => !keep.contains(&k) || part,
-                _ => false,
-            }
-        })
-        .cloned()
-        .collect()
-}
-
-fn remove_old_streams(out_dir: &Path, vm: &str, keep: &[u32]) {
-    let names: Vec<String> = std::fs::read_dir(out_dir)
-        .map(|rd| {
-            rd.flatten()
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .collect()
-        })
-        .unwrap_or_default();
-    for n in old_stream_files(&names, vm, keep) {
-        let _ = std::fs::remove_file(out_dir.join(n));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1075,15 +1050,85 @@ mod tests {
             symlink("boot/vmlinuz-6", root.join("vmlinuz")).unwrap();
             symlink("boot/initrd.img-6", root.join("initrd.img")).unwrap();
         };
-        assert_eq!(find_system(top).err().unwrap().to_string(), NOT_BTRFS);
+        assert_eq!(find_system(top, None).err().unwrap().to_string(), NO_SYSTEM);
         make(top, true);
-        let s = find_system(top).unwrap();
+        let s = find_system(top, None).unwrap();
         assert_eq!((s.label(), s.os.as_str()), ("/".to_string(), "Test OS"));
         make(&top.join("@rootfs"), false);
-        let err = find_system(top).err().unwrap().to_string();
+        let err = find_system(top, None).err().unwrap().to_string();
         assert!(err.contains("separate /boot partition"), "{err}");
         make(&top.join("@"), true);
-        assert_eq!(find_system(top).unwrap().label(), "@");
+        let s = find_system(top, None).unwrap();
+        assert_eq!((s.label(), &s.boot, s.extra.len()), ("@".to_string(), &Boot::Links, 0));
+    }
+
+    /// openSUSE: the system is the default subvolume (a snapper snapshot),
+    /// /var and others are subvolumes next to it, the kernel has no links.
+    #[test]
+    fn opensuse_layout() {
+        let d = tempfile::tempdir().unwrap();
+        let top = d.path();
+        let root = top.join("@/.snapshots/1/snapshot");
+        let put = |rel: &str, text: &str| {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        };
+        put("usr/lib/os-release", "PRETTY_NAME=\"openSUSE Tumbleweed\"\n");
+        std::fs::create_dir_all(root.join("etc")).unwrap();
+        symlink("../usr/lib/os-release", root.join("etc/os-release")).unwrap();
+        put("usr/lib/systemd/systemd", "");
+        put("usr/lib/modules/6.11.2-1-default/vmlinuz", "");
+        put("usr/bin/dracut", "");
+        put(
+            "etc/fstab",
+            "UUID=x / btrfs defaults 0 0\nUUID=x /var btrfs subvol=/@/var 0 0\n\
+             UUID=x /home btrfs subvol=/@/home 0 0\nUUID=x /opt btrfs subvol=/@/../../etc 0 0\n\
+             UUID=x /srv btrfs subvol=/@/srv 0 0\n",
+        );
+        for sv in ["@/var/lib", "@/home/user"] {
+            std::fs::create_dir_all(top.join(sv)).unwrap();
+        }
+        std::fs::write(top.join("@/var/lib/file"), "x").unwrap();
+        for dir in ["var", "home", "opt", "srv"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+
+        assert_eq!(parse_default("ID 266 gen 48 top level 265 path @/.snapshots/1/snapshot\n").as_deref(), Some("@/.snapshots/1/snapshot"));
+        assert_eq!(parse_default("ID 5 (FS_TREE)\n"), None);
+        assert_eq!(find_system(top, None).err().unwrap().to_string(), NO_SYSTEM);
+        let s = find_system(top, Some("@/.snapshots/1/snapshot")).unwrap();
+        assert_eq!(s.os, "openSUSE Tumbleweed");
+        assert!(matches!(&s.boot, Boot::Dracut(k) if k.version == "6.11.2-1-default"));
+        // /home stays out, /srv has no subvolume, and a path leaving the
+        // disk is ignored.
+        assert_eq!(s.extra, vec![("var".to_string(), top.join("@/var"))]);
+
+        // Collected into a copy of the system.
+        let work = top.join("work");
+        run("cp", &["-a", root.to_str().unwrap(), work.to_str().unwrap()]).unwrap();
+        collect_extra(&s, &work, &mut |_, _| {}).unwrap();
+        assert_eq!(std::fs::read_to_string(work.join("var/lib/file")).unwrap(), "x");
+        assert!(!work.join("home/user").exists());
+    }
+
+    /// Fedora: the system is the "root" subvolume, /boot another partition.
+    #[test]
+    fn fedora_layout() {
+        let d = tempfile::tempdir().unwrap();
+        let top = d.path();
+        let root = top.join("root");
+        for f in ["etc/os-release", "usr/lib/systemd/systemd", "usr/bin/dracut", "usr/lib/modules/6.11.4-301.fc41.x86_64/vmlinuz"] {
+            let p = root.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "PRETTY_NAME=\"Fedora Linux 41\"\n").unwrap();
+        }
+        std::fs::create_dir_all(root.join("boot")).unwrap();
+        std::fs::write(root.join("etc/fstab"), "UUID=a / btrfs subvol=root 0 0\nUUID=a /home btrfs subvol=home 0 0\n").unwrap();
+        std::fs::create_dir_all(top.join("home")).unwrap();
+        let s = find_system(top, None).unwrap();
+        assert_eq!((s.label().as_str(), s.os.as_str(), s.extra.len()), ("root", "Fedora Linux 41", 0));
+        assert!(matches!(&s.boot, Boot::Dracut(k) if k.path == "usr/lib/modules/6.11.4-301.fc41.x86_64/vmlinuz"));
     }
 
     #[test]
@@ -1098,31 +1143,6 @@ mod tests {
         assert_eq!(prune(&[1, 2, 3, 4, 7], 5, Some(4)), vec![3, 2, 1]);
         assert_eq!(prune(&[1], 5, Some(1)), Vec::<u32>::new());
         assert_eq!(prune(&[1, 2], 5, None), Vec::<u32>::new());
-    }
-
-    #[test]
-    fn stream_files_to_remove() {
-        let names: Vec<String> = [
-            "lab-v1.full",
-            "lab-v2.full",
-            "lab-v2.from-lab-v1",
-            ".lab-v2.full.part",
-            "lab-v1.from-lab-v0",
-            "lab-v2-v1.full",
-            "other-v1.full",
-            "lab-v1.junk",
-        ]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-        let mut got = old_stream_files(&names, "lab", &[2]);
-        got.sort();
-        assert_eq!(
-            got,
-            vec![".lab-v2.full.part", "lab-v1.from-lab-v0", "lab-v1.full"]
-        );
-        // Versions still in the VM's disk keep their files.
-        assert_eq!(old_stream_files(&names, "lab", &[1, 2]), vec![".lab-v2.full.part"]);
     }
 
     #[test]
@@ -1191,7 +1211,7 @@ mod tests {
         std::fs::create_dir_all(r.join("etc/udev/rules.d")).unwrap();
         std::fs::write(r.join("etc/udev/rules.d/70-persistent-net.rules"), "mac").unwrap();
         std::fs::write(r.join("etc/udev/rules.d/99-other.rules"), "keep").unwrap();
-        seal(r, "lab-v1", "lab", 1).unwrap();
+        seal(r, "lab-v1", "lab", 1, ("Lab Komputer", "Added GIMP")).unwrap();
         assert_eq!(std::fs::read_dir(r.join("etc/NetworkManager/system-connections")).unwrap().count(), 0);
         assert!(r.join("etc/NetworkManager/NetworkManager.conf").exists());
         assert!(!r.join("etc/udev/rules.d/70-persistent-net.rules").exists());
@@ -1207,7 +1227,7 @@ mod tests {
         assert_eq!(std::fs::read_dir(r.join("home")).unwrap().count(), 0);
         assert!(outside.path().join("keep").exists());
         let info = std::fs::read_to_string(r.join("etc/blankonlabs-image")).unwrap();
-        assert!(info.starts_with("name=lab-v1\nvm=lab\nversion=1\ncreated=20"));
+        assert!(info.starts_with("name=lab-v1\nvm=lab\nversion=1\nvm_title=Lab Komputer\ntitle=Added GIMP\ncreated=20"));
     }
 
     // -- integration: needs root, btrfs-progs, and a Debian-on-btrfs image ---
@@ -1278,7 +1298,7 @@ mod tests {
 
         // v1: full only.
         let t = Instant::now();
-        let v1 = capture(&disk, "deb", 1, &out, &mut |_, _| {}).unwrap();
+        let v1 = capture(&disk, "deb", 1, ("deb", "one"), &out, &mut |_, _| {}).unwrap();
         eprintln!("v1 in {:?}: full {} bytes", t.elapsed(), v1.full.size);
         assert_eq!(v1.image, "deb-v1");
         assert!(v1.delta.is_none());
@@ -1303,7 +1323,7 @@ mod tests {
         // v2: full and delta.
         let t = Instant::now();
         let mut last = Vec::new();
-        let v2 = capture(&disk, "deb", 2, &out, &mut |t, p| {
+        let v2 = capture(&disk, "deb", 2, ("deb", "two"), &out, &mut |t, p| {
             last.push((t.to_string(), p))
         })
         .unwrap();

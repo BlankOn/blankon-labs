@@ -242,6 +242,7 @@ fn vm_info(v: crate::vm::VmInfo) -> labproto::VmInfo {
     };
     labproto::VmInfo {
         name: v.name,
+        title: v.title,
         state: state as i32,
         memory_mb: v.memory_mb,
         cpus: v.cpus,
@@ -469,6 +470,12 @@ impl Admin for AdminService {
         Ok(Response::new(labproto::DeployList { deploys }))
     }
 
+    async fn stop_deploy(&self, req: Request<labproto::DeployRef>) -> Res<labproto::DeployInfo> {
+        let id = req.into_inner().id;
+        let d = crate::deploy::stop(&self.app, id).map_err(|e| Status::failed_precondition(format!("{e:#}")))?;
+        Ok(Response::new(deploy_info(d)))
+    }
+
     async fn check_deploy(&self, req: Request<labproto::VmName>) -> Res<labproto::DeployCheck> {
         let name = req.into_inner().name;
         let hold = self
@@ -487,7 +494,7 @@ impl Admin for AdminService {
 
     async fn save_version(&self, req: Request<labproto::SaveVersionRequest>) -> Res<labproto::VersionInfo> {
         let r = req.into_inner();
-        let v = crate::version::start(&self.app, &r.vm, &r.note).map_err(|e| Status::failed_precondition(format!("{e:#}")))?;
+        let v = crate::version::start(&self.app, &r.vm, &r.name).map_err(|e| Status::failed_precondition(format!("{e:#}")))?;
         let nodes = self.app.db().nodes().map_err(internal)?;
         Ok(Response::new(crate::version::info(&self.app, v, &nodes)))
     }
@@ -629,6 +636,7 @@ impl Admin for AdminService {
         let import = user_file(uid, &r.import_path)?;
         let spec = crate::vm::NewVm {
             name: r.name.trim().to_string(),
+            title: r.title.clone(),
             memory_mb: if r.memory_mb == 0 { 4096 } else { r.memory_mb },
             cpus: if r.cpus == 0 { 2 } else { r.cpus },
             disk_gb: if r.disk_gb == 0 { 40 } else { r.disk_gb },
@@ -636,7 +644,7 @@ impl Admin for AdminService {
             import,
         };
         let v = self.app.vms.create(spec).await.map_err(vm_err)?;
-        log(format!("VM {} created", v.name));
+        log(format!("VM {} ({}) created", v.title, v.name));
         Ok(Response::new(vm_info(v)))
     }
 
@@ -664,6 +672,13 @@ impl Admin for AdminService {
         let r = req.into_inner();
         let iso = user_file(uid, &r.iso)?;
         self.app.vms.set_iso(&r.name, iso).await.map_err(vm_err)?;
+        Ok(Response::new(Empty {}))
+    }
+
+    async fn rename_vm(&self, req: Request<labproto::RenameVmRequest>) -> Res<Empty> {
+        let r = req.into_inner();
+        self.app.vms.rename(&r.name, &r.title).await.map_err(vm_err)?;
+        log(format!("VM {} renamed to “{}”", r.name, r.title.trim()));
         Ok(Response::new(Empty {}))
     }
 

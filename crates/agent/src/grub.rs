@@ -14,6 +14,31 @@ pub struct Config<'a> {
     /// The system replaced by the last switch or reset
     /// (`@snapshots/pre-reset/<stamp>`), offered in case the new one doesn't boot.
     pub previous_subvol: Option<&'a str>,
+    /// What `@` and the previous system are, e.g. "image-1 - Added GIMP"
+    /// (empty: the computer's own system).
+    pub label: &'a str,
+    pub previous_label: &'a str,
+}
+
+/// "BlankOn Labs - image-1 - Added GIMP", safe inside a GRUB string.
+fn title(base: &str, label: &str) -> String {
+    let clean: String = label.chars().filter(|c| !matches!(c, '"' | '\\' | '$' | '`') && !c.is_control()).collect();
+    if clean.trim().is_empty() {
+        base.to_string()
+    } else {
+        format!("{base} - {}", clean.trim())
+    }
+}
+
+/// The label of a system from its /etc/blankonlabs-image: "<vm> - <title>",
+/// or the image name for versions without a title.
+pub fn label_of(image_file: &str) -> String {
+    let var = |k| crate::system::shell_var(image_file, k).unwrap_or_default();
+    let vm = Some(var("vm_title")).filter(|t| !t.is_empty()).unwrap_or_else(|| var("vm"));
+    match (vm, var("title"), var("name")) {
+        (vm, t, _) if !vm.is_empty() && !t.is_empty() => format!("{vm} - {t}"),
+        (_, _, name) => name,
+    }
 }
 
 pub fn render(c: &Config) -> String {
@@ -27,16 +52,16 @@ pub fn render(c: &Config) -> String {
          set timeout=3\n\
          \n"
     );
-    s += &entry("BlankOn Labs", ROOT, "vmlinuz", "initrd.img", c.cmdline);
+    s += &entry(&title("BlankOn Labs", c.label), ROOT, "vmlinuz", "initrd.img", c.cmdline);
     s += &entry(
-        "BlankOn Labs (previous kernel)",
+        &format!("{} (previous kernel)", title("BlankOn Labs", c.label)),
         ROOT,
         "vmlinuz.old",
         "initrd.img.old",
         c.cmdline,
     );
     if let Some(sv) = c.previous_subvol {
-        s += &entry("Previous system", sv, "vmlinuz", "initrd.img", c.cmdline);
+        s += &entry(&title("Previous system", c.previous_label), sv, "vmlinuz", "initrd.img", c.cmdline);
     }
     if let Some(sv) = c.fallback_subvol {
         s += &entry(
@@ -67,13 +92,13 @@ mod tests {
 
     #[test]
     fn renders_static_config() {
-        let cfg = render(&Config { cmdline: "quiet", fallback_subvol: Some("@rootfs"), previous_subvol: None });
+        let cfg = render(&Config { cmdline: "quiet", fallback_subvol: Some("@rootfs"), previous_subvol: None, label: "", previous_label: "" });
         assert!(cfg.contains("search --no-floppy --label labroot --set=root"));
         assert!(cfg.contains("linux  /@/vmlinuz root=LABEL=labroot rootflags=subvol=@ ro quiet"));
         assert!(cfg.contains("initrd /@/initrd.img.old"));
         assert!(cfg.contains("linux  /@rootfs/vmlinuz root=LABEL=labroot rootflags=subvol=@rootfs ro quiet"));
         assert!(!cfg.contains("Previous system"));
-        let no_fallback = render(&Config { cmdline: "", fallback_subvol: None, previous_subvol: None });
+        let no_fallback = render(&Config { cmdline: "", fallback_subvol: None, previous_subvol: None, label: "", previous_label: "" });
         assert!(!no_fallback.contains("Fallback"));
         assert!(no_fallback.contains("rootflags=subvol=@ ro\n"));
     }
@@ -81,8 +106,25 @@ mod tests {
     #[test]
     fn renders_previous_system() {
         let p = "@snapshots/pre-reset/2026-12-06T101500";
-        let cfg = render(&Config { cmdline: "quiet", fallback_subvol: Some("@rootfs"), previous_subvol: Some(p) });
+        let cfg = render(&Config { cmdline: "quiet", fallback_subvol: Some("@rootfs"), previous_subvol: Some(p), label: "", previous_label: "" });
         assert!(cfg.contains("menuentry \"Previous system\""));
+        let named = render(&Config {
+            cmdline: "quiet",
+            fallback_subvol: None,
+            previous_subvol: Some(p),
+            label: "image-1 - Added GIMP",
+            previous_label: "image-1 - Fresh \"install\" $x",
+        });
+        assert!(named.contains("menuentry \"BlankOn Labs - image-1 - Added GIMP\""));
+        assert!(named.contains("menuentry \"BlankOn Labs - image-1 - Added GIMP (previous kernel)\""));
+        assert!(named.contains("menuentry \"Previous system - image-1 - Fresh install x\""));
+        assert_eq!(label_of("name=image-1-v3\nvm=image-1\nversion=3\ntitle=Added GIMP\n"), "image-1 - Added GIMP");
+        assert_eq!(label_of("name=image-1-v1\nvm=image-1\nversion=1\n"), "image-1-v1");
+        assert_eq!(
+            label_of("name=lab-1-v2\nvm=lab-1\nversion=2\nvm_title=Lab Komputer 1\ntitle=Ujian\n"),
+            "Lab Komputer 1 - Ujian"
+        );
+        assert_eq!(label_of(""), "");
         assert!(cfg.contains(&format!("linux  /{p}/vmlinuz root=LABEL=labroot rootflags=subvol={p} ro quiet")));
         assert!(cfg.contains(&format!("initrd /{p}/initrd.img\n")));
         // The new system stays the default, the pre-adoption fallback stays too.

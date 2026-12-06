@@ -2,7 +2,7 @@
 //! into this node's system, for the next boot (docs/design.md §7.2, §7.4).
 //! Used by `system` resets and by image installs.
 
-use crate::layout::{self, at_top, image_path, ROOT, SNAPSHOTS};
+use crate::layout::{at_top, image_path, ROOT, SNAPSHOTS};
 use crate::run::{output, Runner};
 use crate::state::{Phase, State};
 use crate::{adopt, system};
@@ -22,6 +22,10 @@ const CARRY_DIRS: &[&str] = &[
     "etc/NetworkManager/system-connections",
     "etc/netplan",
     "etc/systemd/network",
+    // Wi-Fi networks and passwords kept outside NetworkManager.
+    "etc/wpa_supplicant",
+    "var/lib/iwd",
+    "var/lib/connman",
 ];
 /// Only when it is a regular file (usually it is a symlink to /etc/machine-id).
 const DBUS_MACHINE_ID: &str = "var/lib/dbus/machine-id";
@@ -50,8 +54,8 @@ fn list_dir(dir: &Path) -> Result<Vec<String>> {
 /// Fails unless / is `@`; mounts the btrfs top level.
 pub fn require_adopted(r: &Runner) -> Result<()> {
     let root = system::root_mount()?;
-    if !layout::is_node_root(&system::subvol_name(&root)) {
-        bail!("this computer is not adopted: / is {}, not @", root.root);
+    if !system::is_adopted() {
+        bail!("this computer is not adopted (/ is {}); run `labagent adopt` first", root.root);
     }
     adopt::mount_top(r, &root.source)?;
     if !r.dry_run && !at_top(ROOT).is_dir() {
@@ -84,7 +88,7 @@ pub fn reset_system(r: &Runner, image: &str, reboot: bool) -> Result<()> {
     switch_to(r, image)?;
     if reboot {
         r.step(7, "reboot");
-        r.run("systemctl", &["reboot"])?;
+        r.run("systemctl", &["reboot", "-i"])?;
     } else {
         r.step(7, "done; reboot to boot the reset system");
     }
@@ -128,11 +132,15 @@ pub fn switch_to(r: &Runner, image: &str) -> Result<String> {
     }
     r.run("btrfs", &["subvolume", "snapshot", s(&src), s(&new)])?;
 
-    r.step(2, "carry this computer's own files over (hostname, machine-id, ssh keys, fstab, network)");
+    r.step(2, "carry this computer's own files over (hostname, machine-id, ssh keys, fstab, network, firmware)");
     carry_over(r, &at_top(ROOT), &new)?;
 
-    r.step(3, "make sure the agent is installed in it");
+    make_homes(r, &new, &at_top("@home"))?;
+    carry_firmware(r, Path::new("/"), &new);
+
+    r.step(3, "make sure the agent is installed in it, and that it can start on this computer");
     adopt::install_agent(r, &new)?;
+    crate::boot::prepare(r, &new, &src)?;
 
     r.step(4, "swap it in for @ (the running system keeps going until reboot)");
     r.run("mv", &[s(&at_top(ROOT)), s(&parked)])?;
@@ -205,6 +213,110 @@ fn carry_over(r: &Runner, from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Firmware names a set of drivers may ask for (`modinfo -F firmware`).
+fn firmware_wanted(modules: &[String]) -> Vec<String> {
+    let mut names = Vec::new();
+    for chunk in modules.chunks(64) {
+        let mut args = vec!["-F", "firmware"];
+        args.extend(chunk.iter().map(String::as_str));
+        // Fails for a driver built into the kernel: the rest still answer.
+        let out = std::process::Command::new("modinfo").args(&args).output().map(|o| o.stdout).unwrap_or_default();
+        names.extend(String::from_utf8_lossy(&out).lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()));
+    }
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// A firmware file as a system has it: plain or compressed.
+fn firmware_file(dir: &Path, name: &str) -> Option<PathBuf> {
+    ["", ".xz", ".zst"].iter().map(|ext| dir.join(format!("{name}{ext}"))).find(|p| p.is_file())
+}
+
+/// An image made in a virtual machine has no firmware for this computer's
+/// own devices (Wi-Fi above all): without it the new system has no network
+/// and the computer is lost to the master. What the drivers loaded right
+/// now may ask for, and the running system has, is copied where the new
+/// system lacks it. Best effort: a problem here doesn't stop the switch.
+fn carry_firmware(r: &Runner, running: &Path, new: &Path) {
+    use labproto::sysroot::resolve_dir_in;
+    let (Some(from), Some(to)) = (resolve_dir_in(running, "lib/firmware"), resolve_dir_in(new, "lib/firmware")) else {
+        return;
+    };
+    let modules: Vec<String> = std::fs::read_to_string("/proc/modules")
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.split_whitespace().next().map(str::to_string))
+        .collect();
+    let mut copied = 0;
+    for name in firmware_wanted(&modules) {
+        if name.split('/').any(|c| c == "..") || firmware_file(&to, &name).is_some() {
+            continue;
+        }
+        let Some(src) = firmware_file(&from, &name) else { continue };
+        let Some(file) = src.file_name() else { continue };
+        let dst = to.join(&name).with_file_name(file);
+        if r.dry_run {
+            copied += 1;
+            continue;
+        }
+        let made = dst.parent().is_none_or(|d| std::fs::create_dir_all(d).is_ok());
+        // Follows links: firmware trees are full of them.
+        if made && std::fs::copy(&src, &dst).is_ok() {
+            copied += 1;
+        }
+    }
+    if copied > 0 {
+        r.note(&format!("{copied} firmware files this computer's devices use, which the new system doesn't have"));
+    }
+}
+
+/// People of a system who log in and live under /home: (name, uid, gid,
+/// home relative to /home), from its /etc/passwd.
+fn people(passwd: &str) -> Vec<(String, u32, u32, String)> {
+    passwd
+        .lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split(':').collect();
+            if f.len() < 7 || f[6].ends_with("nologin") || f[6].ends_with("/false") {
+                return None;
+            }
+            let (uid, gid) = (f[2].parse::<u32>().ok()?, f[3].parse::<u32>().ok()?);
+            let rel = f[5].strip_prefix("/home/")?;
+            let plain = !rel.is_empty() && rel.split('/').all(|c| !c.is_empty() && c != "." && c != "..");
+            ((1000..60000).contains(&uid) && plain).then(|| (f[0].to_string(), uid, gid, rel.to_string()))
+        })
+        .collect()
+}
+
+/// /home is the computer's own and outlives every system. People of the
+/// new system who have no home there yet get one (from its /etc/skel):
+/// without it they are logged out again right after logging in.
+fn make_homes(r: &Runner, new: &Path, homes: &Path) -> Result<()> {
+    let passwd = std::fs::read_to_string(new.join("etc/passwd")).unwrap_or_default();
+    for (name, uid, gid, rel) in people(&passwd) {
+        let home = homes.join(&rel);
+        if std::fs::symlink_metadata(&home).is_ok() {
+            continue;
+        }
+        r.note(&format!("a home directory for {name}"));
+        if let Some(dir) = home.parent() {
+            if !dir.is_dir() {
+                r.mkdir(dir)?;
+            }
+        }
+        let skel = new.join("etc/skel");
+        if skel.is_dir() {
+            r.run("cp", &["-a", s(&skel), s(&home)])?;
+        } else {
+            r.mkdir(&home)?;
+        }
+        r.run("chown", &["-R", &format!("{uid}:{gid}"), s(&home)])?;
+        r.run("chmod", &["700", s(&home)])?;
+    }
+    Ok(())
+}
+
 fn ssh_host_keys(dir: &Path) -> Vec<String> {
     let mut v: Vec<String> = std::fs::read_dir(dir)
         .map(|rd| {
@@ -225,6 +337,26 @@ fn s(p: &Path) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_firmware() {
+        let d = tmpdir("firmware");
+        put(&d, "a/iwlwifi-1.ucode", "x");
+        put(&d, "a/sub/b.bin.zst", "x");
+        assert_eq!(firmware_file(&d.join("a"), "iwlwifi-1.ucode"), Some(d.join("a/iwlwifi-1.ucode")));
+        assert_eq!(firmware_file(&d.join("a"), "sub/b.bin"), Some(d.join("a/sub/b.bin.zst")));
+        assert_eq!(firmware_file(&d.join("a"), "none.bin"), None);
+    }
+
+    #[test]
+    fn finds_people() {
+        let passwd = "root:x:0:0:root:/root:/bin/bash\n\
+                      guru:x:1000:100:Guru:/home/guru:/bin/bash\n\
+                      svc:x:1001:1001::/home/svc:/usr/sbin/nologin\n\
+                      odd:x:1002:100::/home/../etc:/bin/sh\n\
+                      nobody:x:65534:65534::/var/lib/nobody:/bin/bash\n";
+        assert_eq!(people(passwd), vec![("guru".to_string(), 1000, 100, "guru".to_string())]);
+    }
 
     fn tmpdir(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("labagent-test-{tag}-{}", std::process::id()));

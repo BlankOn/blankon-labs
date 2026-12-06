@@ -52,6 +52,36 @@ struct NodeRow {
     row: adw::ActionRow,
     dot: gtk::Box,
     activity: gtk::Label,
+    /// "Agent outdated", shown when the computer's labagent isn't the master's.
+    agent: gtk::Label,
+    /// CPU and memory use over the last five minutes; hidden while the
+    /// computer is off or its agent doesn't measure.
+    usage: gtk::Box,
+    cpu: gtk::ProgressBar,
+    mem: gtk::ProgressBar,
+}
+
+/// A short bar for a percentage: green when low, orange in between, red
+/// when high.
+fn usage_bar(name: &str) -> (gtk::Box, gtk::ProgressBar) {
+    let bar = gtk::ProgressBar::builder().valign(gtk::Align::Center).css_classes(["usage"]).build();
+    let b = gtk::Box::builder().spacing(4).build();
+    b.append(&gtk::Label::builder().label(name).css_classes(["caption", "dim-label"]).build());
+    b.append(&bar);
+    (b, bar)
+}
+
+fn set_usage(bar: &gtk::ProgressBar, what: &str, percent: u32) {
+    let level = match percent {
+        0..=59 => "low",
+        60..=84 => "mid",
+        _ => "high",
+    };
+    bar.set_fraction(f64::from(percent.min(100)) / 100.0);
+    bar.set_css_classes(&["usage", level]);
+    if let Some(parent) = bar.parent() {
+        parent.set_tooltip_text(Some(&format!("{what}: {percent}% on average over the last 5 minutes")));
+    }
 }
 
 #[derive(Default)]
@@ -83,7 +113,12 @@ pub struct Ui {
     jobs: gtk::Box,
     vms: gtk::Box,
     add_button: gtk::Button,
-    /// Computers / Virtual Machines / Jobs.
+    /// Next to the add button: green when the master daemon answers, red
+    /// when it doesn't, grey while that isn't known yet.
+    daemon_dot: gtk::Box,
+    /// A check of the daemon is under way.
+    checking: std::cell::Cell<bool>,
+    /// Labs / Virtual Machines / Deployments.
     pages: adw::ViewStack,
     state: RefCell<State>,
 }
@@ -107,11 +142,11 @@ pub fn build(app: &adw::Application) -> Rc<Ui> {
     let scroller = page(&computers);
     scroller.set_vexpand(true);
     computers_view.append(&scroller);
-    stack.add_titled_with_icon(&computers_view, Some("computers"), "Computers", "computer-symbolic");
+    stack.add_titled_with_icon(&computers_view, Some("computers"), "Labs", "computer-symbolic");
     let jobs = gtk::Box::new(gtk::Orientation::Vertical, 24);
     let vms = gtk::Box::new(gtk::Orientation::Vertical, 24);
     stack.add_titled_with_icon(&page(&vms), Some("vms"), "Virtual Machines", "applications-system-symbolic");
-    stack.add_titled_with_icon(&page(&jobs), Some("jobs"), "Jobs", "view-list-symbolic");
+    stack.add_titled_with_icon(&page(&jobs), Some("jobs"), "Deployments", "view-list-symbolic");
 
     let switcher = adw::ViewSwitcher::builder().stack(&stack).policy(adw::ViewSwitcherPolicy::Wide).build();
     let header = adw::HeaderBar::builder().title_widget(&switcher).build();
@@ -121,6 +156,12 @@ pub fn build(app: &adw::Application) -> Rc<Ui> {
         .action_name("win.add-computer")
         .build();
     header.pack_start(&add_button);
+    let daemon_dot = gtk::Box::builder()
+        .valign(gtk::Align::Center)
+        .css_classes(["status-dot"])
+        .tooltip_text("Master daemon: connecting…")
+        .build();
+    header.pack_start(&daemon_dot);
     // The + button adds what the page shows.
     stack.connect_visible_child_name_notify(glib::clone!(
         #[weak]
@@ -208,6 +249,8 @@ pub fn build(app: &adw::Application) -> Rc<Ui> {
         jobs,
         vms,
         add_button,
+        daemon_dot,
+        checking: std::cell::Cell::new(false),
         pages: stack.clone(),
         state: RefCell::new(State::default()),
     });
@@ -220,6 +263,17 @@ pub fn build(app: &adw::Application) -> Rc<Ui> {
         move |_| run_setup(ui)
     ));
     connect_loop(ui.clone());
+    // The dot: ask the daemon something small every few seconds. A daemon
+    // that is running but stuck keeps the connection open and never answers,
+    // so the answer has a time limit.
+    let weak = Rc::downgrade(&ui);
+    glib::timeout_add_seconds_local(3, move || match weak.upgrade() {
+        Some(ui) => {
+            check_daemon(ui);
+            glib::ControlFlow::Continue
+        }
+        None => glib::ControlFlow::Break,
+    });
     // Keeps "last seen 5 min ago" current.
     let weak = Rc::downgrade(&ui);
     glib::timeout_add_seconds_local(20, move || match weak.upgrade() {
@@ -328,6 +382,41 @@ fn run_setup(ui: Rc<Ui>) {
     });
 }
 
+/// The master daemon as the dot shows it.
+enum Daemon {
+    Ok,
+    Problem(String),
+}
+
+fn check_daemon(ui: Rc<Ui>) {
+    if ui.checking.replace(true) {
+        return; // the last question is still out: its time limit decides
+    }
+    glib::spawn_future_local(async move {
+        let client = ui.state.borrow().client.clone();
+        let state = match client {
+            // Not connected: the page says why; the connect loop retries.
+            None => Daemon::Problem("not reachable".into()),
+            Some(c) => {
+                let asked = run(async move {
+                    match tokio::time::timeout(Duration::from_secs(4), c.pin()).await {
+                        Ok(r) => r.map(|_| true),
+                        Err(_) => Ok(false),
+                    }
+                })
+                .await;
+                match asked {
+                    Ok(true) => Daemon::Ok,
+                    Ok(false) => Daemon::Problem("running, but not answering (it restarts itself when stuck)".into()),
+                    Err(e) => Daemon::Problem(format!("{e:#}")),
+                }
+            }
+        };
+        ui.set_daemon(&state);
+        ui.checking.set(false);
+    });
+}
+
 fn connect_loop(ui: Rc<Ui>) {
     glib::spawn_future_local(async move {
         loop {
@@ -392,6 +481,15 @@ async fn session(ui: &Rc<Ui>, client: Client) -> anyhow::Error {
 }
 
 impl Ui {
+    fn set_daemon(&self, state: &Daemon) {
+        let (classes, tip): (&[&str], String) = match state {
+            Daemon::Ok => (&["status-dot", "online"], "Master daemon: running".into()),
+            Daemon::Problem(why) => (&["status-dot", "problem"], format!("Master daemon: {why}")),
+        };
+        self.daemon_dot.set_css_classes(classes);
+        self.daemon_dot.set_tooltip_text(Some(&tip));
+    }
+
     /// Shows a page: "computers", "vms" or "jobs".
     pub fn show_page(&self, name: &str) {
         self.pages.set_visible_child_name(name);
@@ -535,7 +633,19 @@ impl Ui {
 
         for room in st.data.rooms() {
             let group = adw::PreferencesGroup::builder().title(&room).build();
-            group.set_header_suffix(Some(&room_menu(&room)));
+            let suffix = gtk::Box::builder().spacing(6).build();
+            suffix.append(
+                &gtk::Button::builder()
+                    .icon_name("list-add-symbolic")
+                    .tooltip_text(format!("Add a computer to {room}"))
+                    .valign(gtk::Align::Center)
+                    .css_classes(["flat"])
+                    .action_name("win.room-add-computer")
+                    .action_target(&room.to_variant())
+                    .build(),
+            );
+            suffix.append(&room_menu(&room));
+            group.set_header_suffix(Some(&suffix));
             let names: Vec<String> = st.data.room(&room).iter().map(|n| n.name.clone()).collect();
             for name in names {
                 let (row, widgets) = node_row(&name);
@@ -556,6 +666,19 @@ impl Ui {
             w.row.set_tooltip_text(Some(&fmt::node_details(n)));
             w.dot.set_css_classes(if n.online { &["status-dot", "online"] } else { &["status-dot"] });
             w.dot.set_tooltip_text(Some(if n.online { "Online" } else { "Offline" }));
+            let tip = match n.agent() {
+                labproto::AgentStatus::Outdated => Some("Its labagent differs from this master’s. It is updated when the computer connects."),
+                labproto::AgentStatus::TooOld => Some(
+                    "Its labagent is too old to update itself. Install the labagent package on it once (make deb, then dpkg -i on the computer).",
+                ),
+                _ => None,
+            };
+            w.agent.set_visible(tip.is_some());
+            w.agent.set_tooltip_text(tip);
+            let f = n.facts.clone().unwrap_or_default();
+            w.usage.set_visible(n.online && f.usage);
+            set_usage(&w.cpu, "Processor", f.cpu_percent);
+            set_usage(&w.mem, "Memory", f.mem_percent);
             match st.data.active_job(&n.id) {
                 Some(j) => {
                     let mut text = fmt::job_activity(j.job.as_ref(), j.state());
@@ -612,15 +735,67 @@ impl Ui {
     fn render_jobs(&self) {
         clear(&self.jobs);
         let st = self.state.borrow();
-        if st.data.jobs.is_empty() {
+        if st.data.jobs.is_empty() && st.data.deploys.is_empty() {
             self.jobs.append(
                 &adw::StatusPage::builder()
                     .icon_name("view-list-symbolic")
-                    .title("No Jobs Yet")
-                    .description("Resets, reboots and other actions you send to computers show up here.")
+                    .title("Nothing Yet")
+                    .description("Deploys, resets, reboots and other actions you send to computers show up here.")
                     .vexpand(true)
                     .build(),
             );
+            return;
+        }
+        // Deploys, newest first: what is going on (with Stop), then the rest.
+        if !st.data.deploys.is_empty() {
+            let group = adw::PreferencesGroup::builder()
+                .title("Deployments")
+                .description("A version sent to rooms. One that is still going on can be stopped.")
+                .build();
+            for d in st.data.deploys.iter().take(20) {
+                let active = crate::deploy::is_active(d);
+                let row = adw::ActionRow::builder()
+                    .title(format!("{} — {}", crate::deploy::state_title(d), d.image))
+                    .subtitle(crate::deploy::summary(d))
+                    .subtitle_lines(3)
+                    .activatable(true)
+                    .action_name("win.deploy-show")
+                    .action_target(&d.id.to_string().to_variant())
+                    .use_markup(false)
+                    .build();
+                let icon: gtk::Widget = match d.state() {
+                    _ if active => adw::Spinner::new().upcast(),
+                    labproto::DeployState::Done => {
+                        gtk::Image::builder().icon_name("object-select-symbolic").css_classes(["success"]).build().upcast()
+                    }
+                    _ => gtk::Image::builder().icon_name("dialog-error-symbolic").css_classes(["error"]).build().upcast(),
+                };
+                row.add_prefix(&icon);
+                if active {
+                    row.add_suffix(
+                        &gtk::ProgressBar::builder()
+                            .fraction(f64::from(d.percent.min(100)) / 100.0)
+                            .valign(gtk::Align::Center)
+                            .width_request(120)
+                            .build(),
+                    );
+                    row.add_suffix(
+                        &gtk::Button::builder()
+                            .label("Stop")
+                            .tooltip_text("Stop this deploy")
+                            .valign(gtk::Align::Center)
+                            .css_classes(["destructive-action"])
+                            .action_name("win.deploy-stop")
+                            .action_target(&d.id.to_string().to_variant())
+                            .build(),
+                    );
+                }
+                row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
+                group.add(&row);
+            }
+            self.jobs.append(&group);
+        }
+        if st.data.jobs.is_empty() {
             return;
         }
         let group = adw::PreferencesGroup::builder()
@@ -702,6 +877,14 @@ fn node_row(name: &str) -> (adw::ActionRow, NodeRow) {
     row.add_prefix(&dot);
     let activity = gtk::Label::builder().css_classes(["activity"]).visible(false).build();
     row.add_suffix(&activity);
+    let agent = gtk::Label::builder().label("Agent outdated").valign(gtk::Align::Center).css_classes(["tag-warning"]).visible(false).build();
+    row.add_suffix(&agent);
+    let usage = gtk::Box::builder().spacing(10).valign(gtk::Align::Center).visible(false).build();
+    let (cpu_box, cpu) = usage_bar("CPU");
+    let (mem_box, mem) = usage_bar("RAM");
+    usage.append(&cpu_box);
+    usage.append(&mem_box);
+    row.add_suffix(&usage);
 
     let menu = gio::Menu::new();
     let main = gio::Menu::new();
@@ -722,5 +905,5 @@ fn node_row(name: &str) -> (adw::ActionRow, NodeRow) {
             .tooltip_text(format!("Actions for {name}"))
             .build(),
     );
-    (row.clone(), NodeRow { row, dot, activity })
+    (row.clone(), NodeRow { row, dot, activity, agent, usage, cpu, mem })
 }

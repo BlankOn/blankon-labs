@@ -1,6 +1,6 @@
 //! Updating the agent itself (job `UpdateAgent`, lab.proto): the master
 //! sends the program it has (Node.FetchAgent); it is checked against the
-//! job's sha256 and that it runs, then replaces /usr/local/sbin/labagent.
+//! job's sha256 and that it runs, then replaces the running program.
 //! The agent then exits and systemd (Restart=always) starts the new one.
 
 use crate::layout::AGENT_BIN;
@@ -56,7 +56,10 @@ pub fn update(
     }
     report(0, "Downloading the new agent");
     let data = fetch(job, handle, ch)?;
-    install(&data, &job.sha256, Path::new(AGENT_BIN))?;
+    // The program the service runs: /usr/bin/labagent, or /usr/local/sbin
+    // on a computer adopted before the agent moved.
+    let own = std::env::current_exe().unwrap_or_else(|_| AGENT_BIN.into());
+    install(&data, &job.sha256, &own)?;
     Ok(format!("updated the agent to {}; restarting it", &want[..12]))
 }
 

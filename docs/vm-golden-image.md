@@ -228,3 +228,67 @@ special cases.
 3. Should deploying a teacher-made image need admin approval?
 4. Is multicast (udpcast) available on the lab network, or do switches block
    or flood it?
+
+## 10. Other distributions: Debian, Fedora, openSUSE
+
+A VM can run Debian (and systems made from it, such as BlankOn), Fedora or
+openSUSE. The lab computers themselves are still adopted from a Debian
+install (`labagent adopt`); after that they can run an image of any of the
+three, because the computer's boot loader, disk layout and identity are the
+node's own and only the system changes.
+
+An image is **one btrfs subvolume** that a node starts as
+`/<subvolume>/vmlinuz` + `/<subvolume>/initrd.img` with
+`root=LABEL=labroot rootflags=subvol=@`. The three installers don't produce
+that in the same way:
+
+| | Debian | Fedora | openSUSE |
+|---|---|---|---|
+| Where the system is | subvolume `@rootfs` | subvolume `root` | the filesystem's *default* subvolume, a snapper snapshot: `@/.snapshots/1/snapshot` |
+| Other parts of the system | none: all in one subvolume | `/home` in subvolume `home`; `/boot` in an ext4 partition | `/var`, `/usr/local`, `/opt`, `/root`, `/srv`, `/home` each in a subvolume of its own |
+| Kernel | `/boot/vmlinuz-<v>`, with a `/vmlinuz` link | `/usr/lib/modules/<v>/vmlinuz`, copied to the `/boot` partition | `/usr/lib/modules/<v>/vmlinuz` (Tumbleweed) or `/boot/vmlinuz-<v>` (Leap) |
+| initrd | initramfs-tools: drivers for most hardware | dracut: only the drivers of the machine it was built on | dracut: the same |
+| Boot menu | `update-grub` | one file per kernel (Boot Loader Specification) | `grub2-mkconfig`, or one file per kernel |
+| File labels | none (AppArmor goes by path) | SELinux: every file carries a label | none (AppArmor) |
+
+Why they differ: openSUSE splits the system so that snapper can roll back
+`/` (programs, settings) without rolling back data that must not go back in
+time (`/var`: databases, logs), and it boots whichever snapshot is the
+default. Fedora keeps `/boot` outside btrfs because its boot loader setup
+predates btrfs as the default and reads kernels from a plain partition.
+Both build small, machine-specific initrds because a PC normally only ever
+boots itself. Debian does none of this: one subvolume, kernel links at `/`,
+a general initrd.
+
+What the master does when a snapshot is taken (`capture.rs`):
+
+1. Finds the system: the default subvolume if there is one, else `@`,
+   `@rootfs`, `root`, or the top level.
+2. Reads its `/etc/fstab` and copies every part kept in another subvolume
+   into the work copy (reflinked where btrfs allows it), except what nodes
+   keep per computer or don't need: `/home`, `/.snapshots`, the boot
+   loader's files, `/tmp`. The image is one subvolume again.
+3. Checks that nodes can start it: `/vmlinuz` and `/initrd.img` links, or a
+   kernel in `/usr/lib/modules` or `/boot` plus `dracut`. A separate
+   `/boot` partition is fine as long as the kernel is also in
+   `/usr/lib/modules` (Fedora).
+
+What each node does when it switches to such an image (`labagent`,
+`boot.rs`), before the restart:
+
+1. Runs the image's own `dracut --no-hostonly` (inside the image, for the
+   image's kernel) to build `/boot/initrd-blankonlabs.img` with drivers for
+   any computer. The initrd from the VM would only know the VM's virtual
+   disk. This takes about a minute per computer.
+2. Adds the `/vmlinuz` and `/initrd.img` links.
+3. With SELinux on (Fedora), creates `/.autorelabel`: files written from
+   outside the system (sealing, the agent, the node's own hostname and
+   network settings) have no label, so the system labels everything on its
+   first start and restarts once more.
+
+The master never runs programs from the VM's disk; it only reads and copies
+files. dracut runs on the nodes, which run the image anyway.
+
+Not handled: systems with a read-only root (openSUSE MicroOS/Aeon, Fedora
+Silverblue), encrypted disks, and a kernel that exists only in a separate
+`/boot` partition.

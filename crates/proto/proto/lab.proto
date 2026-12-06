@@ -39,6 +39,14 @@ message Facts {
   // whose program differs from the one it has (UpdateAgent). Empty: an
   // agent too old to update itself.
   string agent_sha256 = 12;
+  // Average use over the last five minutes, 0-100; only when `usage` is
+  // set (agents before this didn't measure).
+  bool usage = 13;
+  uint32 cpu_percent = 14;
+  uint32 mem_percent = 15;
+  // The computer's address as the master saw it connect (filled in by the
+  // master, not the agent).
+  string address = 16;
 }
 
 message NetLink {
@@ -241,6 +249,8 @@ service Admin {
   rpc CreateVm(CreateVmRequest) returns (VmInfo);
   rpc VmAction(VmActionRequest) returns (Empty);
   rpc SetVmIso(SetVmIsoRequest) returns (Empty);
+  // Changes the name people see (VmInfo.title); the id stays.
+  rpc RenameVm(RenameVmRequest) returns (Empty);
   rpc TakeSnapshot(TakeSnapshotRequest) returns (SnapshotInfo);
   rpc RestoreSnapshot(SnapshotRef) returns (Empty);
   rpc DeleteSnapshot(SnapshotRef) returns (Empty);
@@ -248,9 +258,10 @@ service Admin {
   // client message names the VM.
   rpc VmDisplay(stream DisplayData) returns (stream DisplayData);
 
-  // Saving a VM as the next image version (the VM must be off): checked,
-  // sealed and kept on the master, ready to deploy. Returns at once;
-  // progress comes with KIND_VERSIONS.
+  // Taking a snapshot of a VM (it must be off): a copy of its disk, to
+  // restore the VM to, and the next image version made from it (checked,
+  // sealed, kept on the master) to deploy. Returns at once; progress comes
+  // with KIND_VERSIONS.
   rpc SaveVersion(SaveVersionRequest) returns (VersionInfo);
   // Saved versions of every VM, newest first per VM.
   rpc ListVersions(Empty) returns (VersionList);
@@ -263,6 +274,10 @@ service Admin {
   // once; progress comes with KIND_DEPLOYS.
   rpc Deploy(DeployRequest) returns (DeployInfo);
   rpc ListDeploys(Empty) returns (DeployList);
+  // Stops a deploy that is still going on: computers that haven't started
+  // receiving don't get it; those in the middle of it finish on their own.
+  // The deploy ends as failed with a message that it was stopped.
+  rpc StopDeploy(DeployRef) returns (DeployInfo);
   // Whether a VM can be saved as a version (its disk has a usable btrfs
   // system).
   rpc CheckDeploy(VmName) returns (DeployCheck);
@@ -324,7 +339,9 @@ message VersionRef {
 
 message SaveVersionRequest {
   string vm = 1;
-  string note = 2;  // what changed, for people (optional)
+  // The snapshot's name, typed by the teacher (required), e.g. "Added GIMP".
+  // Shown everywhere, also in the computers' boot menu.
+  string name = 2;
 }
 
 enum VersionState {
@@ -342,7 +359,7 @@ message VersionInfo {
   VersionState state = 4;
   string message = 5;  // progress while saving; why, when failed
   uint32 percent = 6;
-  string note = 7;
+  string name = 7;  // typed when it was taken; empty for older versions
   int64 created_at = 8;
   uint64 full_bytes = 9;   // the whole system, as sent
   uint64 delta_bytes = 10; // changes since the version before; 0: none
@@ -353,6 +370,9 @@ message VersionInfo {
   uint32 computers_have = 13;     // computers that have it
   uint32 computers_running = 14;  // computers running it now
   repeated string rooms_running = 15;  // rooms where some computer runs it
+  // The VM's disk as it was (VmInfo.snapshots), to restore the VM to this
+  // version. Empty: none (older versions, or it was deleted).
+  string snapshot_id = 16;
 }
 message VersionList { repeated VersionInfo versions = 1; }
 
@@ -384,6 +404,7 @@ message DeployInfo {
   uint32 already_had = 16;  // computers that had it and only switched
 }
 message DeployList { repeated DeployInfo deploys = 1; }  // newest first
+message DeployRef { int64 id = 1; }
 
 message DeployCheck {
   bool ok = 1;
@@ -487,16 +508,26 @@ message VmInfo {
   // Set while the master works on the VM's disk (e.g. saving a version to
   // deploy); it can't start meanwhile.
   string busy = 12;
+  // The name people see, any characters ("Lab Komputer 1"). `name` is the
+  // id (files, images, requests); title is `name` when none was given.
+  string title = 13;
 }
 message VmList { repeated VmInfo vms = 1; }
 
+message RenameVmRequest {
+  string name = 1;   // the id
+  string title = 2;  // the new name people see
+}
+
 message CreateVmRequest {
+  // The id: letters, digits, '.', '_', '-'. Empty: made from title.
   string name = 1;
   uint32 memory_mb = 2;
   uint32 cpus = 3;
   uint32 disk_gb = 4;
   string iso = 5;          // install medium to attach; empty: none
   string import_path = 6;  // existing disk image to copy; empty: blank disk
+  string title = 7;        // the name people see; any characters
 }
 
 message VmActionRequest {

@@ -1207,6 +1207,7 @@ dependencies = [
  "clap",
  "labproto",
  "libc",
+ "parking_lot",
  "rcgen",
  "rusqlite",
  "rustls-pki-types",

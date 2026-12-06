@@ -110,9 +110,10 @@ impl Client {
         Ok(self.inner.clone().deploy(req).await.map_err(status)?.into_inner())
     }
 
-    /// Starts saving the next version of a VM (it must be off).
-    pub async fn save_version(&self, vm: &str, note: &str) -> Result<labproto::VersionInfo> {
-        let req = labproto::SaveVersionRequest { vm: vm.into(), note: note.into() };
+    /// Starts taking a named snapshot of a VM (it must be off): a copy of
+    /// its disk and the next version to deploy.
+    pub async fn save_version(&self, vm: &str, name: &str) -> Result<labproto::VersionInfo> {
+        let req = labproto::SaveVersionRequest { vm: vm.into(), name: name.into() };
         Ok(self.inner.clone().save_version(req).await.map_err(status)?.into_inner())
     }
 
@@ -130,6 +131,11 @@ impl Client {
     /// Newest first.
     pub async fn deploys(&self) -> Result<Vec<labproto::DeployInfo>> {
         Ok(self.inner.clone().list_deploys(labproto::Empty {}).await.map_err(status)?.into_inner().deploys)
+    }
+
+    /// Stops a deploy that is still going on.
+    pub async fn stop_deploy(&self, id: i64) -> Result<labproto::DeployInfo> {
+        Ok(self.inner.clone().stop_deploy(labproto::DeployRef { id }).await.map_err(status)?.into_inner())
     }
 
     pub async fn check_deploy(&self, vm: &str) -> Result<labproto::DeployCheck> {
@@ -175,6 +181,12 @@ impl Client {
     }
 
     /// Attaches an install medium (empty path: ejects it); used at next start.
+    pub async fn rename_vm(&self, name: &str, title: &str) -> Result<()> {
+        let req = labproto::RenameVmRequest { name: name.into(), title: title.into() };
+        self.inner.clone().rename_vm(req).await.map_err(status)?;
+        Ok(())
+    }
+
     pub async fn set_vm_iso(&self, name: &str, iso: &str) -> Result<()> {
         self.inner.clone().set_vm_iso(SetVmIsoRequest { name: name.into(), iso: iso.into() }).await.map_err(status)?;
         Ok(())

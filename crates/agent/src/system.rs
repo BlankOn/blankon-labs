@@ -68,6 +68,15 @@ pub fn subvol_name(m: &Mount) -> String {
     m.root.trim_start_matches('/').to_string()
 }
 
+/// Whether this computer runs the node layout: / is a node root and the
+/// agent's own subvolume is mounted. The root's name alone doesn't tell:
+/// BlankOn's installer (Calamares) also calls its root subvolume "@".
+pub fn is_adopted() -> bool {
+    let root = root_mount().map(|m| subvol_name(&m)).unwrap_or_default();
+    crate::layout::is_node_root(&root)
+        && mount_at(crate::layout::STATE_DIR).ok().flatten().is_some_and(|m| subvol_name(&m) == "@agent")
+}
+
 pub fn is_uefi() -> bool {
     Path::new("/sys/firmware/efi").exists()
 }
@@ -111,7 +120,9 @@ pub fn space(path: &str) -> Result<(u64, u64)> {
 }
 
 /// VERSION_CODENAME and ID from /etc/os-release under `root`.
-pub fn os_release(root: &Path) -> Result<(String, String)> {
+/// ID, VERSION_CODENAME, and whether it is Debian or made from it (BlankOn,
+/// Ubuntu, ...: ID_LIKE names debian).
+pub fn os_release(root: &Path) -> Result<(String, String, bool)> {
     let text = std::fs::read_to_string(root.join("etc/os-release"))
         .or_else(|_| std::fs::read_to_string(root.join("usr/lib/os-release")))
         .context("reading os-release")?;
@@ -121,7 +132,9 @@ pub fn os_release(root: &Path) -> Result<(String, String)> {
             .map(|v| v.trim_matches('"').to_string())
             .unwrap_or_default()
     };
-    Ok((get("ID"), get("VERSION_CODENAME")))
+    let id = get("ID");
+    let debian_family = id == "debian" || id == "blankon" || get("ID_LIKE").split_whitespace().any(|l| l == "debian");
+    Ok((id, get("VERSION_CODENAME"), debian_family))
 }
 
 pub fn is_root_user() -> bool {

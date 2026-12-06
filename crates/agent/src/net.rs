@@ -209,6 +209,11 @@ async fn pair(host: &str, pair_port: u16, pin: &str, facts: labproto::Facts) -> 
 
 /// Joins the lab with the PIN shown in the master's app. Finds the master by
 /// broadcast unless `master` (host[:pairing port]) is given.
+/// The name this computer joined the lab with, if it did.
+pub fn joined_as() -> Option<String> {
+    Identity::load().ok().flatten().map(|id| id.cfg.node_name)
+}
+
 pub async fn enroll(pin: &str, master: Option<&str>, force: bool) -> Result<()> {
     if !pairing::valid_pin(pin) {
         bail!("the PIN has 6 digits");
@@ -483,7 +488,8 @@ async fn run_job(out: Out, ch: Channel, job_id: i64, job: Job) {
         // The unit has Restart=always: it starts the new program.
         std::process::exit(0);
     }
-    let _ = tokio::process::Command::new("systemctl").arg(verb).status().await;
+    // -i: someone logged in at the desktop doesn't hold it up.
+    let _ = tokio::process::Command::new("systemctl").args([verb, "-i"]).status().await;
 }
 
 #[cfg(test)]

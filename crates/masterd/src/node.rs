@@ -279,6 +279,7 @@ impl Node for NodeService {
 
         let (tx, rx) = mpsc::unbounded_channel();
         let (serial, mut killed) = app.connect(&node_id, tx.clone(), req.local_addr());
+        let from = req.remote_addr().map(|a| a.ip().to_canonical().to_string()).unwrap_or_default();
         log(format!("{name} connected"));
         let mut inbound = req.into_inner();
         tokio::spawn(async move {
@@ -287,7 +288,7 @@ impl Node for NodeService {
                     _ = &mut killed => break,
                     m = inbound.message() => match m {
                         Ok(Some(m)) => {
-                            if let Err(e) = handle(&app, &node_id, &tx, m) {
+                            if let Err(e) = handle(&app, &node_id, &tx, &from, m) {
                                 log(format!("{name}: {e:#}"));
                             }
                         }
@@ -308,13 +309,15 @@ impl Node for NodeService {
     }
 }
 
-fn handle(app: &App, node_id: &str, tx: &ToAgent, m: AgentMsg) -> Result<()> {
+/// `from`: the address the computer connected from.
+fn handle(app: &App, node_id: &str, tx: &ToAgent, from: &str, m: AgentMsg) -> Result<()> {
     match m.msg {
         Some(agent_msg::Msg::Hello(h)) => {
             if h.protocol != PROTOCOL_VERSION {
                 log(format!("{node_id} speaks protocol {}, we speak {PROTOCOL_VERSION}", h.protocol));
             }
-            let facts = h.facts.unwrap_or_default();
+            let mut facts = h.facts.unwrap_or_default();
+            facts.address = from.to_string();
             let (name, room, stale) = {
                 let db = app.db();
                 db.node_seen(node_id, Some(&facts))?;
@@ -332,7 +335,8 @@ fn handle(app: &App, node_id: &str, tx: &ToAgent, m: AgentMsg) -> Result<()> {
             crate::agent_update::check(app, node_id)?;
             app.dispatch(node_id)?;
         }
-        Some(agent_msg::Msg::Facts(facts)) => {
+        Some(agent_msg::Msg::Facts(mut facts)) => {
+            facts.address = from.to_string();
             app.db().node_seen(node_id, Some(&facts))?;
             app.emit(event::Kind::Nodes);
             crate::agent_update::check(app, node_id)?;

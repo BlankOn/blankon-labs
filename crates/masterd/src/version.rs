@@ -10,25 +10,52 @@ use labproto::event;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// Starts saving the next version of `vm`; returns it at once (saving).
-pub fn start(app: &Arc<App>, vm: &str, note: &str) -> Result<VersionRow> {
-    let note: String = note.trim().chars().take(200).collect();
-    let hold = app.vms.hold(vm, "Saving a version")?;
+/// Versions whose stream files the master keeps, per VM (newest first).
+const KEEP_STREAMS: usize = 3;
+
+/// A snapshot's name: 1-40 characters, letters, digits, spaces and a few
+/// marks (it ends up in the computers' boot menu).
+pub fn check_name(name: &str) -> Result<String> {
+    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    if name.is_empty() {
+        anyhow::bail!("Give the snapshot a name, e.g. \"Added GIMP\".");
+    }
+    if name.chars().count() > 40 {
+        anyhow::bail!("A snapshot name has at most 40 characters.");
+    }
+    if let Some(c) = name.chars().find(|c| !(c.is_alphanumeric() || " .,-_+()&:#/'".contains(*c))) {
+        anyhow::bail!("A snapshot name can't contain “{c}”.");
+    }
+    Ok(name)
+}
+
+/// Starts taking a snapshot of `vm` (it must be off): a copy of its disk,
+/// then the next version made from it. Returns the version at once (saving).
+pub fn start(app: &Arc<App>, vm: &str, name: &str) -> Result<VersionRow> {
+    let name = check_name(name)?;
+    {
+        let db = app.db();
+        if db.versions()?.iter().any(|v| v.vm == vm && v.state != VersionState::Deleted && v.note.eq_ignore_ascii_case(&name)) {
+            anyhow::bail!("{vm} already has a snapshot named “{name}”.");
+        }
+    }
+    // The VM must be off and free; checked now so the error comes at once.
+    drop(app.vms.hold(vm, "Taking a snapshot")?);
     let (version, image) = {
         let db = app.db();
         let version = db.next_version(vm)?;
         let image = format!("{vm}-v{version}");
-        db.add_version(vm, version, &image, &note)?;
+        db.add_version(vm, version, &image, &name)?;
         (version, image)
     };
-    log(format!("saving {vm} as {image}"));
+    log(format!("taking snapshot “{name}” of {vm} ({image})"));
     app.emit(event::Kind::Versions);
     let (app2, vm2) = (app.clone(), vm.to_string());
     tokio::spawn(async move {
-        let r = save(&app2, hold, &vm2, version).await;
+        let r = save(&app2, &vm2, version, &name).await;
         if let Err(e) = r {
             let msg = format!("{e:#}");
-            log(format!("saving {vm2} v{version} failed: {msg}"));
+            log(format!("snapshot of {vm2} (v{version}) failed: {msg}"));
             let _ = app2.db().set_version_state(&vm2, version, VersionState::Failed, &msg, 0);
         }
         app2.emit(event::Kind::Versions);
@@ -37,11 +64,21 @@ pub fn start(app: &Arc<App>, vm: &str, note: &str) -> Result<VersionRow> {
     app.db().version(vm, version)?.context("version vanished")
 }
 
-async fn save(app: &Arc<App>, hold: crate::vm::VmHold, vm: &str, version: u32) -> Result<()> {
+async fn save(app: &Arc<App>, vm: &str, version: u32, name: &str) -> Result<()> {
+    // 1. A copy of the disk, to restore the VM to exactly this.
+    app.db().set_version_state(vm, version, VersionState::Saving, "Securing the snapshot…", 0)?;
+    app.emit(event::Kind::Versions);
+    let snap = app.vms.snapshot(vm, name).await.context("securing the snapshot")?;
+    app.db().set_version_snapshot(vm, version, &snap.id)?;
+    app.emit(event::Kind::Vms);
+
+    // 2. The version, for computers.
+    let hold = app.vms.hold(vm, "Taking a snapshot")?;
     let out_dir = crate::deploy::images_dir(app);
     std::fs::create_dir_all(&out_dir)?;
     let captured = {
-        let (app, vm) = (app.clone(), vm.to_string());
+        let vm_title = app.vms.title(vm);
+        let (app, vm, name) = (app.clone(), vm.to_string(), name.to_string());
         tokio::task::spawn_blocking(move || {
             let disk = hold.disk();
             let mut last = Instant::now() - Duration::from_secs(10);
@@ -52,7 +89,7 @@ async fn save(app: &Arc<App>, hold: crate::vm::VmHold, vm: &str, version: u32) -
                     app.emit(event::Kind::Versions);
                 }
             };
-            let r = capture::capture(&disk, &vm, version, &out_dir, &mut progress);
+            let r = capture::capture(&disk, &vm, version, (&vm_title, &name), &out_dir, &mut progress);
             drop(hold);
             r
         })
@@ -61,14 +98,15 @@ async fn save(app: &Arc<App>, hold: crate::vm::VmHold, vm: &str, version: u32) -
     };
     let full = crate::deploy::stream_row(&captured.image, "", &captured.full);
     let delta = captured.delta.as_ref().map(|(parent, s)| crate::deploy::stream_row(&captured.image, parent, s));
-    let db = app.db();
-    db.add_stream(&full)?;
-    if let Some(d) = &delta {
-        db.add_stream(d)?;
+    {
+        let db = app.db();
+        db.add_stream(&full)?;
+        if let Some(d) = &delta {
+            db.add_stream(d)?;
+        }
+        db.set_version_saved(vm, version, &captured.os, full.size, delta.as_ref().map_or(0, |d| d.size))?;
     }
-    // Stream files of versions the VM's disk no longer has were deleted.
-    db.prune_streams()?;
-    db.set_version_saved(vm, version, &captured.os, full.size, delta.as_ref().map_or(0, |d| d.size))?;
+    keep_newest_streams(app, vm)?;
     log(format!(
         "saved {} ({} MB whole{})",
         captured.image,
@@ -76,6 +114,25 @@ async fn save(app: &Arc<App>, hold: crate::vm::VmHold, vm: &str, version: u32) -
         delta.as_ref().map(|d| format!(", {} MB changes since {}", d.size >> 20, d.parent)).unwrap_or_default()
     ));
     Ok(())
+}
+
+/// The master keeps the stream files of a VM's newest saved versions; older
+/// ones can then only go to computers that have them.
+fn keep_newest_streams(app: &App, vm: &str) -> Result<()> {
+    let old: Vec<String> = app
+        .db()
+        .versions()?
+        .into_iter()
+        .filter(|v| v.vm == vm && v.state == VersionState::Ready)
+        .skip(KEEP_STREAMS)
+        .map(|v| v.image)
+        .collect();
+    for image in old {
+        for s in app.db().streams_of(&image)? {
+            let _ = std::fs::remove_file(&s.path);
+        }
+    }
+    app.db().prune_streams()
 }
 
 /// Deletes a saved version: its stream files on the master, and its copy
@@ -88,9 +145,11 @@ pub async fn delete(app: &Arc<App>, vm: &str, version: u32) -> Result<()> {
         VersionState::Deleted => return Ok(()),
         _ => {}
     }
-    let busy = app
-        .db()
-        .recent_deploys(50)?
+    // Fetched first: `view` asks the database again, and the lock taken by
+    // `db()` in one long expression would still be held (a deadlock that
+    // stopped the whole daemon).
+    let deploys = app.db().recent_deploys(50)?;
+    let busy = deploys
         .into_iter()
         .filter(|d| d.image == v.image)
         .filter_map(|d| crate::deploy::view(app, d).ok())
@@ -103,6 +162,13 @@ pub async fn delete(app: &Arc<App>, vm: &str, version: u32) -> Result<()> {
     }
     app.db().prune_streams()?;
     app.db().set_version_state(vm, version, VersionState::Deleted, "", 0)?;
+    // Its copy of the VM's disk goes too.
+    if !v.snapshot_id.is_empty() {
+        if let Err(e) = app.vms.delete_snapshot(vm, &v.snapshot_id).await {
+            log(format!("deleting the snapshot of {}: {e:#}", v.image));
+        }
+        app.emit(event::Kind::Vms);
+    }
     // The copy inside the VM's disk, if the disk is free.
     if let Ok(hold) = app.vms.hold(vm, "Deleting a version") {
         let (vm2, image) = (vm.to_string(), v.image.clone());
@@ -139,7 +205,8 @@ pub fn info(app: &App, v: VersionRow, nodes: &[crate::db::Node]) -> labproto::Ve
         state: state as i32,
         message: v.message,
         percent: v.percent,
-        note: v.note,
+        name: v.note,
+        snapshot_id: v.snapshot_id,
         created_at: v.created_at,
         full_bytes: v.full_bytes,
         delta_bytes: v.delta_bytes,
@@ -148,5 +215,64 @@ pub fn info(app: &App, v: VersionRow, nodes: &[crate::db::Node]) -> labproto::Ve
         computers_have: have,
         computers_running: running.len() as u32,
         rooms_running: rooms,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn test_app(dir: &std::path::Path) -> Arc<App> {
+        crate::pki::init(dir, &[]).unwrap();
+        let pki = crate::pki::load(dir).unwrap();
+        let db = crate::db::Db::open(&dir.join("master.db")).unwrap();
+        let vms = crate::vm::Vms::new(dir).unwrap();
+        Arc::new(App::new(db, pki, 0, vms, dir.to_path_buf()))
+    }
+
+    /// Deleting a version while a deploy of it is in the "sending" state
+    /// asks the database from inside an expression that already holds its
+    /// lock. That used to freeze the whole daemon.
+    #[test]
+    fn delete_with_a_deploy_does_not_lock_up() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let r = rt.block_on(async {
+                let app = test_app(&dir);
+                {
+                    let db = app.db();
+                    db.add_version("vm1", 1, "vm1-v1", "first").unwrap();
+                    db.set_version_saved("vm1", 1, "Test OS", 10, 0).unwrap();
+                    let id = db.add_deploy("vm1", 1, "vm1-v1", &["Lab 1".to_string()], true, false).unwrap();
+                    db.set_deploy_state(id, crate::db::DeployState::Sending, "", 0).unwrap();
+                    // Nested use on the same thread is fine.
+                    assert!(app.db().version("vm1", 1).unwrap().is_some());
+                    assert!(app.db_reachable(Duration::from_millis(10)));
+                }
+                // Held by another thread: not reachable, and it comes back.
+                let app2 = app.clone();
+                let (held, release) = (std::sync::mpsc::channel(), std::sync::mpsc::channel::<()>());
+                let t = std::thread::spawn(move || {
+                    let _db = app2.db();
+                    held.0.send(()).unwrap();
+                    let _ = release.1.recv();
+                });
+                held.1.recv().unwrap();
+                assert!(!app.db_reachable(Duration::from_millis(50)));
+                release.0.send(()).unwrap();
+                t.join().unwrap();
+                assert!(app.db_reachable(Duration::from_millis(50)));
+
+                delete(&app, "vm1", 1).await.map_err(|e| format!("{e:#}"))
+            });
+            let _ = tx.send(r);
+        });
+        let r = rx.recv_timeout(Duration::from_secs(20)).expect("deleting a version locked up");
+        // The deploy has no computers left to wait for: the version goes.
+        r.unwrap();
     }
 }

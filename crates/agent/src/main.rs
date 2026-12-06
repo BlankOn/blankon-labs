@@ -4,6 +4,7 @@
 //! an image, and keeps a connection to the master to run its jobs.
 
 mod adopt;
+mod boot;
 mod discover;
 mod facts;
 mod grub;
@@ -53,7 +54,9 @@ enum Cmd {
         #[command(subcommand)]
         scope: ResetCmd,
     },
-    /// Join the lab with the PIN shown in the BlankOn Labs app.
+    /// Join the lab with the PIN shown in the BlankOn Labs app. A computer
+    /// that isn't a lab computer yet is also made one (see `adopt`): its
+    /// disk is restructured and it restarts once.
     Enroll {
         /// The 6-digit PIN. Asked for when left out.
         #[arg(long)]
@@ -66,6 +69,9 @@ enum Cmd {
         /// was removed in the app.
         #[arg(long)]
         force: bool,
+        /// Don't ask before adopting.
+        #[arg(long)]
+        yes: bool,
     },
     /// List the lab masters that answer on this network.
     Discover,
@@ -188,9 +194,27 @@ fn real_main() -> Result<()> {
             adopt::adopt(&Runner { dry_run }, &facts, !no_reboot && !dry_run)
         }
         Cmd::Status => status(),
-        Cmd::Enroll { pin, master, force } => {
+        Cmd::Enroll { pin, master, force, yes } => {
             require_root()?;
             net::install_crypto();
+            // Not a lab computer yet: check it can become one before using
+            // the PIN, join, then adopt (the identity goes along).
+            let to_adopt = if system::is_adopted() {
+                None
+            } else {
+                println!("This computer isn't a lab computer yet. Joining also makes it one:\n");
+                let Some(facts) = adopt::check()? else {
+                    std::process::exit(2);
+                };
+                confirm_or_abort(yes, "Join the lab and adopt this computer now?")?;
+                Some(facts)
+            };
+            // An earlier attempt joined but didn't finish adopting: only
+            // the adoption is left.
+            if let (Some(facts), Some(name), false) = (&to_adopt, net::joined_as(), force) {
+                println!("This computer joined the lab already, as {name}.");
+                return adopt::adopt(&Runner { dry_run: false }, facts, true);
+            }
             let pin = match pin {
                 Some(p) => p,
                 None => {
@@ -203,7 +227,11 @@ fn real_main() -> Result<()> {
                 }
             };
             let pin: String = pin.chars().filter(|c| !c.is_whitespace() && *c != '-').collect();
-            tokio_main(net::enroll(&pin, master.as_deref(), force))
+            tokio_main(net::enroll(&pin, master.as_deref(), force))?;
+            match to_adopt {
+                Some(facts) => adopt::adopt(&Runner { dry_run: false }, &facts, true),
+                None => Ok(()),
+            }
         }
         Cmd::Discover => tokio_main(async {
             let found = discover::discover(std::time::Duration::from_millis(1500)).await?;
@@ -290,7 +318,7 @@ fn image_cmd(action: ImageCmd) -> Result<()> {
             let done = image::install(&Runner { dry_run: false }, &job, source, &progress)?;
             println!("{}", done.message);
             if done.reboot {
-                run::output("systemctl", &["reboot"])?;
+                run::output("systemctl", &["reboot", "-i"])?;
             }
             Ok(())
         }

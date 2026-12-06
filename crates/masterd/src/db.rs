@@ -111,6 +111,7 @@ pub struct VersionRow {
     pub message: String,
     pub percent: u32,
     pub note: String,
+    pub snapshot_id: String,
     pub os: String,
     pub full_bytes: u64,
     pub delta_bytes: u64,
@@ -130,6 +131,7 @@ impl VersionRow {
             message: r.get(4)?,
             percent: r.get(5)?,
             note: r.get(6)?,
+            snapshot_id: r.get(12)?,
             os: r.get(7)?,
             full_bytes: r.get(8)?,
             delta_bytes: r.get(9)?,
@@ -140,7 +142,7 @@ impl VersionRow {
 }
 
 const VERSION_COLS: &str =
-    "vm, version, image, state, message, percent, note, os, full_bytes, delta_bytes, created_at, updated_at";
+    "vm, version, image, state, message, percent, note, os, full_bytes, delta_bytes, created_at, updated_at, snapshot_id";
 
 #[derive(Debug, Clone)]
 pub struct StreamRow {
@@ -236,6 +238,7 @@ CREATE TABLE IF NOT EXISTS versions (
     delta_bytes INTEGER NOT NULL DEFAULT 0,
     created_at  INTEGER NOT NULL,
     updated_at  INTEGER NOT NULL,
+    snapshot_id TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (vm, version)
 );
 ";
@@ -258,6 +261,9 @@ fn migrate(conn: &Connection) -> Result<()> {
         Ok(names.iter().any(|n| n == col))
     };
     conn.execute_batch(SCHEMA_TEACHERS)?;
+    if has("versions", "vm")? && !has("versions", "snapshot_id")? {
+        conn.execute_batch("ALTER TABLE versions ADD COLUMN snapshot_id TEXT NOT NULL DEFAULT ''")?;
+    }
     if !has("deploys", "already_had")? {
         conn.execute_batch("ALTER TABLE deploys ADD COLUMN already_had INTEGER NOT NULL DEFAULT 0")?;
     }
@@ -592,6 +598,14 @@ impl Db {
         self.conn.execute(
             "UPDATE versions SET state = ?3, message = ?4, percent = ?5, updated_at = ?6 WHERE vm = ?1 AND version = ?2",
             params![vm, version, state.short(), message, percent.min(100), now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_version_snapshot(&self, vm: &str, version: u32, snapshot_id: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE versions SET snapshot_id = ?3 WHERE vm = ?1 AND version = ?2",
+            params![vm, version, snapshot_id],
         )?;
         Ok(())
     }

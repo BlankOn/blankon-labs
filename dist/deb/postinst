@@ -1,0 +1,18 @@
+#!/bin/sh
+# Start using the new program if the agent is running (an adopted computer).
+set -e
+if [ "$1" = configure ]; then
+	# Computers adopted before the agent moved to /usr/bin run this copy.
+	if [ -e /usr/local/sbin/labagent ]; then
+		install -m 0755 /usr/bin/labagent /usr/local/sbin/labagent
+	fi
+	if [ -d /run/systemd/system ]; then
+		if systemctl cat labagent.service >/dev/null 2>&1; then
+			systemctl try-restart labagent.service || true
+		else
+			echo "labagent: this computer isn't a BlankOn Labs node yet."
+			echo "  sudo labagent adopt --check    # is it ready?"
+			echo "  sudo labagent adopt            # make it one (restarts once)"
+		fi
+	fi
+fi

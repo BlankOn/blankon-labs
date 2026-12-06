@@ -20,6 +20,10 @@ pub enum Phase {
 pub struct State {
     pub phase: Phase,
     pub original_subvol: String,
+    /// Other subvolumes of the original system (its /home, /var/log, ...),
+    /// deleted when it is retired; their data was copied into the node's.
+    #[serde(default)]
+    pub original_extra: Vec<String>,
     pub firmware: String,
     pub boot_disk: String,
     pub adopted_at: String,

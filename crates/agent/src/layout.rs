@@ -15,8 +15,10 @@ pub const TOP_MOUNT: &str = "/run/labagent/top";
 /// Agent state, on the `@agent` subvolume so it survives resets and rollbacks.
 pub const STATE_DIR: &str = "/var/lib/labagent";
 
-/// Where the agent binary lives on a node.
-pub const AGENT_BIN: &str = "/usr/local/sbin/labagent";
+/// Where the agent binary lives on a node (also what the labagent package
+/// installs). Computers adopted earlier run it from /usr/local/sbin until
+/// their next image.
+pub const AGENT_BIN: &str = "/usr/bin/labagent";
 
 /// A subvolume outside `@`, mounted somewhere in the running system.
 pub struct Subvol {

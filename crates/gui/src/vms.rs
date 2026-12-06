@@ -23,8 +23,10 @@ pub fn install(ui: &Rc<Ui>) {
     with_name(ui, "vm-shutdown", |ui, n| action(ui, n, Action::Shutdown, "Couldn’t shut down"));
     with_name(ui, "vm-force-off", force_off);
     with_name(ui, "vm-delete", delete_vm);
+    with_name(ui, "vm-rename", rename_vm);
     with_name(ui, "vm-screen", open_screen);
-    with_name(ui, "vm-snapshot", take_snapshot);
+    // One kind of snapshot: a copy of the disk that is also a version to deploy.
+    with_name(ui, "vm-snapshot", crate::deploy::save_dialog);
     with_name(ui, "vm-iso", choose_iso);
     with_name(ui, "vm-eject", |ui, n| set_iso(ui, n, String::new()));
     // Target: "<vm>/<snapshot id>".
@@ -100,6 +102,27 @@ fn when(t: i64) -> String {
         .unwrap_or_default()
 }
 
+fn flat_button(label: &str, action: &str, target: &str) -> gtk::Button {
+    gtk::Button::builder()
+        .label(label)
+        .valign(gtk::Align::Center)
+        .css_classes(["flat"])
+        .action_name(action)
+        .action_target(&target.to_variant())
+        .build()
+}
+
+fn trash_button(tooltip: &str, action: &str, target: &str) -> gtk::Button {
+    gtk::Button::builder()
+        .icon_name("user-trash-symbolic")
+        .tooltip_text(tooltip)
+        .valign(gtk::Align::Center)
+        .css_classes(["flat"])
+        .action_name(action)
+        .action_target(&target.to_variant())
+        .build()
+}
+
 fn item(label: &str, action: &str, target: &str) -> gio::MenuItem {
     let i = gio::MenuItem::new(Some(label), None);
     i.set_action_and_target_value(Some(action), Some(&target.to_variant()));
@@ -112,7 +135,8 @@ pub fn shape(vms: &[VmInfo], deploys: &[DeployInfo], versions: &[VersionInfo]) -
     vms.iter()
         .map(|v| {
             let snaps: Vec<&str> = v.snapshots.iter().map(|s| s.id.as_str()).collect();
-            let d = crate::deploy::latest(deploys, &v.name).map(|d| format!("{}:{}", d.id, crate::deploy::is_active(&d)));
+            let d = crate::deploy::latest(deploys, &v.name).map(|d| format!("{}:{:?}", d.id, d.state()));
+            let d = format!("{d:?}{:?}", deploying(deploys, &v.name));
             // Saving progress is updated in place; the rest rebuilds.
             let vs: Vec<String> = crate::deploy::shown_versions(versions, &v.name)
                 .iter()
@@ -207,11 +231,38 @@ pub fn render(container: &gtk::Box, vms: &[VmInfo], deploys: &[DeployInfo], vers
         return;
     }
     for v in vms {
-        container.append(&vm_group(v, crate::deploy::latest(deploys, &v.name), crate::deploy::shown_versions(versions, &v.name)));
+        container.append(&vm_group(
+            v,
+            crate::deploy::latest(deploys, &v.name),
+            crate::deploy::shown_versions(versions, &v.name),
+            deploying(deploys, &v.name),
+        ));
     }
 }
 
-fn vm_group(v: &VmInfo, deploy: Option<DeployInfo>, versions: Vec<VersionInfo>) -> gtk::Box {
+/// Versions of a VM that a deploy is sending right now: (version, deploy id).
+fn deploying(deploys: &[DeployInfo], vm: &str) -> Vec<(u32, i64)> {
+    deploys.iter().filter(|d| d.vm == vm && crate::deploy::is_active(d)).map(|d| (d.version, d.id)).collect()
+}
+
+/// A bar that keeps moving while it is shown: something is going on, with
+/// no end to measure.
+fn busy_bar() -> gtk::ProgressBar {
+    let bar = gtk::ProgressBar::builder().valign(gtk::Align::Center).width_request(90).css_classes(["deploying"]).build();
+    bar.set_pulse_step(0.08);
+    let weak = bar.downgrade();
+    glib::timeout_add_local(std::time::Duration::from_millis(60), move || match weak.upgrade() {
+        // Stops with the row (rows are rebuilt when something changes).
+        Some(bar) if bar.parent().is_some() || bar.root().is_none() => {
+            bar.pulse();
+            glib::ControlFlow::Continue
+        }
+        _ => glib::ControlFlow::Break,
+    });
+    bar
+}
+
+fn vm_group(v: &VmInfo, deploy: Option<DeployInfo>, versions: Vec<VersionInfo>, deploying: Vec<(u32, i64)>) -> gtk::Box {
     let name = v.name.as_str();
     // A message under the specs: what the master is doing with it, or why
     // the newest version failed.
@@ -220,7 +271,15 @@ fn vm_group(v: &VmInfo, deploy: Option<DeployInfo>, versions: Vec<VersionInfo>) 
     let problem = message.as_ref().is_some_and(|(_, bad)| *bad);
 
     let title_line = gtk::Box::builder().spacing(8).build();
-    title_line.append(&gtk::Label::builder().label(name).xalign(0.0).css_classes(["title-4"]).build());
+    title_line.append(
+        &gtk::Label::builder()
+            .label(title_of(v))
+            .xalign(0.0)
+            .wrap(true)
+            .css_classes(["title-4"])
+            .tooltip_text(format!("Id: {name}"))
+            .build(),
+    );
     let dot = gtk::Box::builder().valign(gtk::Align::Center).css_classes(["status-dot"]).build();
     let cls = dot_class(v, problem);
     if !cls.is_empty() {
@@ -249,8 +308,8 @@ fn vm_group(v: &VmInfo, deploy: Option<DeployInfo>, versions: Vec<VersionInfo>) 
     let saving = versions.iter().any(|x| x.state() == VersionState::Saving);
     suffix.append(
         &gtk::Button::builder()
-            .label("Save Version")
-            .tooltip_text("Save this VM as its next version, ready to deploy to rooms")
+            .label("Take Snapshot")
+            .tooltip_text("Keep the VM as it is now: to restore it later, and to deploy to rooms")
             .action_name("win.vm-save")
             .action_target(&name.to_variant())
             .sensitive(v.busy.is_empty() && !saving)
@@ -289,6 +348,9 @@ fn vm_group(v: &VmInfo, deploy: Option<DeployInfo>, versions: Vec<VersionInfo>) 
         media.append_item(&item("_Eject ISO", "win.vm-eject", name));
     }
     menu.append_section(None, &media);
+    let edit = gio::Menu::new();
+    edit.append_item(&item("_Rename…", "win.vm-rename", name));
+    menu.append_section(None, &edit);
     if off {
         let danger = gio::Menu::new();
         danger.append_item(&item("_Delete…", "win.vm-delete", name));
@@ -304,7 +366,9 @@ fn vm_group(v: &VmInfo, deploy: Option<DeployInfo>, versions: Vec<VersionInfo>) 
     );
     header.append(&suffix);
 
-    if let Some(d) = deploy {
+    // A finished deploy is on the Deployments page; here only one that is
+    // going on or failed.
+    if let Some(d) = deploy.filter(|d| d.state() != labproto::DeployState::Done) {
         let row = adw::ActionRow::builder()
             .title(crate::deploy::state_title(&d))
             .subtitle(crate::deploy::summary(&d))
@@ -322,57 +386,6 @@ fn vm_group(v: &VmInfo, deploy: Option<DeployInfo>, versions: Vec<VersionInfo>) 
         row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
         group.add(&row);
         DEPLOY_ROWS.with(|r| r.borrow_mut().push(DeployRow { id: d.id, row, bar }));
-    }
-
-    for x in &versions {
-        let mut title = format!("Version {}", x.version);
-        if !x.note.is_empty() {
-            title += &format!(" · {}", x.note);
-        }
-        let row = adw::ActionRow::builder()
-            .title(title)
-            .subtitle(crate::deploy::version_subtitle(x))
-            .subtitle_lines(2)
-            .use_markup(false)
-            .build();
-        let icon = match x.state() {
-            VersionState::Failed => "dialog-warning-symbolic",
-            _ => "package-x-generic-symbolic",
-        };
-        row.add_prefix(&gtk::Image::from_icon_name(icon));
-        match x.state() {
-            VersionState::Saving => {
-                let bar = gtk::ProgressBar::builder().valign(gtk::Align::Center).width_request(90).build();
-                bar.set_fraction(f64::from(x.percent.min(100)) / 100.0);
-                row.add_suffix(&bar);
-                VERSION_ROWS.with(|r| {
-                    r.borrow_mut().push(VersionRow { vm: x.vm.clone(), version: x.version, row: row.clone(), bar })
-                });
-            }
-            VersionState::Ready => row.add_suffix(
-                &gtk::Button::builder()
-                    .label("Deploy")
-                    .valign(gtk::Align::Center)
-                    .css_classes(["flat"])
-                    .action_name("win.vm-deploy")
-                    .action_target(&format!("{name}@{}", x.version).to_variant())
-                    .build(),
-            ),
-            _ => {}
-        }
-        if x.state() != VersionState::Saving {
-            row.add_suffix(
-                &gtk::Button::builder()
-                    .icon_name("user-trash-symbolic")
-                    .tooltip_text("Delete Version")
-                    .valign(gtk::Align::Center)
-                    .css_classes(["flat"])
-                    .action_name("win.version-delete")
-                    .action_target(&format!("{name}@{}", x.version).to_variant())
-                    .build(),
-            );
-        }
-        group.add(&row);
     }
 
     if !v.iso.is_empty() {
@@ -395,7 +408,50 @@ fn vm_group(v: &VmInfo, deploy: Option<DeployInfo>, versions: Vec<VersionInfo>) 
         group.add(&row);
     }
 
-    for s in v.snapshots.iter().rev() {
+    // Snapshots, newest first: each is a copy of the disk (Restore) and,
+    // when it was saved as a version, something to deploy.
+    let linked: Vec<&str> = versions.iter().map(|x| x.snapshot_id.as_str()).filter(|id| !id.is_empty()).collect();
+    let mut items: Vec<(i64, gtk::Widget)> = Vec::new();
+    for x in &versions {
+        let title = if x.name.is_empty() { format!("Version {}", x.version) } else { x.name.clone() };
+        let row = adw::ActionRow::builder()
+            .title(title)
+            .subtitle(crate::deploy::version_subtitle(x))
+            .subtitle_lines(2)
+            .use_markup(false)
+            .build();
+        let icon = match x.state() {
+            VersionState::Failed => "dialog-warning-symbolic",
+            _ => "camera-photo-symbolic",
+        };
+        row.add_prefix(&gtk::Image::from_icon_name(icon));
+        if x.state() == VersionState::Saving {
+            let bar = gtk::ProgressBar::builder().valign(gtk::Align::Center).width_request(90).build();
+            bar.set_fraction(f64::from(x.percent.min(100)) / 100.0);
+            row.add_suffix(&bar);
+            VERSION_ROWS.with(|r| {
+                r.borrow_mut().push(VersionRow { vm: x.vm.clone(), version: x.version, row: row.clone(), bar })
+            });
+        } else if let Some((_, deploy_id)) = deploying.iter().find(|(version, _)| *version == x.version) {
+            // In use: it can't be deleted or deployed again until the deploy
+            // is over (or stopped, on the Deployments page).
+            row.add_suffix(&busy_bar());
+            let b = flat_button("Being deployed", "win.deploy-show", &deploy_id.to_string());
+            b.set_tooltip_text(Some("This snapshot is being sent to computers. Show the deploy; it can be stopped on the Deployments page."));
+            row.add_suffix(&b);
+        } else {
+            if v.snapshots.iter().any(|s| s.id == x.snapshot_id) {
+                row.add_suffix(&flat_button("Restore", "win.snapshot-restore", &format!("{name}/{}", x.snapshot_id)));
+            }
+            if x.state() == VersionState::Ready {
+                row.add_suffix(&flat_button("Deploy", "win.vm-deploy", &format!("{name}@{}", x.version)));
+            }
+            row.add_suffix(&trash_button("Delete Snapshot", "win.version-delete", &format!("{name}@{}", x.version)));
+        }
+        items.push((x.created_at, row.upcast()));
+    }
+    // Snapshots taken before snapshots were also versions: Restore only.
+    for s in v.snapshots.iter().filter(|s| !linked.contains(&s.id.as_str())) {
         let target = format!("{name}/{}", s.id);
         let row = adw::ActionRow::builder()
             .title(&s.label)
@@ -408,35 +464,17 @@ fn vm_group(v: &VmInfo, deploy: Option<DeployInfo>, versions: Vec<VersionInfo>) 
             .use_markup(false)
             .build();
         row.add_prefix(&gtk::Image::from_icon_name("camera-photo-symbolic"));
-        row.add_suffix(
-            &gtk::Button::builder()
-                .label("Restore")
-                .valign(gtk::Align::Center)
-                .css_classes(["flat"])
-                .action_name("win.snapshot-restore")
-                .action_target(&target.to_variant())
-                .build(),
-        );
-        row.add_suffix(
-            &gtk::Button::builder()
-                .icon_name("user-trash-symbolic")
-                .tooltip_text("Delete Snapshot")
-                .valign(gtk::Align::Center)
-                .css_classes(["flat"])
-                .action_name("win.snapshot-delete")
-                .action_target(&target.to_variant())
-                .build(),
-        );
-        group.add(&row);
+        row.add_suffix(&flat_button("Restore", "win.snapshot-restore", &target));
+        row.add_suffix(&trash_button("Delete Snapshot", "win.snapshot-delete", &target));
+        items.push((s.created, row.upcast()));
     }
-    let snap = adw::ButtonRow::builder()
-        .title("Take Snapshot")
-        .start_icon_name("camera-photo-symbolic")
-        .action_name("win.vm-snapshot")
-        .action_target(&name.to_variant())
-        .build();
-    group.add(&snap);
-    let section = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(12).build();
+    items.sort_by_key(|i| std::cmp::Reverse(i.0));
+    for (_, w) in items {
+        group.add(&w);
+    }
+
+    // Each VM in its own frame, so one VM's rows don't run into the next.
+    let section = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(12).css_classes(["vm-item"]).build();
     section.append(&header);
     section.append(&group);
     section
@@ -485,6 +523,43 @@ fn force_off(ui: Rc<Ui>, name: String) {
     );
 }
 
+/// The name people see.
+pub fn title_of(v: &VmInfo) -> String {
+    if v.title.is_empty() { v.name.clone() } else { v.title.clone() }
+}
+
+/// The name people see of the VM with this id.
+pub fn vm_title(ui: &Ui, name: &str) -> String {
+    ui.data(|d| d.vms.iter().find(|v| v.name == name).map(title_of)).unwrap_or_else(|| name.to_string())
+}
+
+fn rename_vm(ui: Rc<Ui>, name: String) {
+    let entry = adw::EntryRow::builder().title("Name").text(vm_title(&ui, &name)).build();
+    let list = gtk::ListBox::builder().css_classes(["boxed-list"]).selection_mode(gtk::SelectionMode::None).build();
+    list.append(&entry);
+    let ui2 = ui.clone();
+    let e2 = entry.clone();
+    let d = crate::actions::confirm(
+        &ui,
+        "Rename VM",
+        "Spaces and other characters are fine.",
+        ("rename", "_Rename"),
+        false,
+        Some(list.upcast_ref()),
+        move || {
+            let (n, t) = (name.clone(), e2.text().trim().to_string());
+            call(&ui2, "Couldn’t rename", move |c| async move { c.rename_vm(&n, &t).await }, |ui, ()| {
+                ui.toast("Renamed");
+            });
+        },
+    );
+    entry.connect_changed({
+        let d = d.clone();
+        move |e| d.set_response_enabled("rename", !e.text().trim().is_empty())
+    });
+    entry.grab_focus();
+}
+
 fn delete_vm(ui: Rc<Ui>, name: String) {
     let snaps = vm(&ui, &name).map(|v| v.snapshots.len()).unwrap_or(0);
     let body = match snaps {
@@ -494,7 +569,7 @@ fn delete_vm(ui: Rc<Ui>, name: String) {
     };
     let ui2 = ui.clone();
     let n2 = name.clone();
-    crate::actions::confirm(&ui, &format!("Delete {name}?"), &body, ("delete", "_Delete"), true, None, move || {
+    crate::actions::confirm(&ui, &format!("Delete {}?", vm_title(&ui, &name)), &body, ("delete", "_Delete"), true, None, move || {
         let n3 = n2.clone();
         call(&ui2, "Couldn’t delete", move |c| async move { c.vm_action(&n3, Action::Delete).await }, {
             let n = n2.clone();
@@ -561,66 +636,10 @@ fn delete_snapshot(ui: Rc<Ui>, target: String) {
     );
 }
 
-fn take_snapshot(ui: Rc<Ui>, name: String) {
-    let parent = SCREENS.with(|s| s.borrow().get(&name).cloned());
-    let body = match vm(&ui, &name) {
-        Some(v) if !matches!(v.state(), VmState::Off | VmState::Unspecified) && !v.guest_agent => {
-            "Saves the disk as it is now, so you can go back to it. A running VM pauses for a moment.\n\n\
-             Files saved in the last seconds may be missing: install qemu-guest-agent in the VM so it \
-             can flush its disks first, or shut it down."
-        }
-        _ => "Saves the disk as it is now, so you can go back to it. A running VM pauses for a moment.",
-    };
-    let label = adw::EntryRow::builder().title("Name").build();
-    let list = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).css_classes(["boxed-list"]).build();
-    list.append(&label);
-    let d = adw::AlertDialog::builder()
-        .heading(format!("Snapshot of {name}"))
-        .body(body)
-        .extra_child(&list)
-        .build();
-    d.add_response("cancel", "_Cancel");
-    d.add_response("take", "_Take Snapshot");
-    d.set_response_appearance("take", adw::ResponseAppearance::Suggested);
-    d.set_default_response(Some("take"));
-    d.set_close_response("cancel");
-    d.set_response_enabled("take", false);
-    label.connect_changed(glib::clone!(
-        #[weak]
-        d,
-        move |e| d.set_response_enabled("take", !e.text().trim().is_empty())
-    ));
-    let take: Rc<dyn Fn()> = {
-        let (ui, label) = (ui.clone(), label.clone());
-        Rc::new(move || {
-            let (n, l) = (name.clone(), label.text().trim().to_string());
-            if l.is_empty() {
-                return;
-            }
-            ui.toast(format!("Taking a snapshot of {n}…"));
-            call(&ui, "Couldn’t take a snapshot", move |c| async move { c.take_snapshot(&n, &l).await }, |ui, s| {
-                ui.toast(format!("Snapshot “{}” saved", s.label))
-            });
-        })
-    };
-    {
-        let (d, take) = (d.clone(), take.clone());
-        label.connect_entry_activated(move |e| {
-            if !e.text().trim().is_empty() {
-                take();
-                d.close();
-            }
-        });
-    }
-    d.connect_response(None, move |_, r| {
-        if r == "take" {
-            take();
-        }
-    });
-    match parent {
-        Some(w) => d.present(Some(&w)),
-        None => d.present(Some(&ui.window)),
-    }
+/// The VM's screen window, if open and in front: dialogs about the VM open
+/// over it.
+pub fn screen_in_front(name: &str) -> Option<gtk::Widget> {
+    SCREENS.with(|s| s.borrow().get(name).filter(|w| w.is_active()).map(|w| w.clone().upcast()))
 }
 
 fn set_iso(ui: Rc<Ui>, name: String, iso: String) {
@@ -656,8 +675,9 @@ fn choose_iso(ui: Rc<Ui>, name: String) {
 // ------------------------------------------------------------- new VM
 
 fn new_vm(ui: Rc<Ui>) {
-    let taken: Vec<String> = ui.data(|d| d.vms.iter().map(|v| v.name.clone()).collect());
-    let suggested = (1..100).map(|i| format!("image-{i}")).find(|n| !taken.contains(n)).unwrap_or_default();
+    let taken: Vec<String> = ui.data(|d| d.vms.iter().flat_map(|v| [v.name.to_lowercase(), v.title.to_lowercase()]).collect());
+    let suggested =
+        (1..100).map(|i| format!("Lab Image {i}")).find(|n| !taken.contains(&n.to_lowercase())).unwrap_or_default();
     let name = adw::EntryRow::builder().title("Name").text(&suggested).build();
     let memory = adw::SpinRow::with_range(1.0, 64.0, 1.0);
     memory.set_title("Memory (GB)");
@@ -762,7 +782,8 @@ fn new_vm(ui: Rc<Ui>) {
             _ => (String::new(), String::new()),
         };
         let req = CreateVmRequest {
-            name: name.text().trim().to_string(),
+            name: String::new(),
+            title: name.text().trim().to_string(),
             memory_mb: memory.value() as u32 * 1024,
             cpus: cpus.value() as u32,
             disk_gb: disk.value() as u32,
@@ -784,7 +805,7 @@ fn new_vm(ui: Rc<Ui>) {
             match run(async move { c.create_vm(req).await }).await {
                 Ok(v) => {
                     d.close();
-                    ui2.toast(format!("Created {}", v.name));
+                    ui2.toast(format!("Created {}", v.title));
                 }
                 Err(e) => {
                     b.set_sensitive(true);
@@ -839,7 +860,7 @@ fn open_screen(ui: Rc<Ui>, name: String) {
     toolbar.add_top_bar(&header);
     toolbar.set_content(Some(&stack));
     let window = adw::Window::builder()
-        .title(format!("{name} — BlankOn Labs"))
+        .title(format!("{} — BlankOn Labs", vm_title(&ui, &name)))
         .default_width(1100)
         .default_height(760)
         .content(&toolbar)
@@ -881,7 +902,7 @@ fn open_screen(ui: Rc<Ui>, name: String) {
                         view.widget().grab_focus();
                     }
                     Err(e) => {
-                        status.set_title(&format!("{name} Isn’t Running"));
+                        status.set_title("The VM Isn’t Running");
                         status.set_description(Some(&glib::markup_escape_text(&format!("{e:#}"))));
                         connect_btn.set_visible(true);
                     }
@@ -890,7 +911,7 @@ fn open_screen(ui: Rc<Ui>, name: String) {
         })
     };
     {
-        let (stack, status, connect_btn, name) = (stack.clone(), status.clone(), connect_btn.clone(), name.clone());
+        let (stack, status, connect_btn, name) = (stack.clone(), status.clone(), connect_btn.clone(), vm_title(&ui, &name));
         view.connect_closed(move |err| {
             status.set_title(&format!("{name} Is Off"));
             status.set_description(err.as_deref().map(|e| glib::markup_escape_text(e).to_string()).as_deref());

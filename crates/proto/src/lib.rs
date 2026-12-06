@@ -19,6 +19,7 @@ pub use prost::Message;
 pub mod discovery;
 pub mod pairing;
 pub mod stream;
+pub mod sysroot;
 
 /// Bumped only for changes old agents can't cope with.
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -69,14 +70,14 @@ pub fn settled_message(state: JobState, msg: &str) -> String {
     if state != JobState::Succeeded {
         return msg.to_string();
     }
-    for (now, then) in [("; restarting now", "; restarted"), ("; rebooting", "; restarted"), ("; restarting it", "")] {
+    // The job's state already says it is done: drop what was about to happen.
+    for now in ["; restarting now", "; rebooting", "; restarting it"] {
         if let Some(head) = msg.strip_suffix(now) {
-            return format!("{head}{then}");
+            return head.to_string();
         }
     }
     match msg {
-        "rebooting" => "restarted".into(),
-        "powering off" => "powered off".into(),
+        "rebooting" | "powering off" => String::new(),
         _ => msg.to_string(),
     }
 }
@@ -150,9 +151,10 @@ mod settled_tests {
     #[test]
     fn settles_restart_messages() {
         let ok = JobState::Succeeded;
-        assert_eq!(settled_message(ok, "installed vm-v2; restarting now"), "installed vm-v2; restarted");
-        assert_eq!(settled_message(ok, "reset to local-baseline; rebooting"), "reset to local-baseline; restarted");
-        assert_eq!(settled_message(ok, "rebooting"), "restarted");
+        assert_eq!(settled_message(ok, "installed vm-v2; restarting now"), "installed vm-v2");
+        assert_eq!(settled_message(ok, "reset to local-baseline; rebooting"), "reset to local-baseline");
+        assert_eq!(settled_message(ok, "rebooting"), "");
+        assert_eq!(settled_message(ok, "powering off"), "");
         assert_eq!(settled_message(ok, "updated the agent to 85d620c11433; restarting it"), "updated the agent to 85d620c11433");
         assert_eq!(settled_message(ok, "installed vm-v2; starts at the next restart"), "installed vm-v2; starts at the next restart");
         assert_eq!(settled_message(JobState::Running, "rebooting"), "rebooting");

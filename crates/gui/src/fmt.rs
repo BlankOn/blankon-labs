@@ -71,6 +71,9 @@ pub fn users(f: &Facts) -> String {
 pub fn node_subtitle(n: &NodeInfo) -> String {
     let f = n.facts.clone().unwrap_or_default();
     let mut s = if n.online { users(&f) } else { format!("Offline · last seen {}", ago(n.last_seen)) };
+    if !f.address.is_empty() {
+        s = format!("{} · {s}", f.address);
+    }
     match n.agent() {
         labproto::AgentStatus::Updating => s += " · updating its agent",
         labproto::AgentStatus::TooOld => s += " · agent too old to update itself: copy labagent to it once",

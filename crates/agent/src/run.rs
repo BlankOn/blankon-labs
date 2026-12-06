@@ -41,6 +41,18 @@ impl Runner {
         }
     }
 
+    /// A step that only applies on some systems (stopping a service that
+    /// may not exist): shown when it did something, silent when it failed.
+    pub fn run_optional(&self, prog: &str, args: &[&str]) {
+        if self.dry_run {
+            println!("    $ {}   (if it applies)", shell_line(prog, args));
+            return;
+        }
+        if Command::new(prog).args(args).output().is_ok_and(|o| o.status.success()) {
+            println!("    $ {}", shell_line(prog, args));
+        }
+    }
+
     /// Writes a file. Shows the content in dry run.
     pub fn write(&self, path: &Path, content: &str) -> Result<()> {
         println!("    write {}", path.display());

@@ -36,7 +36,10 @@ pub struct Pin {
 pub const MAX_WRONG_PINS: u32 = 10;
 
 pub struct App {
-    db: Mutex<Db>,
+    /// Re-entrant: code that already holds it may ask again (a helper that
+    /// reads the database, called from a closure in a longer expression).
+    /// With a plain mutex that froze the whole daemon.
+    db: parking_lot::ReentrantMutex<Db>,
     pub pki: Pki,
     /// TLS port nodes connect to.
     pub port: u16,
@@ -66,7 +69,7 @@ impl App {
     pub fn new(db: Db, pki: Pki, port: u16, vms: Arc<crate::vm::Vms>, data_dir: std::path::PathBuf) -> App {
         let (events, _) = broadcast::channel(64);
         App {
-            db: Mutex::new(db),
+            db: parking_lot::ReentrantMutex::new(db),
             pki,
             port,
             conns: Mutex::new(HashMap::new()),
@@ -93,8 +96,14 @@ impl App {
         let _ = self.events.send(e);
     }
 
-    pub fn db(&self) -> std::sync::MutexGuard<'_, Db> {
-        self.db.lock().expect("db lock")
+    pub fn db(&self) -> parking_lot::ReentrantMutexGuard<'_, Db> {
+        self.db.lock()
+    }
+
+    /// Whether the database can be reached within `wait` (the watchdog's
+    /// question: false means some thread holds it and doesn't let go).
+    pub fn db_reachable(&self, wait: std::time::Duration) -> bool {
+        self.db.try_lock_for(wait).is_some()
     }
 
     pub fn is_online(&self, node_id: &str) -> bool {

@@ -10,7 +10,9 @@ use labproto::{Job, JobState, NodeInfo};
 use std::rc::Rc;
 
 pub fn install(ui: &Rc<Ui>) {
-    plain(ui, "add-computer", add_computer);
+    plain(ui, "add-computer", |ui| add_computer(ui, None));
+    // The + on a lab's title: straight to the command and PIN for that lab.
+    with_name(ui, "room-add-computer", |ui, room| add_computer(ui, Some(room)));
     plain(ui, "refresh", |ui| {
         glib::spawn_future_local(async move {
             if let Err(e) = ui.reload().await {
@@ -89,9 +91,10 @@ fn default_room(ui: &Ui) -> String {
     ui.data(|d| d.rooms().into_iter().next()).unwrap_or_else(|| "Lab 1".into())
 }
 
-fn add_computer(ui: Rc<Ui>) {
+/// `into`: the lab to add to, skipping the page that asks for it.
+fn add_computer(ui: Rc<Ui>, into: Option<String>) {
     // Page 1: choose the room.
-    let room = adw::EntryRow::builder().title("Room").text(default_room(&ui)).build();
+    let room = adw::EntryRow::builder().title("Room").text(into.clone().unwrap_or_else(|| default_room(&ui))).build();
     let rooms = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).css_classes(["boxed-list"]).build();
     rooms.append(&room);
     let start = gtk::Button::builder()
@@ -208,15 +211,24 @@ fn add_computer(ui: Rc<Ui>) {
         let begin = begin.clone();
         move |_| begin()
     });
-    room.connect_entry_activated(move |_| begin());
-    let ui3 = ui.clone();
+    room.connect_entry_activated({
+        let begin = begin.clone();
+        move |_| begin()
+    });
+    // A PIN for this lab unless one is running for it already.
+    if into.as_ref().is_some_and(|r| ui.data(|d| d.pin.as_ref().map(|p| p.room.clone())).as_ref() != Some(r)) {
+        begin();
+    }
+    let (ui3, d3) = (ui.clone(), dialog.clone());
     stop.connect_clicked(move |_| {
-        let ui = ui3.clone();
+        let (ui, dialog) = (ui3.clone(), d3.clone());
         glib::spawn_future_local(async move {
             let Ok(c) = ui.client() else { return };
             if let Err(e) = run(async move { c.stop_pin().await }).await {
                 return ui.error("Couldn’t stop", &e);
             }
+            // Back to the labs, not to the first page of this dialog.
+            dialog.close();
             let _ = ui.reload().await;
         });
     });
@@ -229,6 +241,9 @@ fn add_computer(ui: Rc<Ui>) {
         b.clipboard().set_text(&command2.label());
         ui4.toast("Command copied");
     });
+    // Enter starts adding, wherever the focus is.
+    dialog.set_default_widget(Some(&start));
+    dialog.set_focus(Some(&room));
     dialog.present(Some(&ui.window));
 }
 

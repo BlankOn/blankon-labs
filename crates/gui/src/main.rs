@@ -27,6 +27,28 @@ const CSS: &str = "
 .status-dot.online { background: var(--success-bg-color, #2ec27e); }
 .status-dot.busy { background: var(--warning-bg-color, #e5a50a); }
 .status-dot.problem { background: var(--error-bg-color, #e01b24); }
+.vm-item {
+  padding: 18px;
+  border: 1px solid alpha(currentColor, 0.15);
+  border-radius: 16px;
+  background: alpha(currentColor, 0.03);
+}
+progressbar.deploying > trough > progress {
+  background-color: var(--success-bg-color, #2ec27e);
+}
+progressbar.usage > trough { min-width: 44px; }
+progressbar.usage > trough, progressbar.usage > trough > progress { min-height: 6px; border-radius: 3px; }
+progressbar.usage.low > trough > progress { background-color: #2ec27e; }
+progressbar.usage.mid > trough > progress { background-color: #e66100; }
+progressbar.usage.high > trough > progress { background-color: #e01b24; }
+.tag-warning {
+  font-size: smaller;
+  font-weight: bold;
+  padding: 2px 8px;
+  border-radius: 999px;
+  color: var(--warning-fg-color, #000);
+  background: var(--warning-bg-color, #e5a50a);
+}
 .activity {
   font-size: smaller;
   font-weight: bold;

@@ -15,9 +15,12 @@
 //! .del-<name>-<n>/          a VM being deleted (removed at startup)
 //! ```
 //!
-//! QEMU runs as a child of the daemon. One task per process waits for it to
-//! exit; one task per process owns the QMP connection (QMP accepts one client
-//! at a time) and turns QMP events into state changes. Every operation on a VM
+//! QEMU is started by the daemon but doesn't depend on it: it runs in its own
+//! process group, and a VM keeps running when the daemon stops or restarts.
+//! At startup the daemon takes over the QEMU processes it finds (`qemu.pid`)
+//! and asks each over QMP what state it is in. One task per process waits for
+//! it to exit; one task per process owns the QMP connection (QMP accepts one
+//! client at a time) and turns QMP events into state changes. Every operation on a VM
 //! takes that VM's async lock, and runs in its own task so a caller that goes
 //! away (a dropped gRPC request) can't leave it half done.
 
@@ -64,7 +67,11 @@ pub enum VmState {
 
 #[derive(Debug, Clone)]
 pub struct NewVm {
+    /// The id (folder, images, sockets): letters, digits, '.', '_', '-'.
+    /// Empty: made from the title.
     pub name: String,
+    /// The name people see; any characters. Empty: the id.
+    pub title: String,
     pub memory_mb: u32,
     pub cpus: u32,
     pub disk_gb: u32,
@@ -78,6 +85,8 @@ pub struct NewVm {
 #[derive(Debug, Clone)]
 pub struct VmInfo {
     pub name: String,
+    /// The name people see (the id when none was given).
+    pub title: String,
     pub state: VmState,
     pub memory_mb: u32,
     pub cpus: u32,
@@ -118,6 +127,9 @@ pub struct SnapshotInfo {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Config {
+    /// The name people see ("Lab Komputer 1"); the folder name is the id.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    title: String,
     memory_mb: u32,
     cpus: u32,
     disk_gb: u32,
@@ -184,6 +196,14 @@ impl Default for Rt {
     }
 }
 
+/// The QEMU process of a running VM.
+enum QemuProc {
+    /// Started by this daemon.
+    Child(Child),
+    /// Started by a previous daemon and found running at startup (its pid).
+    Adopted(i32),
+}
+
 #[derive(Clone)]
 struct Proc {
     qmp: Option<Qmp>,
@@ -193,13 +213,14 @@ struct Proc {
 }
 
 impl Vms {
-    /// Opens `<data_dir>/vms`. No VM runs at startup: QEMU processes left by
-    /// a previous daemon are killed, and stale sockets and half-finished
-    /// creates, deletes and copies are cleaned up.
+    /// Opens `<data_dir>/vms`. VMs left running by a previous daemon are
+    /// taken over (they show as starting until QEMU answers); stale sockets
+    /// and half-finished creates, deletes and copies are cleaned up. Must be
+    /// called inside a tokio runtime.
     pub fn new(data_dir: &Path) -> Result<Arc<Vms>> {
         let dir = data_dir.join("vms");
         std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-        cleanup_at_startup(&dir)?;
+        let running = cleanup_at_startup(&dir)?;
         let kvm = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -209,29 +230,23 @@ impl Vms {
             crate::app::log("vm: /dev/kvm is not usable; VMs will run slowly without KVM");
         }
         let (changes, _) = broadcast::channel(64);
-        Ok(Arc::new(Vms {
-            inner: Arc::new(Inner {
-                dir,
-                slots: Mutex::new(HashMap::new()),
-                create_lock: Mutex::new(()),
-                changes,
-                kvm,
-                next_gen: AtomicU64::new(0),
-            }),
-        }))
+        let inner = Arc::new(Inner {
+            dir,
+            slots: Mutex::new(HashMap::new()),
+            create_lock: Mutex::new(()),
+            changes,
+            kvm,
+            next_gen: AtomicU64::new(0),
+        });
+        for (name, pid) in running {
+            inner.clone().adopt(name, pid);
+        }
+        Ok(Arc::new(Vms { inner }))
     }
 
     /// All VMs, sorted by name.
     pub fn list(&self) -> Result<Vec<VmInfo>> {
-        let mut names = Vec::new();
-        for entry in std::fs::read_dir(&self.inner.dir)? {
-            let entry = entry?;
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if valid_name(&name).is_ok() && entry.path().join("vm.json").is_file() {
-                names.push(name);
-            }
-        }
-        names.sort();
+        let names = self.inner.names()?;
         let mut out = Vec::with_capacity(names.len());
         for name in names {
             match self.inner.info(&name) {
@@ -255,6 +270,17 @@ impl Vms {
 
     /// Attaches (or with `None` removes) the installer ISO. Takes effect at
     /// the next start.
+    /// Changes the name people see; works in any state.
+    pub async fn rename(&self, name: &str, title: &str) -> Result<()> {
+        let (name, title) = (name.to_string(), title.to_string());
+        self.detached(move |i| i.rename(name, title)).await
+    }
+
+    /// The name people see (the id when there is none, or the VM is gone).
+    pub fn title(&self, name: &str) -> String {
+        self.inner.load_config(name).ok().map(|c| c.title).filter(|t| !t.is_empty()).unwrap_or_else(|| name.to_string())
+    }
+
     pub async fn set_iso(&self, name: &str, iso: Option<PathBuf>) -> Result<()> {
         let name = name.to_string();
         self.detached(move |i| i.set_iso(name, iso)).await
@@ -392,6 +418,29 @@ impl Drop for VmHold {
 }
 
 impl Inner {
+    /// Ids of the VMs, sorted.
+    fn names(&self) -> Result<Vec<String>> {
+        let mut names = Vec::new();
+        for entry in std::fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if valid_name(&name).is_ok() && entry.path().join("vm.json").is_file() {
+                names.push(name);
+            }
+        }
+        names.sort();
+        Ok(names)
+    }
+
+    /// Whether another VM (not `except`) already has this title.
+    fn title_taken(&self, title: &str, except: &str) -> bool {
+        self.names().unwrap_or_default().iter().filter(|n| *n != except).any(|n| {
+            self.load_config(n)
+                .map(|c| if c.title.is_empty() { n.clone() } else { c.title })
+                .is_ok_and(|t| t.eq_ignore_ascii_case(title))
+        })
+    }
+
     fn vm_dir(&self, name: &str) -> PathBuf {
         self.dir.join(name)
     }
@@ -446,6 +495,15 @@ impl Inner {
         write_json(&self.vm_dir(name).join("vm.json"), cfg)
     }
 
+    /// An unused id made from a title: "Lab Komputer 1" → "lab-komputer-1".
+    fn free_id(&self, title: &str) -> String {
+        let base = id_from_title(title);
+        (1..)
+            .map(|n| if n == 1 { base.clone() } else { format!("{base}-{n}") })
+            .find(|id| !self.vm_dir(id).exists() && !self.dir.join(format!(".new-{id}")).exists())
+            .unwrap()
+    }
+
     fn load_snaps(&self, name: &str) -> Result<Vec<SnapMeta>> {
         let path = self.vm_dir(name).join("snapshots.json");
         match std::fs::read(&path) {
@@ -483,6 +541,7 @@ impl Inner {
         let (state, guest_agent, busy) = self.runtime(name);
         Ok(VmInfo {
             name: name.to_string(),
+            title: if cfg.title.is_empty() { name.to_string() } else { cfg.title.clone() },
             state,
             guest_agent,
             busy: busy.unwrap_or_default(),
@@ -507,8 +566,16 @@ impl Inner {
     // -- create -------------------------------------------------------------
 
     async fn create(self: Arc<Self>, spec: NewVm) -> Result<VmInfo> {
-        let name = spec.name.trim().to_string();
+        let title = check_title(&spec.title)?;
+        let name = match spec.name.trim() {
+            "" if title.is_empty() => bail!("Give the VM a name."),
+            "" => self.free_id(&title),
+            n => n.to_string(),
+        };
         valid_name(&name)?;
+        if !title.is_empty() && self.title_taken(&title, "") {
+            bail!("there is already a VM named “{title}”");
+        }
         let max_mem = host_memory_mb();
         if spec.memory_mb < MIN_MEMORY_MB || spec.memory_mb > max_mem {
             bail!("memory must be between {MIN_MEMORY_MB} MB and {max_mem} MB (this PC's RAM)");
@@ -580,6 +647,7 @@ impl Inner {
         }
         std::fs::create_dir(staging.join("snapshots"))?;
         let cfg = Config {
+            title: if title == name { String::new() } else { title },
             memory_mb: spec.memory_mb,
             cpus: spec.cpus,
             disk_gb,
@@ -601,6 +669,23 @@ impl Inner {
         guard.0 = None;
         self.changed();
         self.info(&name)
+    }
+
+    async fn rename(self: Arc<Self>, name: String, title: String) -> Result<()> {
+        let title = check_title(&title)?;
+        if title.is_empty() {
+            bail!("Give the VM a name.");
+        }
+        // Renaming is fine while it runs or is busy: only vm.json changes,
+        // and nothing else writes it then.
+        if self.title_taken(&title, &name) {
+            bail!("there is already a VM named “{title}”");
+        }
+        let mut cfg = self.load_config(&name)?;
+        cfg.title = if title == name { String::new() } else { title };
+        self.save_config(&name, &cfg)?;
+        self.changed();
+        Ok(())
     }
 
     async fn set_iso(self: Arc<Self>, name: String, iso: Option<PathBuf>) -> Result<()> {
@@ -653,7 +738,9 @@ impl Inner {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(log)
-            .kill_on_drop(true);
+            // Its own process group, and not killed with the daemon: the VM
+            // keeps running, and the next daemon takes it over (`adopt`).
+            .process_group(0);
         let child = cmd.spawn().map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 anyhow!(
@@ -687,7 +774,7 @@ impl Inner {
             name.clone(),
             slot.clone(),
             gen,
-            child,
+            QemuProc::Child(child),
             kill.clone(),
             exited_tx,
         ));
@@ -703,6 +790,63 @@ impl Inner {
                 Err(e)
             }
         }
+    }
+
+    /// Takes over a QEMU started by a previous daemon: watches the process,
+    /// connects to its QMP socket and takes the VM's state from it.
+    fn adopt(self: Arc<Self>, name: String, pid: i32) {
+        crate::app::log(format!("vm {name}: still running (QEMU {pid}); taking it over"));
+        let slot = self.slot(&name);
+        let dir = self.vm_dir(&name);
+        let gen = self.next_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let kill = Arc::new(Notify::new());
+        let (exited_tx, exited_rx) = watch::channel(false);
+        let qga = Arc::new(Qga::new(dir.join("qga.sock")));
+        {
+            let mut rt = slot.rt.lock().unwrap();
+            rt.state = VmState::Starting;
+            rt.gen = gen;
+            rt.guest_agent = false;
+            rt.proc = Some(Proc {
+                qmp: None,
+                qga: qga.clone(),
+                kill: kill.clone(),
+                exited: exited_rx.clone(),
+            });
+        }
+        tokio::spawn(self.clone().watch_exit(
+            name.clone(),
+            slot.clone(),
+            gen,
+            QemuProc::Adopted(pid),
+            kill.clone(),
+            exited_tx,
+        ));
+        tokio::spawn(async move {
+            let _op = slot.op.lock().await;
+            if let Err(e) = self.connect(&name, &dir, &slot, gen, exited_rx.clone()).await {
+                if *exited_rx.borrow() {
+                    crate::app::log(format!("vm {name}: it stopped meanwhile"));
+                    return;
+                }
+                // Without QMP it can't be shut down, shown or snapshotted,
+                // and it holds the disk.
+                crate::app::log(format!("vm {name}: couldn't take it over, turning it off: {e:#}"));
+                kill.notify_one();
+                return;
+            }
+            // Only a snapshot pauses a VM; the daemon that took it is gone,
+            // so nothing else would resume it.
+            let (state, _, proc) = self.running_proc(&slot);
+            if let (VmState::Paused, Some(qmp)) = (state, proc.and_then(|p| p.qmp)) {
+                crate::app::log(format!("vm {name}: was left paused by an unfinished snapshot; resuming"));
+                match qmp.exec("cont", None).await {
+                    Ok(_) => set_state(&slot, gen, &self.changes, |_| Some(VmState::Running)),
+                    Err(e) => crate::app::log(format!("vm {name}: resuming failed: {e}")),
+                }
+                let _ = qga.thaw().await;
+            }
+        });
     }
 
     /// Waits for QEMU's QMP socket, connects, and sets the state.
@@ -797,21 +941,45 @@ impl Inner {
         name: String,
         slot: Arc<Slot>,
         gen: u64,
-        mut child: Child,
+        proc: QemuProc,
         kill: Arc<Notify>,
         exited: watch::Sender<bool>,
     ) {
-        let status = tokio::select! {
-            s = child.wait() => s,
-            _ = kill.notified() => {
-                let _ = child.start_kill();
-                child.wait().await
+        match proc {
+            QemuProc::Child(mut child) => {
+                let status = tokio::select! {
+                    s = child.wait() => s,
+                    _ = kill.notified() => {
+                        let _ = child.start_kill();
+                        child.wait().await
+                    }
+                };
+                match status {
+                    Ok(s) if s.success() => {}
+                    Ok(s) => crate::app::log(format!("vm {name}: QEMU exited with {s}")),
+                    Err(e) => crate::app::log(format!("vm {name}: waiting for QEMU failed: {e}")),
+                }
             }
-        };
-        match status {
-            Ok(s) if s.success() => {}
-            Ok(s) => crate::app::log(format!("vm {name}: QEMU exited with {s}")),
-            Err(e) => crate::app::log(format!("vm {name}: waiting for QEMU failed: {e}")),
+            // Not our child, so there is nothing to wait() on: look for it.
+            QemuProc::Adopted(pid) => {
+                let dir = self.vm_dir(&name);
+                let gone = async {
+                    while is_qemu_of(pid, &dir) {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                };
+                tokio::pin!(gone);
+                tokio::select! {
+                    _ = &mut gone => {}
+                    _ = kill.notified() => {
+                        if is_qemu_of(pid, &dir) {
+                            // SAFETY: plain syscall.
+                            unsafe { libc::kill(pid, libc::SIGKILL) };
+                        }
+                        gone.await;
+                    }
+                }
+            }
         }
         remove_runtime_files(&self.vm_dir(&name));
         {
@@ -1792,6 +1960,38 @@ fn disk_wants_uefi(head: &[u8]) -> Option<bool> {
 // ---------------------------------------------------------------------------
 // Names, labels, ids
 
+/// A VM's title: any letters (also spaces and marks), at most 60
+/// characters, no control characters. Spaces are tidied.
+pub fn check_title(title: &str) -> Result<String> {
+    let t = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    if t.chars().count() > 60 {
+        bail!("a VM name has at most 60 characters");
+    }
+    if t.chars().any(|c| c.is_control() || matches!(c, '"' | '\\' | '`' | '$')) {
+        bail!("a VM name can't contain quotes, backslashes, '`' or '$'");
+    }
+    Ok(t)
+}
+
+/// The id made from a title: ASCII letters and digits, the rest as '-'.
+pub fn id_from_title(title: &str) -> String {
+    let mut id = String::new();
+    for c in title.chars().flat_map(char::to_lowercase) {
+        if c.is_ascii_alphanumeric() {
+            id.push(c);
+        } else if !id.is_empty() && !id.ends_with('-') {
+            id.push('-');
+        }
+    }
+    let mut id: String = id.trim_end_matches('-').chars().take(24).collect();
+    id = id.trim_end_matches('-').to_string();
+    if id.is_empty() {
+        "vm".into()
+    } else {
+        id
+    }
+}
+
 pub fn valid_name(name: &str) -> Result<()> {
     let ok = (1..=32).contains(&name.len())
         && name.starts_with(|c: char| c.is_ascii_alphanumeric())
@@ -1845,7 +2045,10 @@ fn new_snapshot_id(existing: &[SnapMeta]) -> String {
 // ---------------------------------------------------------------------------
 // Startup cleanup
 
-fn cleanup_at_startup(dir: &Path) -> Result<()> {
+/// Returns the VMs whose QEMU is still running (name and pid); their
+/// sockets stay.
+fn cleanup_at_startup(dir: &Path) -> Result<Vec<(String, i32)>> {
+    let mut running = Vec::new();
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
@@ -1859,8 +2062,10 @@ fn cleanup_at_startup(dir: &Path) -> Result<()> {
             }
             continue;
         }
-        kill_stale_qemu(&path);
-        remove_runtime_files(&path);
+        match live_qemu(&path) {
+            Some(pid) if path.join("vm.json").is_file() => running.push((name, pid)),
+            _ => remove_runtime_files(&path),
+        }
         let _ = std::fs::remove_file(path.join("vm.json.tmp"));
         let _ = std::fs::remove_file(path.join("snapshots.json.tmp"));
         for d in [path.clone(), path.join("snapshots")] {
@@ -1873,37 +2078,24 @@ fn cleanup_at_startup(dir: &Path) -> Result<()> {
             }
         }
     }
-    Ok(())
+    Ok(running)
 }
 
-/// Kills a QEMU left running by a previous daemon (it would hold the disk).
-fn kill_stale_qemu(vm_dir: &Path) {
-    let Ok(pid) = std::fs::read_to_string(vm_dir.join("qemu.pid")) else {
-        return;
-    };
-    let Ok(pid) = pid.trim().parse::<i32>() else {
-        return;
-    };
+/// The pid of the QEMU a previous daemon left running for this VM.
+fn live_qemu(vm_dir: &Path) -> Option<i32> {
+    let pid = std::fs::read_to_string(vm_dir.join("qemu.pid")).ok()?;
+    let pid = pid.trim().parse::<i32>().ok()?;
+    is_qemu_of(pid, vm_dir).then_some(pid)
+}
+
+/// Whether process `pid` is alive and is the QEMU running this VM's disk
+/// (and not another process that got the same pid, or a zombie).
+fn is_qemu_of(pid: i32, vm_dir: &Path) -> bool {
     let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
-        return;
+        return false;
     };
     let cmdline = String::from_utf8_lossy(&cmdline);
-    let disk = vm_dir.join("disk.raw");
-    if !cmdline.contains("qemu-system") || !cmdline.contains(&qopt(&disk)) {
-        return;
-    }
-    crate::app::log(format!(
-        "vm: killing QEMU {pid} left over from a previous run ({})",
-        vm_dir.display()
-    ));
-    // SAFETY: plain syscall.
-    unsafe { libc::kill(pid, libc::SIGKILL) };
-    for _ in 0..50 {
-        if !Path::new(&format!("/proc/{pid}")).exists() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    cmdline.contains("qemu-system") && cmdline.contains(&qopt(&vm_dir.join("disk.raw")))
 }
 
 // ---------------------------------------------------------------------------
@@ -1911,6 +2103,17 @@ fn kill_stale_qemu(vm_dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ids_from_titles() {
+        assert_eq!(id_from_title("Lab Komputer 1"), "lab-komputer-1");
+        assert_eq!(id_from_title("  Kelas  X/IPA (2026) "), "kelas-x-ipa-2026");
+        assert_eq!(id_from_title("Ujian Akhir — Lab Bahasa Inggris"), "ujian-akhir-lab-bahasa-i");
+        assert_eq!(id_from_title("日本語"), "vm");
+        assert!(valid_name(&id_from_title("Ujian Akhir — Lab Bahasa Inggris")).is_ok());
+        assert_eq!(check_title("  Lab   1 ").unwrap(), "Lab 1");
+        assert!(check_title("a\"b").is_err());
+    }
 
     #[test]
     fn names() {
@@ -2113,6 +2316,7 @@ mod tests {
     #[test]
     fn args() {
         let cfg = Config {
+            title: String::new(),
             memory_mb: 512,
             cpus: 2,
             disk_gb: 1,
@@ -2208,6 +2412,7 @@ mod tests {
         let mut changes = vms.subscribe();
         let spec = NewVm {
             name: "blank".into(),
+            title: String::new(),
             memory_mb: 512,
             cpus: 1,
             disk_gb: 1,
@@ -2313,24 +2518,47 @@ mod tests {
             .to_string()
             .contains("no snapshot"));
 
-        // A new manager (daemon restart) kills QEMU left from the old one.
-        vms.start("blank").await.unwrap();
-        let pid: i32 = std::fs::read_to_string(dir.join("qemu.pid"))
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
-        let vms2 = Vms::new(root.path()).unwrap();
-        assert!(
-            !Path::new(&format!("/proc/{pid}/cmdline")).exists()
-                || std::fs::read(format!("/proc/{pid}/cmdline"))
-                    .unwrap()
-                    .is_empty()
-        );
-        assert!(!dir.join("qmp.sock").exists());
-        wait_state(&vms, "blank", VmState::Off, 10).await;
+        vms.force_off("blank").await.unwrap();
         drop(vms);
-        let vms = vms2;
+
+        // A new manager (daemon restart) takes over a QEMU that is still
+        // running: its state comes from QMP, the screen and force-off work.
+        let cfg: Config = serde_json::from_slice(&std::fs::read(dir.join("vm.json")).unwrap()).unwrap();
+        let kvm = std::fs::OpenOptions::new().read(true).write(true).open("/dev/kvm").is_ok();
+        let mut qemu = std::process::Command::new(QEMU)
+            .args(qemu_args("blank", &dir, &cfg, kvm))
+            .current_dir(&dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        std::fs::write(dir.join("qemu.pid"), format!("{}\n", qemu.id())).unwrap();
+        // The old daemon died in the middle of a snapshot: the VM is paused.
+        let stream = loop {
+            match UnixStream::connect(dir.join("qmp.sock")).await {
+                Ok(s) => break s,
+                Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        };
+        let old = Qmp::handshake(stream, |_| {}).await.unwrap();
+        old.exec("stop", None).await.unwrap();
+        drop(old);
+
+        let vms = Vms::new(root.path()).unwrap();
+        assert_eq!(vms.get("blank").unwrap().state, VmState::Starting);
+        wait_state(&vms, "blank", VmState::Running, 30).await;
+        let status = qmp_of(&vms, "blank").await.exec("query-status", None).await.unwrap();
+        assert_eq!(status["status"], "running", "resumed");
+        assert!(vms.start("blank").await.unwrap_err().to_string().contains("already running"));
+        let mut vnc = vms.display("blank").await.unwrap();
+        vnc.read_exact(&mut greeting).await.unwrap();
+        assert_eq!(&greeting, b"RFB 003.008\n");
+        drop(vnc);
+        vms.force_off("blank").await.unwrap();
+        assert_eq!(vms.get("blank").unwrap().state, VmState::Off);
+        assert!(!dir.join("qmp.sock").exists() && !dir.join("qemu.pid").exists());
+        let _ = qemu.wait();
 
         vms.delete("blank").await.unwrap();
         assert!(!dir.exists());
@@ -2355,6 +2583,7 @@ mod tests {
         let vms = Vms::new(root.path()).unwrap();
         let spec = NewVm {
             name: "deb".into(),
+            title: String::new(),
             memory_mb: 1024,
             cpus: 2,
             disk_gb: 4,
@@ -2429,6 +2658,7 @@ mod tests {
         let vms = Vms::new(root.path()).unwrap();
         let spec = NewVm {
             name: "qga".into(),
+            title: String::new(),
             memory_mb: 1024,
             cpus: 2,
             disk_gb: 4,

@@ -99,7 +99,7 @@ labctl vm snapshot image-1 "before installing the IDE"
 labctl vm restore image-1 <snapshot id>
 
 labctl check-deploy image-1            # can this VM be saved as a version?
-labctl save image-1 --note "added GIMP" --wait   # VM must be off
+labctl save image-1 "added GIMP" --wait   # VM must be off
 labctl versions                        # saved versions, who has and runs them
 labctl deploy image-1 --room "Lab 1" [--version 2] [--now] [--test-first] [--wait]
 labctl deploys                         # deploys and their progress
@@ -128,8 +128,12 @@ their next restart. Per computer, the master sends only what it lacks:
 
 Computers that are off get it when they come back.
 
-- The VM's system must be on **btrfs, in one partition** (Debian's installer:
-  choose btrfs for `/`). `labctl check-deploy` tells what's wrong if not.
+- The VM's system must be on **btrfs**: Debian (choose btrfs for `/`, all
+  files in one partition), Fedora or openSUSE (their default layouts work).
+  `labctl check-deploy` tells what's wrong if not. Fedora and openSUSE
+  computers build their start-up image (initrd) when they switch, about a
+  minute each; see
+  [docs/vm-golden-image.md §10](docs/vm-golden-image.md#10-other-distributions-debian-fedora-opensuse).
 - Each computer keeps its own name, network settings, machine id and SSH
   keys; home folders and logs are its own subvolumes and aren't touched.
 - **Try on one computer first** sends it to one computer, waits until that

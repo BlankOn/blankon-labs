@@ -8,7 +8,15 @@ ConditionPathExists=/var/lib/labmaster/ca.key
 [Service]
 ExecStart=@SBINDIR@/labmasterd serve
 Restart=on-failure
-RestartSec=3
+RestartSec=1
+# The daemon checks itself every two seconds (its tasks run, its database
+# answers) and exits when stuck, to be started again here. It also reports
+# alive to systemd, in case the check itself stops.
+WatchdogSec=30
+NotifyAccess=main
+# VMs (QEMU) keep running when the daemon stops or restarts; the next one
+# takes them over.
+KillMode=process
 # Runs as root. Anyone may open the admin socket in /run/labmaster; the
 # daemon serves only root and the labmaster group.
 StateDirectory=labmaster

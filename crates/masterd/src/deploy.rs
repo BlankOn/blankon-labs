@@ -115,14 +115,64 @@ pub fn start(app: &Arc<App>, req: Request) -> Result<DeployRow> {
     ));
     app.emit(event::Kind::Deploys);
     let app2 = app.clone();
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         if let Err(e) = run(&app2, id, plan, &rooms, req.reboot_now, req.test_first).await {
             let msg = format!("{e:#}");
             log(format!("deploy {id} failed: {msg}"));
             let _ = app2.db().set_deploy_state(id, DeployState::Failed, &msg, 0);
             app2.emit(event::Kind::Deploys);
         }
+        RUNNING.lock().expect("running deploys").remove(&id);
     });
+    // So `stop` can end it while it waits for the first computer.
+    if !task.is_finished() {
+        RUNNING.lock().expect("running deploys").insert(id, task.abort_handle());
+    }
+    app.db().deploy(id)?.context("deploy vanished")
+}
+
+/// The tasks of deploys that are still being set up (`run`).
+static RUNNING: std::sync::LazyLock<std::sync::Mutex<BTreeMap<i64, tokio::task::AbortHandle>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Stops a deploy that is still going on. Computers that haven't started
+/// receiving (waiting, off, or not answering) don't get it; a computer in
+/// the middle of receiving can't be called back and finishes on its own.
+/// The deploy ends as failed, saying it was stopped, so nothing waits for
+/// it any more (its version can be deleted, a new deploy can start).
+pub fn stop(app: &Arc<App>, id: i64) -> Result<DeployRow> {
+    let d = app.db().deploy(id)?.with_context(|| format!("There is no deploy {id}."))?;
+    let shown = view(app, d.clone())?;
+    if !matches!(shown.state, DeployState::Saving | DeployState::Testing | DeployState::Sending) {
+        bail!("This deploy is already over.");
+    }
+    if let Some(task) = RUNNING.lock().expect("running deploys").remove(&id) {
+        task.abort();
+    }
+    let (mut dropped, mut going) = (0, 0);
+    for j in app.db().jobs_by_ids(&d.job_ids)? {
+        if j.state.is_done() {
+            continue;
+        }
+        if j.state == JobState::Queued || !app.is_online(&j.node_id) {
+            app.db().set_job_state(j.id, JobState::Failed, "the deploy was stopped")?;
+            dropped += 1;
+        } else {
+            going += 1;
+        }
+    }
+    let mut msg = String::from("Stopped");
+    if going > 0 {
+        msg += &format!(
+            "; {going} {} already receiving it and {} on their own",
+            if going == 1 { "computer was" } else { "computers were" },
+            if going == 1 { "finishes" } else { "finish" }
+        );
+    }
+    app.db().set_deploy_state(id, DeployState::Failed, &msg, shown.percent)?;
+    log(format!("deploy {id} stopped ({dropped} computers dropped, {going} still receiving)"));
+    app.emit(event::Kind::Jobs);
+    app.emit(event::Kind::Deploys);
     app.db().deploy(id)?.context("deploy vanished")
 }
 

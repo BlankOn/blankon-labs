@@ -136,6 +136,8 @@ async fn serve(
         });
     }
 
+    watchdog(app.clone());
+
     if let Some(dir) = socket.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -174,5 +176,58 @@ async fn serve(
             let _ = std::fs::remove_file(&socket);
             Ok(())
         }
+    }
+}
+
+/// How long the database lock or the task runtime may be unreachable before
+/// the daemon gives up and restarts itself.
+const STUCK_AFTER: std::time::Duration = std::time::Duration::from_secs(6);
+
+/// Self-healing: a thread of its own (so it runs even when every task worker
+/// is blocked) asks every two seconds whether the database lock can be taken
+/// and whether tasks still run. If not for `STUCK_AFTER`, the daemon exits
+/// and systemd starts it again a second later (Restart=on-failure); VMs keep
+/// running across that and agents reconnect. While all is well it also
+/// reports alive to systemd (WatchdogSec=), which covers this thread itself.
+fn watchdog(app: Arc<app::App>) {
+    let notify_socket = std::env::var_os("NOTIFY_SOCKET");
+    let notify = move |msg: &str| {
+        use std::os::unix::net::UnixDatagram;
+        let Some(path) = &notify_socket else { return };
+        let Ok(sock) = UnixDatagram::unbound() else { return };
+        let _ = match path.as_encoded_bytes().strip_prefix(b"@") {
+            Some(name) => {
+                use std::os::linux::net::SocketAddrExt;
+                match std::os::unix::net::SocketAddr::from_abstract_name(name) {
+                    Ok(addr) => sock.send_to_addr(msg.as_bytes(), &addr),
+                    Err(e) => Err(e),
+                }
+            }
+            None => sock.send_to(msg.as_bytes(), path),
+        };
+    };
+    notify("READY=1");
+    let runtime = tokio::runtime::Handle::current();
+    let spawned = std::thread::Builder::new().name("watchdog".into()).spawn(move || loop {
+        let (tx, rx) = std::sync::mpsc::channel();
+        runtime.spawn(async move {
+            let _ = tx.send(());
+        });
+        let stuck = if rx.recv_timeout(STUCK_AFTER).is_err() {
+            Some("its tasks stopped running")
+        } else if !app.db_reachable(STUCK_AFTER) {
+            Some("its database lock is held and not let go")
+        } else {
+            None
+        };
+        if let Some(why) = stuck {
+            app::log(format!("watchdog: the daemon is stuck ({why}); restarting it"));
+            std::process::exit(70);
+        }
+        notify("WATCHDOG=1");
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    });
+    if let Err(e) = spawned {
+        app::log(format!("watchdog: couldn't start ({e}); the daemon won't restart itself when stuck"));
     }
 }

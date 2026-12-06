@@ -1,7 +1,7 @@
 //! Saving a VM as a version, deploying a saved version to rooms, its
 //! progress, and going back.
 //!
-//! Save Version shuts the VM down if needed, checks its disk, and the master
+//! Take Snapshot shuts the VM down if needed, checks its disk, and the master
 //! saves it. Deploy sends a saved version: computers that already have it
 //! only switch, those with the version before get the changes, the rest the
 //! whole system.
@@ -24,7 +24,36 @@ pub fn install(ui: &Rc<Ui>) {
             progress_dialog(ui, id);
         }
     });
+    with_name(ui, "deploy-stop", stop_deploy);
     with_name(ui, "room-go-back", go_back);
+}
+
+/// Stops a deploy that is still going on (target: its id).
+fn stop_deploy(ui: Rc<Ui>, id: String) {
+    let Ok(id) = id.parse::<i64>() else { return };
+    let ui2 = ui.clone();
+    crate::actions::confirm(
+        &ui,
+        "Stop This Deploy?",
+        "Computers that haven’t started receiving it won’t get it. A computer in the middle of receiving can’t be \
+         called back and finishes on its own.",
+        ("stop", "_Stop Deploy"),
+        true,
+        None,
+        move || {
+            let ui = ui2.clone();
+            glib::spawn_future_local(async move {
+                let Ok(c) = ui.client() else { return };
+                match run(async move { c.stop_deploy(id).await }).await {
+                    Ok(_) => {
+                        ui.toast("Deploy stopped");
+                        let _ = ui.reload().await;
+                    }
+                    Err(e) => ui.error("Couldn’t stop the deploy", &e),
+                }
+            });
+        },
+    );
 }
 
 fn with_name(ui: &Rc<Ui>, name: &str, f: fn(Rc<Ui>, String)) {
@@ -134,6 +163,7 @@ pub fn state_title(d: &DeployInfo) -> String {
         DeployState::Testing => "Trying it on one computer".into(),
         DeployState::Sending => "Sending to the computers".into(),
         DeployState::Done => format!("Version {} is deployed", d.version),
+        DeployState::Failed if d.message.starts_with("Stopped") => "Deploy stopped".into(),
         DeployState::Failed => "Deploy failed".into(),
         DeployState::Unspecified => "Deploy".into(),
     }
@@ -247,27 +277,26 @@ fn pill(text: &str) -> gtk::Button {
         .build()
 }
 
-// ------------------------------------------------------------ Save Version
+// ----------------------------------------------------------- Take Snapshot
 
-fn save_dialog(ui: Rc<Ui>, vm: String) {
+pub fn save_dialog(ui: Rc<Ui>, vm: String) {
     let Some(info) = ui.data(|d| d.vms.iter().find(|v| v.name == vm).cloned()) else { return };
     if !info.busy.is_empty() {
         ui.toast(format!("{vm} is busy: {}", info.busy));
         return;
     }
     let running = !matches!(info.state(), VmState::Off | VmState::Unspecified);
-    let next = ui.data(|d| d.versions.iter().filter(|v| v.vm == vm).map(|v| v.version).max().unwrap_or(0)) + 1;
-
     let page = vbox(18);
     page.append(&label(
         &format!(
-            "Saves {vm} as version {next}, ready to deploy to rooms. Programs and settings come from {vm}; \
-             files in its home folders and logs are left out. The master keeps the last three versions."
+            "Keeps {vm} as it is now: you can restore it to this later, and deploy it to rooms. Computers get \
+             its programs and settings; files in its home folders and logs are left out, and each computer keeps \
+             its own name and network settings."
         ),
         &[],
     ));
     let group = adw::PreferencesGroup::new();
-    let note = adw::EntryRow::builder().title("What changed (optional)").build();
+    let note = adw::EntryRow::builder().title("Name, e.g. “Added GIMP”").build();
     group.add(&note);
     page.append(&group);
     if running {
@@ -275,9 +304,15 @@ fn save_dialog(ui: Rc<Ui>, vm: String) {
     }
     let problem = ProblemBox::new();
     page.append(&problem.widget);
-    let go = pill("_Save Version");
+    let go = pill("_Take Snapshot");
+    go.set_sensitive(false);
+    note.connect_changed({
+        let go = go.clone();
+        move |e| go.set_sensitive(!e.text().trim().is_empty())
+    });
     page.append(&go);
-    let p = paged(&format!("Save {vm}"), &page);
+    let p = paged(&format!("Snapshot of {vm}"), &page);
+    let parent = crate::vms::screen_in_front(&vm).unwrap_or_else(|| ui.window.clone().upcast());
 
     let (dialog, pages, busy_text) = (p.dialog.clone(), p.pages.clone(), p.busy_text.clone());
     let ui0 = ui.clone();
@@ -291,7 +326,7 @@ fn save_dialog(ui: Rc<Ui>, vm: String) {
             match prepare_and_save(&ui, &vm, &note, &busy_text).await {
                 Ok(v) => {
                     dialog.close();
-                    ui.toast(format!("Saving {vm} as version {}", v.version));
+                    ui.toast(format!("Taking snapshot “{}” of {vm}", v.name));
                     let _ = ui.reload().await;
                 }
                 Err(e) => {
@@ -301,7 +336,7 @@ fn save_dialog(ui: Rc<Ui>, vm: String) {
             }
         });
     });
-    p.dialog.present(Some(&ui.window));
+    p.dialog.present(Some(&parent));
 }
 
 async fn prepare_and_save(ui: &Rc<Ui>, vm: &str, note: &str, status: &gtk::Label) -> anyhow::Result<VersionInfo> {
@@ -327,7 +362,7 @@ async fn prepare_and_save(ui: &Rc<Ui>, vm: &str, note: &str, status: &gtk::Label
         }
         if !off {
             anyhow::bail!(
-                "{vm} didn’t shut down by itself. Shut it down from its screen (or force it off), then save again."
+                "{vm} didn’t shut down by itself. Shut it down from its screen (or force it off), then try again."
             );
         }
     }
@@ -358,7 +393,7 @@ fn deploy_dialog(ui: Rc<Ui>, target: String) {
         d.versions.iter().filter(|v| v.vm == vm && v.state() == VersionState::Ready).cloned().collect()
     });
     if versions.is_empty() {
-        ui.toast(format!("Save a version of {vm} first"));
+        ui.toast(format!("Take a snapshot of {vm} first"));
         save_dialog(ui, vm);
         return;
     }
@@ -380,10 +415,7 @@ fn deploy_dialog(ui: Rc<Ui>, target: String) {
     // The version was chosen already (its row, or the newest).
     let Some(v) = versions.iter().find(|v| v.version == want).or(versions.first()).cloned() else { return };
     let version_group = adw::PreferencesGroup::new();
-    let mut title = format!("Version {}", v.version);
-    if !v.note.is_empty() {
-        title += &format!(" · {}", v.note);
-    }
+    let title = if v.name.is_empty() { format!("Version {}", v.version) } else { v.name.clone() };
     let version_row = adw::ActionRow::builder()
         .title(title)
         .subtitle(version_subtitle(&v))
@@ -525,7 +557,7 @@ fn deploy_dialog(ui: Rc<Ui>, target: String) {
             };
             match r {
                 Ok(d) => {
-                    // Follow it on the Jobs page, with its progress on top.
+                    // Follow it on the Deployments page, with its progress on top.
                     dialog.close();
                     ui.show_page("jobs");
                     let _ = ui.reload().await;
@@ -655,7 +687,13 @@ fn delete_version(ui: Rc<Ui>, target: String) {
     let Some((vm, v)) = target.split_once('@') else { return };
     let Ok(version) = v.parse::<u32>() else { return };
     let have = ui.data(|d| d.versions.iter().find(|x| x.vm == vm && x.version == version).map(|x| x.computers_have)).unwrap_or(0);
-    let mut body = format!("The master no longer keeps version {version} of {vm}, so it can’t be deployed any more.");
+    let title = ui
+        .data(|d| d.versions.iter().find(|x| x.vm == vm && x.version == version).map(|x| x.name.clone()))
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| format!("Version {version}"));
+    let mut body = format!(
+        "Deletes the copy of {vm}’s disk and the version made from it, so it can’t be restored or deployed any more."
+    );
     if have > 0 {
         body += &format!(
             " The {} that have it keep it.",
@@ -663,14 +701,14 @@ fn delete_version(ui: Rc<Ui>, target: String) {
         );
     }
     let (ui2, vm) = (ui.clone(), vm.to_string());
-    crate::actions::confirm(&ui, &format!("Delete Version {version}?"), &body, ("delete", "_Delete"), true, None, move || {
+    crate::actions::confirm(&ui, &format!("Delete “{title}”?"), &body, ("delete", "_Delete"), true, None, move || {
         let (ui, vm) = (ui2.clone(), vm.clone());
         glib::spawn_future_local(async move {
             let Ok(c) = ui.client() else { return };
             let n = vm.clone();
             match run(async move { c.delete_version(&n, version).await }).await {
                 Ok(()) => {
-                    ui.toast(format!("Deleted version {version} of {vm}"));
+                    ui.toast(format!("Deleted the snapshot of {vm}"));
                     let _ = ui.reload().await;
                 }
                 Err(e) => ui.error("Couldn’t delete the version", &e),
