@@ -43,6 +43,7 @@ pub fn gather() -> Facts {
         links: links(),
         users: users(),
         system_image: crate::image::running_image(),
+        agent_sha256: crate::update::own_sha256(),
     }
 }
 

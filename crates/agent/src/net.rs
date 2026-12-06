@@ -411,6 +411,8 @@ enum After {
     Nothing,
     Reboot,
     Poweroff,
+    /// Exit; systemd starts the new program.
+    Restart,
 }
 
 /// Runs a job on a blocking thread. `report(percent, message)` sends progress.
@@ -426,6 +428,10 @@ fn execute(job: &Job, ch: Channel, handle: tokio::runtime::Handle, report: &dyn 
         Some(job::Kind::InstallImage(i)) => {
             let done = image::install(&r, i, image::Source::Network { unicast: Some((handle, ch)) }, report)?;
             Ok((done.message, if done.reboot { After::Reboot } else { After::Nothing }))
+        }
+        Some(job::Kind::UpdateAgent(u)) => {
+            let msg = crate::update::update(u, &handle, ch, report)?;
+            Ok((msg, After::Restart))
         }
         // Sent by a newer master; this agent (from an older image) can't run it.
         None => bail!("this agent ({}) doesn't know this job; update the node's image", env!("CARGO_PKG_VERSION")),
@@ -462,6 +468,7 @@ async fn run_job(out: Out, ch: Channel, job_id: i64, job: Job) {
         }
         After::Reboot => "reboot",
         After::Poweroff => "poweroff",
+        After::Restart => "restart",
     };
     // Keep the result on disk too: if it doesn't reach the master before the
     // reboot, it goes out again on the next connection.
@@ -472,6 +479,10 @@ async fn run_job(out: Out, ch: Channel, job_id: i64, job: Job) {
     progress(&out, job_id, JobState::Succeeded, msg, 100);
     tokio::time::sleep(Duration::from_secs(1)).await;
     eprintln!("job {job_id}: {verb}");
+    if verb == "restart" {
+        // The unit has Restart=always: it starts the new program.
+        std::process::exit(0);
+    }
     let _ = tokio::process::Command::new("systemctl").arg(verb).status().await;
 }
 

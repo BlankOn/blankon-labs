@@ -8,6 +8,7 @@
 
 mod access;
 mod admin;
+mod agent_update;
 mod app;
 mod capture;
 mod deploy;
@@ -68,6 +69,10 @@ enum Cmd {
         /// computers (`labctl teacher add`). "off" to disable.
         #[arg(long, default_value = "0.0.0.0:7445")]
         admin_listen: String,
+        /// The agent program to keep nodes updated to. Default: labagent
+        /// next to labmasterd.
+        #[arg(long)]
+        agent_binary: Option<PathBuf>,
     },
 }
 
@@ -88,12 +93,12 @@ async fn real_main() -> Result<()> {
             Ok(())
         }
         Cmd::Setup { user, names } => access::setup(&cli.data_dir, user.as_deref(), names),
-        Cmd::Serve { listen, pair_listen, socket, admin_listen } => {
+        Cmd::Serve { listen, pair_listen, socket, admin_listen, agent_binary } => {
             let admin_listen = match admin_listen.as_str() {
                 "off" | "" => None,
                 a => Some(a.parse().with_context(|| format!("--admin-listen {a}"))?),
             };
-            serve(cli.data_dir, listen, pair_listen, socket, admin_listen).await
+            serve(cli.data_dir, listen, pair_listen, socket, admin_listen, agent_binary).await
         }
     }
 }
@@ -104,13 +109,22 @@ async fn serve(
     pair_listen: std::net::SocketAddr,
     socket: PathBuf,
     admin_listen: Option<std::net::SocketAddr>,
+    agent_binary: Option<PathBuf>,
 ) -> Result<()> {
     let pki = pki::load(&data_dir)?;
     let db = db::Db::open(&data_dir.join("master.db"))?;
     let vms = vm::Vms::new(&data_dir)?;
     db.fail_unfinished_saves()?;
     db.prune_streams()?;
-    let app = Arc::new(app::App::new(db, pki, listen.port(), vms.clone(), data_dir.clone()));
+    let mut app = app::App::new(db, pki, listen.port(), vms.clone(), data_dir.clone());
+    if let Some(p) = agent_binary {
+        app.agent_bin = p;
+    }
+    match agent_update::program(&app.agent_bin) {
+        Some(p) => app::log(format!("agents are kept at {} ({})", p.path.display(), &p.hex[..12])),
+        None => app::log(format!("no agent program at {}: agents aren't updated", app.agent_bin.display())),
+    }
+    let app = Arc::new(app);
     // VM changes (including a VM powering off by itself) go to Watch.
     {
         let (app, mut changes) = (app.clone(), vms.subscribe());

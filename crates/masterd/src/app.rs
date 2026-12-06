@@ -50,6 +50,8 @@ pub struct App {
     pub multicast: Mutex<std::collections::HashSet<u32>>,
     /// TCP port of the Admin service for teachers' apps (0: off).
     admin_port: std::sync::atomic::AtomicU16,
+    /// The agent program handed to nodes (agent_update.rs).
+    pub agent_bin: std::path::PathBuf,
 }
 
 pub fn log(msg: impl AsRef<str>) {
@@ -75,6 +77,7 @@ impl App {
             data_dir,
             multicast: Mutex::new(Default::default()),
             admin_port: std::sync::atomic::AtomicU16::new(0),
+            agent_bin: crate::agent_update::default_path(),
         }
     }
 

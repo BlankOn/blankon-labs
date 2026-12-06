@@ -14,6 +14,7 @@ mod reset;
 mod run;
 mod state;
 mod system;
+mod update;
 
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};

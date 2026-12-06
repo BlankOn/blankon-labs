@@ -35,6 +35,10 @@ message Facts {
   // The image the running system came from (/etc/blankonlabs-image), e.g.
   // "image-1-v3"; empty for a node's own install.
   string system_image = 11;
+  // sha256 (hex) of the agent's own program: the master updates agents
+  // whose program differs from the one it has (UpdateAgent). Empty: an
+  // agent too old to update itself.
+  string agent_sha256 = 12;
 }
 
 message NetLink {
@@ -49,7 +53,15 @@ message Job {
     Reboot reboot = 2;
     Poweroff poweroff = 3;
     InstallImage install_image = 4;
+    UpdateAgent update_agent = 5;
   }
+}
+
+// Replace the agent's program with the master's (Node.FetchAgent), checked
+// against sha256, then restart the agent.
+message UpdateAgent {
+  uint64 size = 1;
+  bytes sha256 = 2;
 }
 
 // Replace the system with a fresh copy of an image, then reboot.
@@ -124,6 +136,13 @@ service Node {
 
   // An image stream by unicast, from `offset` (to resume), in chunks.
   rpc FetchImage(FetchImageRequest) returns (stream ImageChunk);
+
+  // The master's agent program, for UpdateAgent.
+  rpc FetchAgent(FetchAgentRequest) returns (stream ImageChunk);
+}
+
+message FetchAgentRequest {
+  bytes sha256 = 1;  // the program the job asked for
 }
 
 message FetchImageRequest {
@@ -375,6 +394,15 @@ message NodeInfo {
   bool online = 4;
   int64 last_seen = 5;  // unix seconds; 0 = never
   Facts facts = 6;
+  AgentStatus agent = 7;
+}
+
+enum AgentStatus {
+  AGENT_STATUS_UNSPECIFIED = 0;  // unknown (the master has no agent program)
+  AGENT_STATUS_CURRENT = 1;
+  AGENT_STATUS_UPDATING = 2;     // an UpdateAgent job is queued or running
+  AGENT_STATUS_OUTDATED = 3;     // differs; updates when it connects
+  AGENT_STATUS_TOO_OLD = 4;      // can't update itself: copy labagent once by hand
 }
 message NodeList { repeated NodeInfo nodes = 1; }
 

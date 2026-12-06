@@ -166,8 +166,39 @@ impl Node for NodeService {
     type PairStream = Out<PairReply>;
     type SessionStream = Out<MasterMsg>;
     type FetchImageStream = Out<labproto::ImageChunk>;
+    type FetchAgentStream = Out<labproto::ImageChunk>;
 
     /// An image stream file, from an offset, for nodes with a certificate.
+    async fn fetch_agent(
+        &self,
+        req: Request<labproto::FetchAgentRequest>,
+    ) -> Result<Response<Self::FetchAgentStream>, Status> {
+        let node_id = req
+            .peer_certs()
+            .and_then(|certs| certs.first().and_then(|c| node_id_from_cert(c.as_ref())))
+            .ok_or_else(|| Status::unauthenticated("client certificate required"))?;
+        let name = match self.app.db().node(&node_id).map_err(internal)? {
+            Some(n) => n.name,
+            None => return Err(Status::permission_denied("unknown or revoked node")),
+        };
+        let prog = crate::agent_update::program(&self.app.agent_bin)
+            .ok_or_else(|| Status::not_found("the master has no agent program"))?;
+        if req.get_ref().sha256 != prog.sha256 {
+            return Err(Status::failed_precondition("the master's agent changed meanwhile; it will send a new job"));
+        }
+        let data = std::fs::read(&prog.path).map_err(|e| Status::internal(e.to_string()))?;
+        // The file may have changed between hashing and reading.
+        let mut h = labproto::stream::Hasher::default();
+        h.update(&data);
+        if h.finish() != prog.sha256 {
+            return Err(Status::unavailable("the master's agent is being replaced; try again"));
+        }
+        log(format!("{name} fetches the agent ({} bytes)", data.len()));
+        let chunks: Vec<Result<labproto::ImageChunk, Status>> =
+            data.chunks(256 * 1024).map(|c| Ok(labproto::ImageChunk { data: c.to_vec() })).collect();
+        Ok(Response::new(Box::pin(tokio_stream::iter(chunks))))
+    }
+
     async fn fetch_image(
         &self,
         req: Request<labproto::FetchImageRequest>,
@@ -298,11 +329,14 @@ fn handle(app: &App, node_id: &str, tx: &ToAgent, m: AgentMsg) -> Result<()> {
             let welcome = master_msg::Msg::Welcome(Welcome { node_name: name, room });
             let _ = tx.send(Ok(MasterMsg { msg: Some(welcome) }));
             app.emit(event::Kind::Nodes);
+            crate::agent_update::check(app, node_id)?;
             app.dispatch(node_id)?;
         }
         Some(agent_msg::Msg::Facts(facts)) => {
             app.db().node_seen(node_id, Some(&facts))?;
             app.emit(event::Kind::Nodes);
+            crate::agent_update::check(app, node_id)?;
+            app.dispatch(node_id)?;
         }
         Some(agent_msg::Msg::JobUpdate(u)) => {
             let Some(job) = app.db().job(u.job_id)?.filter(|j| j.node_id == node_id) else {

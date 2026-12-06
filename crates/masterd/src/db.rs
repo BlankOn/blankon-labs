@@ -531,6 +531,11 @@ impl Db {
         self.jobs_where("j.node_id = ?1 AND j.state IN ('dispatched', 'running')", &[&node_id])
     }
 
+    /// A node's latest jobs, newest first.
+    pub fn jobs_for_node(&self, node_id: &str, limit: i64) -> Result<Vec<JobRow>> {
+        self.jobs_where("j.node_id = ?1 ORDER BY j.id DESC LIMIT ?2", &[&node_id, &limit])
+    }
+
     /// Queued jobs of a node (not yet sent).
     pub fn queued_jobs(&self, node_id: &str) -> Result<Vec<JobRow>> {
         self.jobs_where("j.node_id = ?1 AND j.state = 'queued' ORDER BY j.id", &[&node_id])

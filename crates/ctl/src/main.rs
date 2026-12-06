@@ -257,14 +257,21 @@ async fn run() -> Result<()> {
                 println!("No nodes yet. Start adding computers with `labctl add --room <room>`.");
             }
             println!(
-                "{:<10} {:<8} {:<8} {:<14} {:<10} {:<10} {:<14} USERS",
-                "NAME", "ROOM", "STATE", "HOST", "ROOT", "PHASE", "IMAGE"
+                "{:<10} {:<8} {:<8} {:<14} {:<10} {:<10} {:<14} {:<9} USERS",
+                "NAME", "ROOM", "STATE", "HOST", "ROOT", "PHASE", "IMAGE", "AGENT"
             );
             for n in nodes {
                 let f = n.facts.clone().unwrap_or_default();
                 let state = if n.online { "online".to_string() } else { format!("off {}", ago(n.last_seen)) };
+                let agent = match n.agent() {
+                    labproto::AgentStatus::Current => "current",
+                    labproto::AgentStatus::Updating => "updating",
+                    labproto::AgentStatus::Outdated => "outdated",
+                    labproto::AgentStatus::TooOld => "too old",
+                    labproto::AgentStatus::Unspecified => "-",
+                };
                 println!(
-                    "{:<10} {:<8} {:<8} {:<14} {:<10} {:<10} {:<14} {}",
+                    "{:<10} {:<8} {:<8} {:<14} {:<10} {:<10} {:<14} {:<9} {}",
                     n.name,
                     n.room,
                     state,
@@ -272,6 +279,7 @@ async fn run() -> Result<()> {
                     f.root_subvol,
                     f.phase,
                     if f.system_image.is_empty() { "-" } else { &f.system_image },
+                    agent,
                     f.users.join(",")
                 );
             }

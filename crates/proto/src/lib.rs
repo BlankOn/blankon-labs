@@ -56,6 +56,7 @@ impl Job {
                 let how = if i.parent.is_empty() { "whole system".to_string() } else { format!("changes since {}", i.parent) };
                 format!("install {} ({how})", i.image)
             }
+            Some(job::Kind::UpdateAgent(_)) => "update the agent".into(),
             None => "unknown job".into(),
         }
     }

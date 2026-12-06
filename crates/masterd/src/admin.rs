@@ -265,6 +265,7 @@ fn pin_info(p: Option<crate::app::Pin>) -> PinInfo {
 
 fn node_info(app: &App, n: Node) -> NodeInfo {
     NodeInfo {
+        agent: crate::agent_update::status(app, &n) as i32,
         online: app.is_online(&n.id),
         id: n.id,
         name: n.name,

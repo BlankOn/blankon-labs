@@ -29,6 +29,7 @@ pub fn job_title(job: Option<&Job>) -> String {
         Some(job::Kind::Reboot(_)) => "Reboot".into(),
         Some(job::Kind::Poweroff(_)) => "Power off".into(),
         Some(job::Kind::InstallImage(i)) => format!("Install {}", i.image),
+        Some(job::Kind::UpdateAgent(_)) => "Update the agent".into(),
         None => "Unknown job".into(),
     }
 }
@@ -40,6 +41,7 @@ pub fn job_activity(job: Option<&Job>, state: JobState) -> String {
         Some(job::Kind::Reboot(_)) => ("Rebooting…", "Reboot"),
         Some(job::Kind::Poweroff(_)) => ("Powering off…", "Power off"),
         Some(job::Kind::InstallImage(_)) => ("Receiving the new system…", "Install"),
+        Some(job::Kind::UpdateAgent(_)) => ("Updating its agent…", "Agent update"),
         None => ("Working…", "Job"),
     };
     match state {
@@ -68,11 +70,13 @@ pub fn users(f: &Facts) -> String {
 
 pub fn node_subtitle(n: &NodeInfo) -> String {
     let f = n.facts.clone().unwrap_or_default();
-    if n.online {
-        users(&f)
-    } else {
-        format!("Offline · last seen {}", ago(n.last_seen))
+    let mut s = if n.online { users(&f) } else { format!("Offline · last seen {}", ago(n.last_seen)) };
+    match n.agent() {
+        labproto::AgentStatus::Updating => s += " · updating its agent",
+        labproto::AgentStatus::TooOld => s += " · agent too old to update itself: copy labagent to it once",
+        _ => {}
     }
+    s
 }
 
 /// Details for a node's tooltip.
@@ -89,7 +93,8 @@ pub fn node_details(n: &NodeInfo) -> String {
         let speed = if l.speed_mbps > 0 { format!(", {} Mb/s", l.speed_mbps) } else { String::new() };
         lines.push(format!("Network: {} {}{}", l.name, l.mac, speed));
     }
-    lines.push(format!("Agent: {}", f.agent_version));
+    let sum = if f.agent_sha256.is_empty() { "too old to update itself".to_string() } else { f.agent_sha256[..12.min(f.agent_sha256.len())].to_string() };
+    lines.push(format!("Agent: {} ({sum})", f.agent_version));
     lines.join("\n")
 }
 
