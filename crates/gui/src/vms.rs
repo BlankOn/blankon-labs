@@ -7,7 +7,7 @@ use crate::vnc::VncView;
 use adw::prelude::*;
 use gtk::{gio, glib};
 use labproto::vm_action_request::Action;
-use labproto::{CreateVmRequest, DeployInfo, VmInfo, VmState};
+use labproto::{CreateVmRequest, DeployInfo, VersionInfo, VersionState, VmInfo, VmState};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -96,13 +96,18 @@ fn item(label: &str, action: &str, target: &str) -> gio::MenuItem {
 
 /// What the page shows depends on this; it is rebuilt only when it changes
 /// (so an open menu survives unrelated updates).
-pub fn shape(vms: &[VmInfo], deploys: &[DeployInfo]) -> String {
+pub fn shape(vms: &[VmInfo], deploys: &[DeployInfo], versions: &[VersionInfo]) -> String {
     vms.iter()
         .map(|v| {
             let snaps: Vec<&str> = v.snapshots.iter().map(|s| s.id.as_str()).collect();
             let d = crate::deploy::latest(deploys, &v.name).map(|d| format!("{}:{}", d.id, crate::deploy::is_active(&d)));
+            // Saving progress is updated in place; the rest rebuilds.
+            let vs: Vec<String> = crate::deploy::shown_versions(versions, &v.name)
+                .iter()
+                .map(|x| format!("{}:{}:{}:{}:{}:{}", x.version, x.state, x.available, x.computers_have, x.computers_running, x.rooms_running.join("+")))
+                .collect();
             format!(
-                "{}|{}|{}|{}|{}|{}|{}|{:?}",
+                "{}|{}|{}|{}|{}|{}|{}|{:?}|{}",
                 v.name,
                 v.state,
                 v.iso,
@@ -110,7 +115,8 @@ pub fn shape(vms: &[VmInfo], deploys: &[DeployInfo]) -> String {
                 v.disk_gb,
                 snaps.join(","),
                 v.busy,
-                d
+                d,
+                vs.join(",")
             )
         })
         .collect::<Vec<_>>()
@@ -124,8 +130,28 @@ struct DeployRow {
     bar: gtk::ProgressBar,
 }
 
+/// Rows of versions being saved, updated in place.
+struct VersionRow {
+    vm: String,
+    version: u32,
+    row: adw::ActionRow,
+    bar: gtk::ProgressBar,
+}
+
 thread_local! {
     static DEPLOY_ROWS: RefCell<Vec<DeployRow>> = const { RefCell::new(Vec::new()) };
+    static VERSION_ROWS: RefCell<Vec<VersionRow>> = const { RefCell::new(Vec::new()) };
+}
+
+pub fn update_versions(versions: &[VersionInfo]) {
+    VERSION_ROWS.with(|rows| {
+        for r in rows.borrow().iter() {
+            if let Some(v) = versions.iter().find(|v| v.vm == r.vm && v.version == r.version) {
+                r.row.set_subtitle(&crate::deploy::version_subtitle(v));
+                r.bar.set_fraction(f64::from(v.percent.min(100)) / 100.0);
+            }
+        }
+    });
 }
 
 pub fn update_deploys(deploys: &[DeployInfo]) {
@@ -141,8 +167,9 @@ pub fn update_deploys(deploys: &[DeployInfo]) {
     });
 }
 
-pub fn render(container: &gtk::Box, vms: &[VmInfo], deploys: &[DeployInfo]) {
+pub fn render(container: &gtk::Box, vms: &[VmInfo], deploys: &[DeployInfo], versions: &[VersionInfo]) {
     DEPLOY_ROWS.with(|r| r.borrow_mut().clear());
+    VERSION_ROWS.with(|r| r.borrow_mut().clear());
     while let Some(c) = container.first_child() {
         container.remove(&c);
     }
@@ -168,11 +195,11 @@ pub fn render(container: &gtk::Box, vms: &[VmInfo], deploys: &[DeployInfo]) {
         return;
     }
     for v in vms {
-        container.append(&vm_group(v, crate::deploy::latest(deploys, &v.name)));
+        container.append(&vm_group(v, crate::deploy::latest(deploys, &v.name), crate::deploy::shown_versions(versions, &v.name)));
     }
 }
 
-fn vm_group(v: &VmInfo, deploy: Option<DeployInfo>) -> adw::PreferencesGroup {
+fn vm_group(v: &VmInfo, deploy: Option<DeployInfo>, versions: Vec<VersionInfo>) -> adw::PreferencesGroup {
     let name = v.name.as_str();
     let mut desc = specs(v);
     if !v.busy.is_empty() {
@@ -181,13 +208,23 @@ fn vm_group(v: &VmInfo, deploy: Option<DeployInfo>) -> adw::PreferencesGroup {
     let group = adw::PreferencesGroup::builder().title(name).description(desc).build();
 
     let suffix = gtk::Box::builder().spacing(6).valign(gtk::Align::Center).build();
+    let saving = versions.iter().any(|x| x.state() == VersionState::Saving);
+    suffix.append(
+        &gtk::Button::builder()
+            .label("Save Version…")
+            .tooltip_text("Save this VM as its next version, ready to deploy to rooms")
+            .action_name("win.vm-save")
+            .action_target(&name.to_variant())
+            .sensitive(v.busy.is_empty() && !saving)
+            .build(),
+    );
     suffix.append(
         &gtk::Button::builder()
             .label("Deploy…")
-            .tooltip_text("Save this VM as a new version and install it on a room’s computers")
+            .tooltip_text("Install a saved version on a room’s computers")
             .action_name("win.vm-deploy")
             .action_target(&name.to_variant())
-            .sensitive(v.busy.is_empty())
+            .sensitive(versions.iter().any(|x| x.state() == VersionState::Ready))
             .build(),
     );
     match v.state() {
@@ -256,6 +293,45 @@ fn vm_group(v: &VmInfo, deploy: Option<DeployInfo>) -> adw::PreferencesGroup {
         row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
         group.add(&row);
         DEPLOY_ROWS.with(|r| r.borrow_mut().push(DeployRow { id: d.id, row, bar }));
+    }
+
+    for x in &versions {
+        let mut title = format!("Version {}", x.version);
+        if !x.note.is_empty() {
+            title += &format!(" · {}", x.note);
+        }
+        let row = adw::ActionRow::builder()
+            .title(title)
+            .subtitle(crate::deploy::version_subtitle(x))
+            .subtitle_lines(2)
+            .use_markup(false)
+            .build();
+        let icon = match x.state() {
+            VersionState::Failed => "dialog-warning-symbolic",
+            _ => "package-x-generic-symbolic",
+        };
+        row.add_prefix(&gtk::Image::from_icon_name(icon));
+        match x.state() {
+            VersionState::Saving => {
+                let bar = gtk::ProgressBar::builder().valign(gtk::Align::Center).width_request(90).build();
+                bar.set_fraction(f64::from(x.percent.min(100)) / 100.0);
+                row.add_suffix(&bar);
+                VERSION_ROWS.with(|r| {
+                    r.borrow_mut().push(VersionRow { vm: x.vm.clone(), version: x.version, row: row.clone(), bar })
+                });
+            }
+            VersionState::Ready => row.add_suffix(
+                &gtk::Button::builder()
+                    .label("Deploy…")
+                    .valign(gtk::Align::Center)
+                    .css_classes(["flat"])
+                    .action_name("win.vm-deploy")
+                    .action_target(&format!("{name}@{}", x.version).to_variant())
+                    .build(),
+            ),
+            _ => {}
+        }
+        group.add(&row);
     }
 
     if !v.iso.is_empty() {

@@ -26,6 +26,7 @@ pub struct Data {
     pub vms: Vec<VmInfo>,
     /// Newest first.
     pub deploys: Vec<labproto::DeployInfo>,
+    pub versions: Vec<labproto::VersionInfo>,
 }
 
 impl Data {
@@ -415,15 +416,16 @@ impl Ui {
 
     pub async fn reload(&self) -> Result<()> {
         let c = self.client()?;
-        let (nodes, pin, jobs, vms, deploys) = run(async move {
+        let (nodes, pin, jobs, vms, deploys, versions) = run(async move {
             // A master without VM support (or an older one) still works.
             let vms = c.vms().await.unwrap_or_default();
             let deploys = c.deploys().await.unwrap_or_default();
-            Ok((c.nodes().await?, c.pin().await?, c.jobs().await?, vms, deploys))
+            let versions = c.versions().await.unwrap_or_default();
+            Ok((c.nodes().await?, c.pin().await?, c.jobs().await?, vms, deploys, versions))
         })
         .await?;
         debug(format!("reloaded: {} nodes, {} jobs, {} VMs, pin {}", nodes.len(), jobs.len(), vms.len(), pin.is_some()));
-        self.state.borrow_mut().data = Data { nodes, pin, jobs, vms, deploys };
+        self.state.borrow_mut().data = Data { nodes, pin, jobs, vms, deploys, versions };
         self.render();
         Ok(())
     }
@@ -585,15 +587,16 @@ impl Ui {
     fn render_vms(&self) {
         let shape = {
             let st = self.state.borrow();
-            crate::vms::shape(&st.data.vms, &st.data.deploys)
+            crate::vms::shape(&st.data.vms, &st.data.deploys, &st.data.versions)
         };
         if self.state.borrow().vm_shape.as_ref() != Some(&shape) {
             let st = self.state.borrow();
-            crate::vms::render(&self.vms, &st.data.vms, &st.data.deploys);
+            crate::vms::render(&self.vms, &st.data.vms, &st.data.deploys, &st.data.versions);
             drop(st);
             self.state.borrow_mut().vm_shape = Some(shape);
         }
         crate::vms::update_deploys(&self.state.borrow().data.deploys);
+        crate::vms::update_versions(&self.state.borrow().data.versions);
     }
 
     // ----------------------------------------------------------- jobs page

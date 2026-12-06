@@ -225,14 +225,24 @@ service Admin {
   // client message names the VM.
   rpc VmDisplay(stream DisplayData) returns (stream DisplayData);
 
-  // Deploying a VM to rooms: save its disk as the next image version
-  // (the VM must be off), then send it to every computer in the rooms and
-  // switch them to it. Returns at once; progress comes with KIND_DEPLOYS.
+  // Saving a VM as the next image version (the VM must be off): checked,
+  // sealed and kept on the master, ready to deploy. Returns at once;
+  // progress comes with KIND_VERSIONS.
+  rpc SaveVersion(SaveVersionRequest) returns (VersionInfo);
+  // Saved versions of every VM, newest first per VM.
+  rpc ListVersions(Empty) returns (VersionList);
+  // Deploying a saved version to rooms: every computer there switches to
+  // it. Computers that already have it only switch; those with the
+  // previous version get the changes; the rest the whole system. Returns at
+  // once; progress comes with KIND_DEPLOYS.
   rpc Deploy(DeployRequest) returns (DeployInfo);
   rpc ListDeploys(Empty) returns (DeployList);
-  // Whether a VM can be deployed (its disk has a usable btrfs system).
+  // Whether a VM can be saved as a version (its disk has a usable btrfs
+  // system).
   rpc CheckDeploy(VmName) returns (DeployCheck);
-  // Back to the image a room ran before its last deploy (resets and reboots).
+  // Back to the version a room ran before its last deploy: deploys that
+  // version (restarting now). Returns the jobs for the computers' own
+  // baseline; for a version, the deploy's jobs come with KIND_DEPLOYS.
   rpc GoBack(GoBackRequest) returns (JobList);
 
   // Teachers using the app from another computer (e.g. Windows): each gets
@@ -275,11 +285,45 @@ message DeployRequest {
   repeated string rooms = 2;
   bool reboot_now = 3;  // false: computers switch at their next restart
   bool test_first = 4;  // one computer first; the rest once it is back
+  uint32 version = 5;   // 0: the newest saved version
 }
+
+message SaveVersionRequest {
+  string vm = 1;
+  string note = 2;  // what changed, for people (optional)
+}
+
+enum VersionState {
+  VERSION_STATE_UNSPECIFIED = 0;
+  VERSION_STATE_SAVING = 1;
+  VERSION_STATE_READY = 2;
+  VERSION_STATE_FAILED = 3;
+}
+
+message VersionInfo {
+  string vm = 1;
+  uint32 version = 2;
+  string image = 3;  // "<vm>-v<version>"
+  VersionState state = 4;
+  string message = 5;  // progress while saving; why, when failed
+  uint32 percent = 6;
+  string note = 7;
+  int64 created_at = 8;
+  uint64 full_bytes = 9;   // the whole system, as sent
+  uint64 delta_bytes = 10; // changes since the version before; 0: none
+  string os = 11;
+  // The master still has it to send. When not, only computers that
+  // already have it can switch to it.
+  bool available = 12;
+  uint32 computers_have = 13;     // computers that have it
+  uint32 computers_running = 14;  // computers running it now
+  repeated string rooms_running = 15;  // rooms where some computer runs it
+}
+message VersionList { repeated VersionInfo versions = 1; }
 
 enum DeployState {
   DEPLOY_STATE_UNSPECIFIED = 0;
-  DEPLOY_STATE_SAVING = 1;   // capturing the VM's disk
+  DEPLOY_STATE_SAVING = 1;   // capturing the VM's disk (deploys before SaveVersion)
   DEPLOY_STATE_TESTING = 2;  // on the test computer
   DEPLOY_STATE_SENDING = 3;
   DEPLOY_STATE_DONE = 4;     // every computer has it (or failed: see jobs)
@@ -302,6 +346,7 @@ message DeployInfo {
   bool reboot_now = 13;
   uint32 percent = 14;
   bool test_first = 15;
+  uint32 already_had = 16;  // computers that had it and only switched
 }
 message DeployList { repeated DeployInfo deploys = 1; }  // newest first
 
@@ -449,6 +494,7 @@ message Event {
     KIND_JOBS = 3;
     KIND_VMS = 4;
     KIND_DEPLOYS = 5;
+    KIND_VERSIONS = 6;
   }
   Kind kind = 1;
 }

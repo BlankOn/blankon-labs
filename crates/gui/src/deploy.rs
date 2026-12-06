@@ -1,18 +1,22 @@
-//! Deploying a VM to rooms: the Deploy dialog, its progress, and going back.
+//! Saving a VM as a version, deploying a saved version to rooms, its
+//! progress, and going back.
 //!
-//! One button does it all: shut the VM down if needed, check its disk, then
-//! the master saves it as the next version and sends it to the rooms.
+//! Save Version shuts the VM down if needed, checks its disk, and the master
+//! saves it. Deploy sends a saved version: computers that already have it
+//! only switch, those with the version before get the changes, the rest the
+//! whole system.
 
 use crate::rt::run;
 use crate::ui::Ui;
 use adw::prelude::*;
 use gtk::{gio, glib};
 use labproto::vm_action_request::Action;
-use labproto::{DeployInfo, DeployRequest, DeployState, JobState, VmState};
+use labproto::{DeployInfo, DeployRequest, DeployState, JobState, NodeInfo, VersionInfo, VersionState, VmState};
 use std::rc::Rc;
 use std::time::Duration;
 
 pub fn install(ui: &Rc<Ui>) {
+    with_name(ui, "vm-save", save_dialog);
     with_name(ui, "vm-deploy", deploy_dialog);
     with_name(ui, "deploy-show", |ui, id| {
         if let Ok(id) = id.parse() {
@@ -31,6 +35,95 @@ fn with_name(ui: &Rc<Ui>, name: &str, f: fn(Rc<Ui>, String)) {
         }
     });
     ui.window.add_action(&a);
+}
+
+/// The versions shown on a VM's page: the ones the master keeps or that
+/// computers run, one being saved, and the newest failure if it is newer
+/// than every saved one.
+pub fn shown_versions(versions: &[VersionInfo], vm: &str) -> Vec<VersionInfo> {
+    let mine: Vec<&VersionInfo> = versions.iter().filter(|v| v.vm == vm).collect();
+    let newest_ok = mine.iter().filter(|v| v.state() == VersionState::Ready).map(|v| v.version).max().unwrap_or(0);
+    mine.into_iter()
+        .filter(|v| match v.state() {
+            VersionState::Saving => true,
+            VersionState::Ready => v.available || v.computers_have > 0,
+            _ => v.version > newest_ok && v.message != "Its VM was deleted.",
+        })
+        .take(6)
+        .cloned()
+        .collect()
+}
+
+/// "6 Dec, 14:20 · 338 MB · runs in Lab 1 · 12 computers have it".
+pub fn version_subtitle(v: &VersionInfo) -> String {
+    match v.state() {
+        VersionState::Saving => {
+            if v.message.is_empty() {
+                format!("Saving… {}%", v.percent)
+            } else {
+                format!("{} · {}%", v.message, v.percent)
+            }
+        }
+        VersionState::Failed => format!("Couldn’t save: {}", v.message),
+        _ => {
+            let mut parts = vec![when(v.created_at), mb(v.full_bytes)];
+            if !v.rooms_running.is_empty() {
+                parts.push(format!("runs in {}", v.rooms_running.join(", ")));
+            }
+            if v.computers_have > 0 {
+                parts.push(format!("{} computer{} have it", v.computers_have, if v.computers_have == 1 { "" } else { "s" }));
+            }
+            if !v.available {
+                parts.push("no longer kept on the master".into());
+            }
+            parts.join(" · ")
+        }
+    }
+}
+
+fn when(t: i64) -> String {
+    glib::DateTime::from_unix_local(t)
+        .and_then(|t| t.format("%e %b, %H:%M"))
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+}
+
+fn mb(b: u64) -> String {
+    if b >= 10_000_000_000 {
+        format!("{:.0} GB", b as f64 / 1e9)
+    } else if b >= 1_000_000_000 {
+        format!("{:.1} GB", b as f64 / 1e9)
+    } else {
+        format!("{} MB", b.div_ceil(1_000_000))
+    }
+}
+
+/// How the computers in the chosen rooms get a version.
+#[derive(Debug, Default, PartialEq)]
+struct Routes {
+    has: usize,
+    changes: usize,
+    whole: usize,
+}
+
+/// `prev`: the image the version's changes are relative to, if any.
+fn routes(nodes: &[&NodeInfo], image: &str, prev: Option<&str>) -> Routes {
+    let mut r = Routes::default();
+    for n in nodes {
+        let images = n.facts.as_ref().map(|f| f.images.as_slice()).unwrap_or_default();
+        if images.iter().any(|i| i == image) {
+            r.has += 1;
+        } else if prev.is_some_and(|p| images.iter().any(|i| i == p)) {
+            r.changes += 1;
+        } else {
+            r.whole += 1;
+        }
+    }
+    r
+}
+
+fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
 }
 
 pub fn state_title(d: &DeployInfo) -> String {
@@ -81,198 +174,139 @@ fn label(text: &str, classes: &[&str]) -> gtk::Label {
     gtk::Label::builder().label(text).wrap(true).xalign(0.0).css_classes(classes.to_vec()).build()
 }
 
-fn deploy_dialog(ui: Rc<Ui>, vm: String) {
-    let Some(info) = ui.data(|d| d.vms.iter().find(|v| v.name == vm).cloned()) else { return };
-    if !info.busy.is_empty() {
-        ui.toast(format!("{vm} is busy: {}", info.busy));
-        return;
-    }
-    if let Some(d) = ui.data(|d| latest(&d.deploys, &vm)).filter(is_active) {
-        progress_dialog(ui, d.id);
-        return;
-    }
-    let rooms = ui.data(|d| d.rooms());
-    if rooms.is_empty() {
-        ui.toast("Add computers first: there is no room to deploy to");
-        return;
-    }
-    let running = !matches!(info.state(), VmState::Off | VmState::Unspecified);
+/// A problem box: heading and full text, hidden until something fails.
+struct ProblemBox {
+    widget: gtk::Box,
+    title: gtk::Label,
+    text: gtk::Label,
+}
 
-    let page = vbox(18);
-    page.append(&label(
-        &format!(
-            "Saves {vm} as a new version and installs it on every computer in the rooms you choose. \
-             Programs and settings come from {vm}; files in home folders stay. Computers that are off get \
-             it when they start."
-        ),
-        &[],
-    ));
-
-    let room_group = adw::PreferencesGroup::builder().title("Rooms").build();
-    let last = ui.last_room();
-    let mut checks: Vec<(String, gtk::CheckButton)> = Vec::new();
-    for r in &rooms {
-        let (total, online) = ui.data(|d| {
-            let n = d.room(r);
-            (n.len(), n.iter().filter(|n| n.online).count())
-        });
-        let check = gtk::CheckButton::builder().valign(gtk::Align::Center).active(rooms.len() == 1 || *r == last).build();
-        let row = adw::ActionRow::builder()
-            .title(r)
-            .subtitle(format!(
-                "{total} computer{} · {online} online",
-                if total == 1 { "" } else { "s" }
-            ))
-            .activatable_widget(&check)
-            .use_markup(false)
+impl ProblemBox {
+    fn new() -> ProblemBox {
+        let title = gtk::Label::builder().xalign(0.0).css_classes(["heading"]).build();
+        let text = gtk::Label::builder()
+            .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .xalign(0.0)
+            .selectable(true)
             .build();
-        row.add_prefix(&check);
-        room_group.add(&row);
-        checks.push((r.clone(), check));
-    }
-    page.append(&room_group);
-
-    let when_group = adw::PreferencesGroup::builder().title("Switching").build();
-    let when = adw::ComboRow::builder()
-        .title("Computers switch")
-        .model(&gtk::StringList::new(&["At their next restart", "Now (they restart)"]))
-        .selected(1)
-        .build();
-    let warn_now = label("Students lose unsaved work when their computer restarts.", &["dim-label", "caption"]);
-    when.connect_selected_notify({
-        let w = warn_now.clone();
-        move |c| w.set_visible(c.selected() == 1)
-    });
-    let test_first = adw::SwitchRow::builder()
-        .title("Try on one computer first")
-        .subtitle("It restarts with the new version; the others get it once it is back")
-        .build();
-    when_group.add(&when);
-    when_group.add(&test_first);
-    page.append(&when_group);
-    page.append(&warn_now);
-    if running {
-        page.append(&label(&format!("{vm} is running. It shuts down first."), &["warning"]));
+        let widget = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(6)
+            .css_classes(["card", "deploy-problem"])
+            .visible(false)
+            .build();
+        let head = gtk::Box::builder().spacing(8).build();
+        head.append(&gtk::Image::builder().icon_name("dialog-warning-symbolic").css_classes(["error"]).build());
+        head.append(&title);
+        widget.append(&head);
+        widget.append(&text);
+        ProblemBox { widget, title, text }
     }
 
-    // Why the last try failed, in full.
-    let problem_title = gtk::Label::builder().xalign(0.0).css_classes(["heading"]).build();
-    let problem_text = gtk::Label::builder()
-        .wrap(true)
-        .wrap_mode(gtk::pango::WrapMode::WordChar)
-        .xalign(0.0)
-        .selectable(true)
-        .build();
-    let problem = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(6)
-        .css_classes(["card", "deploy-problem"])
-        .visible(false)
-        .build();
-    let problem_icon = gtk::Box::builder().spacing(8).build();
-    problem_icon.append(&gtk::Image::builder().icon_name("dialog-warning-symbolic").css_classes(["error"]).build());
-    problem_icon.append(&problem_title);
-    problem.append(&problem_icon);
-    problem.append(&problem_text);
-    page.append(&problem);
+    fn show(&self, vm: &str, e: &anyhow::Error) {
+        let (title, text) = explain(vm, e);
+        self.title.set_label(&title);
+        self.text.set_label(&text);
+        self.widget.set_visible(true);
+    }
+}
 
-    let go = gtk::Button::builder()
-        .label("_Deploy")
-        .use_underline(true)
-        .halign(gtk::Align::Center)
-        .css_classes(["pill", "suggested-action"])
-        .build();
-    page.append(&go);
+/// A dialog with a form page and a busy page (spinner and text).
+struct Paged {
+    dialog: adw::Dialog,
+    pages: gtk::Stack,
+    busy_text: gtk::Label,
+}
 
-    // While preparing (shutting down, checking).
+fn paged(title: &str, form: &gtk::Box) -> Paged {
     let busy = vbox(18);
     busy.set_valign(gtk::Align::Center);
     let spinner = adw::Spinner::builder().width_request(48).height_request(48).halign(gtk::Align::Center).build();
     let busy_text = gtk::Label::builder().wrap(true).justify(gtk::Justification::Center).build();
     busy.append(&spinner);
     busy.append(&busy_text);
-
     let pages = gtk::Stack::builder().transition_type(gtk::StackTransitionType::Crossfade).vhomogeneous(false).build();
-    pages.add_named(&page, Some("form"));
+    pages.add_named(form, Some("form"));
     pages.add_named(&busy, Some("busy"));
     let toolbar = adw::ToolbarView::new();
     toolbar.add_top_bar(&adw::HeaderBar::new());
     toolbar.set_content(Some(&pages));
-    let dialog = adw::Dialog::builder().title(format!("Deploy {vm}")).content_width(520).child(&toolbar).build();
+    let dialog = adw::Dialog::builder().title(title).content_width(520).child(&toolbar).build();
+    Paged { dialog, pages, busy_text }
+}
 
-    let set_ok = {
-        let go = go.clone();
-        let checks: Vec<gtk::CheckButton> = checks.iter().map(|(_, c)| c.clone()).collect();
-        move || go.set_sensitive(checks.iter().any(|c| c.is_active()))
-    };
-    set_ok();
-    for (_, c) in &checks {
-        let set_ok = set_ok.clone();
-        c.connect_toggled(move |_| set_ok());
+fn pill(text: &str) -> gtk::Button {
+    gtk::Button::builder()
+        .label(text)
+        .use_underline(true)
+        .halign(gtk::Align::Center)
+        .css_classes(["pill", "suggested-action"])
+        .build()
+}
+
+// ------------------------------------------------------------ Save Version
+
+fn save_dialog(ui: Rc<Ui>, vm: String) {
+    let Some(info) = ui.data(|d| d.vms.iter().find(|v| v.name == vm).cloned()) else { return };
+    if !info.busy.is_empty() {
+        ui.toast(format!("{vm} is busy: {}", info.busy));
+        return;
     }
+    let running = !matches!(info.state(), VmState::Off | VmState::Unspecified);
+    let next = ui.data(|d| d.versions.iter().filter(|v| v.vm == vm).map(|v| v.version).max().unwrap_or(0)) + 1;
 
-    let d2 = dialog.clone();
+    let page = vbox(18);
+    page.append(&label(
+        &format!(
+            "Saves {vm} as version {next}, ready to deploy to rooms. Programs and settings come from {vm}; \
+             files in its home folders and logs are left out. The master keeps the last three versions."
+        ),
+        &[],
+    ));
+    let group = adw::PreferencesGroup::new();
+    let note = adw::EntryRow::builder().title("What changed (optional)").build();
+    group.add(&note);
+    page.append(&group);
+    if running {
+        page.append(&label(&format!("{vm} is running. It shuts down first."), &["warning"]));
+    }
+    let problem = ProblemBox::new();
+    page.append(&problem.widget);
+    let go = pill("_Save Version");
+    page.append(&go);
+    let p = paged(&format!("Save {vm}"), &page);
+
+    let (dialog, pages, busy_text) = (p.dialog.clone(), p.pages.clone(), p.busy_text.clone());
     let ui0 = ui.clone();
     go.connect_clicked(move |_| {
-        let ui = &ui0;
-        let chosen: Vec<String> = checks.iter().filter(|(_, c)| c.is_active()).map(|(r, _)| r.clone()).collect();
-        let req = DeployRequest {
-            vm: vm.clone(),
-            rooms: chosen,
-            reboot_now: when.selected() == 1,
-            test_first: test_first.is_active(),
-        };
         pages.set_visible_child_name("busy");
-        problem.set_visible(false);
-        let (ui, vm, pages, busy_text, dialog) = (ui.clone(), vm.clone(), pages.clone(), busy_text.clone(), d2.clone());
-        let (problem, problem_title, problem_text) = (problem.clone(), problem_title.clone(), problem_text.clone());
+        problem.widget.set_visible(false);
+        let (ui, vm, pages, busy_text, dialog) = (ui0.clone(), vm.clone(), pages.clone(), busy_text.clone(), dialog.clone());
+        let note = note.text().to_string();
+        let problem = ProblemBox { widget: problem.widget.clone(), title: problem.title.clone(), text: problem.text.clone() };
         glib::spawn_future_local(async move {
-            match prepare_and_deploy(&ui, &vm, req, &busy_text).await {
-                Ok(d) => {
+            match prepare_and_save(&ui, &vm, &note, &busy_text).await {
+                Ok(v) => {
                     dialog.close();
+                    ui.toast(format!("Saving {vm} as version {}", v.version));
                     let _ = ui.reload().await;
-                    progress_dialog(ui, d.id);
                 }
                 Err(e) => {
                     pages.set_visible_child_name("form");
-                    let (title, text) = explain(&vm, &e);
-                    problem_title.set_label(&title);
-                    problem_text.set_label(&text);
-                    problem.set_visible(true);
+                    problem.show(&vm, &e);
                 }
             }
         });
     });
-    dialog.present(Some(&ui.window));
+    p.dialog.present(Some(&ui.window));
 }
 
-/// A heading and a full explanation for a failed deploy.
-fn explain(vm: &str, e: &anyhow::Error) -> (String, String) {
-    let msg = format!("{e:#}");
-    // gRPC errors read "message (Code)"; people need only the message.
-    let msg = match msg.rfind(" (") {
-        Some(i) if msg.ends_with(')') && !msg[i + 2..msg.len() - 1].contains(' ') => msg[..i].to_string(),
-        _ => msg,
-    };
-    let title = if msg.contains("is older than this program") {
-        "The master needs updating".to_string()
-    } else if msg.contains("btrfs") || msg.contains("/boot") {
-        "This VM can’t be deployed as it is".to_string()
-    } else if msg.contains("shut down") {
-        format!("{vm} is still running")
-    } else if msg.contains("There are no computers") {
-        "No computers to deploy to".to_string()
-    } else {
-        "Couldn’t deploy".to_string()
-    };
-    (title, msg)
-}
-
-async fn prepare_and_deploy(ui: &Rc<Ui>, vm: &str, req: DeployRequest, status: &gtk::Label) -> anyhow::Result<DeployInfo> {
+async fn prepare_and_save(ui: &Rc<Ui>, vm: &str, note: &str, status: &gtk::Label) -> anyhow::Result<VersionInfo> {
     let c = ui.client()?;
-    // An older master can't deploy: find out before shutting anything down.
+    // An older master can't save versions: find out before shutting anything down.
     let c0 = c.clone();
-    run(async move { c0.deploys().await }).await?;
+    run(async move { c0.versions().await }).await?;
     let state = |c: labclient::Client, vm: String| async move {
         let vms = c.vms().await?;
         Ok::<_, anyhow::Error>(vms.into_iter().find(|v| v.name == vm).map(|v| v.state()).unwrap_or(VmState::Off))
@@ -291,7 +325,7 @@ async fn prepare_and_deploy(ui: &Rc<Ui>, vm: &str, req: DeployRequest, status: &
         }
         if !off {
             anyhow::bail!(
-                "{vm} didn’t shut down by itself. Shut it down from its screen (or force it off), then deploy again."
+                "{vm} didn’t shut down by itself. Shut it down from its screen (or force it off), then save again."
             );
         }
     }
@@ -302,10 +336,232 @@ async fn prepare_and_deploy(ui: &Rc<Ui>, vm: &str, req: DeployRequest, status: &
         anyhow::bail!("{}", check.problem);
     }
     status.set_label(&format!("Starting to save {vm}…"));
-    if let Some(r) = req.rooms.first() {
-        ui.set_last_room(r);
+    let (n, note) = (vm.to_string(), note.to_string());
+    run(async move { c.save_version(&n, &note).await }).await
+}
+
+// ------------------------------------------------------------------ Deploy
+
+/// `target`: "<vm>" (newest version) or "<vm>@<version>".
+fn deploy_dialog(ui: Rc<Ui>, target: String) {
+    let (vm, want) = match target.split_once('@') {
+        Some((vm, v)) => (vm.to_string(), v.parse::<u32>().unwrap_or(0)),
+        None => (target.clone(), 0),
+    };
+    if let Some(d) = ui.data(|d| latest(&d.deploys, &vm)).filter(is_active) {
+        progress_dialog(ui, d.id);
+        return;
     }
-    run(async move { c.deploy(req).await }).await
+    let versions: Vec<VersionInfo> = ui.data(|d| {
+        d.versions.iter().filter(|v| v.vm == vm && v.state() == VersionState::Ready).cloned().collect()
+    });
+    if versions.is_empty() {
+        ui.toast(format!("Save a version of {vm} first"));
+        save_dialog(ui, vm);
+        return;
+    }
+    let rooms = ui.data(|d| d.rooms());
+    if rooms.is_empty() {
+        ui.toast("Add computers first: there is no room to deploy to");
+        return;
+    }
+
+    let page = vbox(18);
+    page.append(&label(
+        &format!(
+            "Installs a saved version of {vm} on every computer in the rooms you choose. Files in home folders \
+             stay. Computers that are off get it when they start."
+        ),
+        &[],
+    ));
+
+    let version_group = adw::PreferencesGroup::new();
+    let names: Vec<String> = versions
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            let mut s = format!("Version {}", v.version);
+            if !v.note.is_empty() {
+                s += &format!(" · {}", v.note);
+            }
+            if i == 0 {
+                s += " (newest)";
+            }
+            s
+        })
+        .collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let version_row = adw::ComboRow::builder()
+        .title("Version")
+        .model(&gtk::StringList::new(&names))
+        .selected(versions.iter().position(|v| v.version == want).unwrap_or(0) as u32)
+        .build();
+    version_group.add(&version_row);
+    page.append(&version_group);
+
+    let room_group = adw::PreferencesGroup::builder().title("Rooms").build();
+    let last = ui.last_room();
+    let mut checks: Vec<(String, gtk::CheckButton)> = Vec::new();
+    for r in &rooms {
+        let (total, online) = ui.data(|d| {
+            let n = d.room(r);
+            (n.len(), n.iter().filter(|n| n.online).count())
+        });
+        let check = gtk::CheckButton::builder().valign(gtk::Align::Center).active(rooms.len() == 1 || *r == last).build();
+        let row = adw::ActionRow::builder()
+            .title(r)
+            .subtitle(format!("{} · {online} online", plural(total, "computer", "computers")))
+            .activatable_widget(&check)
+            .use_markup(false)
+            .build();
+        row.add_prefix(&check);
+        room_group.add(&row);
+        checks.push((r.clone(), check));
+    }
+    page.append(&room_group);
+    // What each computer gets, for the chosen version and rooms.
+    let plan = label("", &["dim-label"]);
+    page.append(&plan);
+
+    let when_group = adw::PreferencesGroup::builder().title("Switching").build();
+    let when_row = adw::ComboRow::builder()
+        .title("Computers switch")
+        .model(&gtk::StringList::new(&["At their next restart", "Now (they restart)"]))
+        .selected(1)
+        .build();
+    let warn_now = label("Students lose unsaved work when their computer restarts.", &["dim-label", "caption"]);
+    when_row.connect_selected_notify({
+        let w = warn_now.clone();
+        move |c| w.set_visible(c.selected() == 1)
+    });
+    let test_first = adw::SwitchRow::builder()
+        .title("Try on one computer first")
+        .subtitle("It restarts with the new version; the others get it once it is back")
+        .build();
+    when_group.add(&when_row);
+    when_group.add(&test_first);
+    page.append(&when_group);
+    page.append(&warn_now);
+
+    let problem = ProblemBox::new();
+    page.append(&problem.widget);
+    let go = pill("_Deploy");
+    page.append(&go);
+    let p = paged(&format!("Deploy {vm}"), &page);
+
+    let update = {
+        let (go, plan, ui) = (go.clone(), plan.clone(), ui.clone());
+        let checks: Vec<(String, gtk::CheckButton)> = checks.clone();
+        let (versions, version_row) = (versions.clone(), version_row.clone());
+        move || {
+            let chosen: Vec<&String> = checks.iter().filter(|(_, c)| c.is_active()).map(|(r, _)| r).collect();
+            let Some(v) = versions.get(version_row.selected() as usize) else { return };
+            // The changes are relative to the version saved just before it.
+            let prev = versions.iter().filter(|x| x.version < v.version).map(|x| x.image.clone()).next();
+            let prev = prev.filter(|_| v.delta_bytes > 0);
+            let r = ui.data(|d| {
+                let nodes: Vec<&NodeInfo> = d.nodes.iter().filter(|n| chosen.iter().any(|c| **c == n.room)).collect();
+                routes(&nodes, &v.image, prev.as_deref())
+            });
+            let mut parts = Vec::new();
+            if r.has > 0 {
+                parts.push(format!("{} already {} it and only {}", plural(r.has, "computer", "computers"), if r.has == 1 { "has" } else { "have" }, if r.has == 1 { "switches" } else { "switch" }));
+            }
+            if r.changes > 0 {
+                parts.push(format!("{} {} the changes ({})", plural(r.changes, "computer", "computers"), if r.changes == 1 { "gets" } else { "get" }, mb(v.delta_bytes)));
+            }
+            if r.whole > 0 {
+                parts.push(format!("{} {} the whole system ({})", plural(r.whole, "computer", "computers"), if r.whole == 1 { "gets" } else { "get" }, mb(v.full_bytes)));
+            }
+            let blocked = !v.available && r.changes + r.whole > 0;
+            if blocked {
+                plan.set_css_classes(&["error"]);
+                plan.set_label(&format!(
+                    "The master no longer keeps version {}, and {} don’t have it. Choose a newer version.",
+                    v.version,
+                    plural(r.changes + r.whole, "computer", "computers")
+                ));
+            } else {
+                plan.set_css_classes(&["dim-label"]);
+                plan.set_label(&parts.join(" · "));
+            }
+            plan.set_visible(!chosen.is_empty());
+            go.set_sensitive(!chosen.is_empty() && !blocked);
+        }
+    };
+    update();
+    for (_, c) in &checks {
+        let update = update.clone();
+        c.connect_toggled(move |_| update());
+    }
+    version_row.connect_selected_notify({
+        let update = update.clone();
+        move |_| update()
+    });
+
+    let (dialog, pages, busy_text) = (p.dialog.clone(), p.pages.clone(), p.busy_text.clone());
+    let ui0 = ui.clone();
+    go.connect_clicked(move |_| {
+        let Some(v) = versions.get(version_row.selected() as usize) else { return };
+        let chosen: Vec<String> = checks.iter().filter(|(_, c)| c.is_active()).map(|(r, _)| r.clone()).collect();
+        if let Some(r) = chosen.first() {
+            ui0.set_last_room(r);
+        }
+        let req = DeployRequest {
+            vm: vm.clone(),
+            version: v.version,
+            rooms: chosen,
+            reboot_now: when_row.selected() == 1,
+            test_first: test_first.is_active(),
+        };
+        pages.set_visible_child_name("busy");
+        busy_text.set_label("Starting…");
+        problem.widget.set_visible(false);
+        let (ui, vm, pages, dialog) = (ui0.clone(), vm.clone(), pages.clone(), dialog.clone());
+        let problem = ProblemBox { widget: problem.widget.clone(), title: problem.title.clone(), text: problem.text.clone() };
+        glib::spawn_future_local(async move {
+            let r = match ui.client() {
+                Ok(c) => run(async move { c.deploy(req).await }).await,
+                Err(e) => Err(e),
+            };
+            match r {
+                Ok(d) => {
+                    dialog.close();
+                    let _ = ui.reload().await;
+                    progress_dialog(ui, d.id);
+                }
+                Err(e) => {
+                    pages.set_visible_child_name("form");
+                    problem.show(&vm, &e);
+                }
+            }
+        });
+    });
+    p.dialog.present(Some(&ui.window));
+}
+
+/// A heading and a full explanation for a failed deploy.
+fn explain(vm: &str, e: &anyhow::Error) -> (String, String) {
+    let msg = format!("{e:#}");
+    // gRPC errors read "message (Code)"; people need only the message.
+    let msg = match msg.rfind(" (") {
+        Some(i) if msg.ends_with(')') && !msg[i + 2..msg.len() - 1].contains(' ') => msg[..i].to_string(),
+        _ => msg,
+    };
+    let title = if msg.contains("is older than this program") {
+        "The master needs updating".to_string()
+    } else if msg.contains("btrfs") || msg.contains("/boot") {
+        "This VM can’t be deployed as it is".to_string()
+    } else if msg.contains("shut down") {
+        format!("{vm} is still running")
+    } else if msg.contains("There are no computers") {
+        "No computers to deploy to".to_string()
+    } else if msg.contains("no longer keeps") {
+        "This version can’t be sent any more".to_string()
+    } else {
+        "Something went wrong".to_string()
+    };
+    (title, msg)
 }
 
 /// Progress of one deploy, live.
@@ -408,11 +664,62 @@ fn go_back(ui: Rc<Ui>, room: String) {
             let r3 = r.clone();
             match run(async move { c.go_back(&r3).await }).await {
                 Ok(jobs) => {
-                    ui.toast(format!("{r}: going back on {} computers", jobs.len()));
                     let _ = ui.reload().await;
+                    if jobs.is_empty() {
+                        // A saved version: it goes as a deploy.
+                        if let Some(d) = ui.data(|x| x.deploys.first().cloned()) {
+                            progress_dialog(ui.clone(), d.id);
+                        }
+                    } else {
+                        ui.toast(format!("{r}: going back on {} computers", jobs.len()));
+                    }
                 }
                 Err(e) => ui.error("Couldn’t go back", &e),
             }
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use labproto::Facts;
+
+    fn node(images: &[&str]) -> NodeInfo {
+        NodeInfo {
+            facts: Some(Facts { images: images.iter().map(|s| s.to_string()).collect(), ..Default::default() }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn counts_routes() {
+        let (a, b, c) = (node(&["vm-v2", "vm-v3"]), node(&["vm-v2"]), node(&[]));
+        let nodes = vec![&a, &b, &c];
+        assert_eq!(routes(&nodes, "vm-v3", Some("vm-v2")), Routes { has: 1, changes: 1, whole: 1 });
+        assert_eq!(routes(&nodes, "vm-v3", None), Routes { has: 1, changes: 0, whole: 2 });
+    }
+
+    #[test]
+    fn picks_versions_to_show() {
+        let v = |version, state: VersionState, available, have| VersionInfo {
+            vm: "vm".into(),
+            version,
+            state: state as i32,
+            available,
+            computers_have: have,
+            ..Default::default()
+        };
+        let all = vec![
+            v(5, VersionState::Failed, false, 0),
+            v(4, VersionState::Ready, true, 0),
+            v(3, VersionState::Failed, false, 0),
+            v(2, VersionState::Ready, false, 3),
+            v(1, VersionState::Ready, false, 0),
+        ];
+        let shown: Vec<u32> = shown_versions(&all, "vm").iter().map(|v| v.version).collect();
+        assert_eq!(shown, vec![5, 4, 2]);
+        assert_eq!(mb(338_000_000), "338 MB");
+        assert_eq!(mb(3_400_000_000), "3.4 GB");
+    }
 }

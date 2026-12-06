@@ -59,6 +59,8 @@ pub struct Captured {
     pub full: Stream,
     /// (parent image, stream relative to it).
     pub delta: Option<(String, Stream)>,
+    /// PRETTY_NAME of the system.
+    pub os: String,
 }
 
 /// Whether a VM disk can be captured. Mounts it read-only (without log
@@ -141,17 +143,22 @@ pub fn capture(
         }
     };
 
-    // Old versions in the VM's disk, and old stream files.
-    for k in prune(&existing, version, parent_version(&existing, version)) {
-        let _ = delete_subvolume(&labimages.join(image_name(vm, k)));
+    // Old versions in the VM's disk, and the stream files of versions it no
+    // longer has (the master keeps the files of every version still there,
+    // so any of them can be deployed without the VM).
+    let pruned = prune(&existing, version, parent_version(&existing, version));
+    for k in &pruned {
+        let _ = delete_subvolume(&labimages.join(image_name(vm, *k)));
     }
-    remove_old_streams(out_dir, vm, version);
+    let remaining: Vec<u32> = existing.iter().copied().filter(|k| !pruned.contains(k)).collect();
+    remove_old_streams(out_dir, vm, &remaining);
     progress("Saved", 100);
     Ok(Captured {
         image,
         version,
         full,
         delta,
+        os: sys.os.clone(),
     })
 }
 
@@ -600,8 +607,9 @@ fn prune(existing: &[u32], version: u32, parent: Option<u32>) -> Vec<u32> {
     others.into_iter().skip(room).collect()
 }
 
-/// Stream files in `out_dir` of other versions of `vm` (and our leftovers).
-fn old_stream_files(names: &[String], vm: &str, version: u32) -> Vec<String> {
+/// Stream files in `out_dir` of versions of `vm` not in `keep` (and our
+/// unfinished leftovers).
+fn old_stream_files(names: &[String], vm: &str, keep: &[u32]) -> Vec<String> {
     names
         .iter()
         .filter(|n| {
@@ -613,7 +621,7 @@ fn old_stream_files(names: &[String], vm: &str, version: u32) -> Vec<String> {
             let (img, rest) = n.split_at(dot);
             let ours = rest == ".full" || rest.starts_with(".from-");
             match version_of(vm, img) {
-                Some(k) if ours => k != version || part,
+                Some(k) if ours => !keep.contains(&k) || part,
                 _ => false,
             }
         })
@@ -621,7 +629,7 @@ fn old_stream_files(names: &[String], vm: &str, version: u32) -> Vec<String> {
         .collect()
 }
 
-fn remove_old_streams(out_dir: &Path, vm: &str, version: u32) {
+fn remove_old_streams(out_dir: &Path, vm: &str, keep: &[u32]) {
     let names: Vec<String> = std::fs::read_dir(out_dir)
         .map(|rd| {
             rd.flatten()
@@ -629,7 +637,7 @@ fn remove_old_streams(out_dir: &Path, vm: &str, version: u32) {
                 .collect()
         })
         .unwrap_or_default();
-    for n in old_stream_files(&names, vm, version) {
+    for n in old_stream_files(&names, vm, keep) {
         let _ = std::fs::remove_file(out_dir.join(n));
     }
 }
@@ -1071,12 +1079,14 @@ mod tests {
         .iter()
         .map(|s| s.to_string())
         .collect();
-        let mut got = old_stream_files(&names, "lab", 2);
+        let mut got = old_stream_files(&names, "lab", &[2]);
         got.sort();
         assert_eq!(
             got,
             vec![".lab-v2.full.part", "lab-v1.from-lab-v0", "lab-v1.full"]
         );
+        // Versions still in the VM's disk keep their files.
+        assert_eq!(old_stream_files(&names, "lab", &[1, 2]), vec![".lab-v2.full.part"]);
     }
 
     #[test]

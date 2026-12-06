@@ -141,6 +141,21 @@ fn connection_file(app: &App, teacher: &str, cert_pem: &str, key_pem: &str) -> S
     .unwrap_or_default()
 }
 
+/// A deleted VM's versions can't be sent any more: delete their stream files.
+fn retire_versions(app: &App, vm: &str) {
+    let images = match app.db().retire_versions(vm) {
+        Ok(i) => i,
+        Err(e) => return log(format!("retiring versions of {vm}: {e:#}")),
+    };
+    for image in images {
+        for s in app.db().streams_of(&image).unwrap_or_default() {
+            let _ = std::fs::remove_file(&s.path);
+        }
+    }
+    let _ = app.db().prune_streams();
+    app.emit(labproto::event::Kind::Versions);
+}
+
 fn internal(e: anyhow::Error) -> Status {
     Status::internal(format!("{e:#}"))
 }
@@ -284,6 +299,7 @@ fn deploy_info(d: crate::db::DeployRow) -> labproto::DeployInfo {
         reboot_now: d.reboot_now,
         percent: d.percent,
         test_first: d.test_first,
+        already_had: d.already_had,
     }
 }
 
@@ -430,7 +446,13 @@ impl Admin for AdminService {
         let r = req.into_inner();
         let d = crate::deploy::start(
             &self.app,
-            crate::deploy::Request { vm: r.vm, rooms: r.rooms, reboot_now: r.reboot_now, test_first: r.test_first },
+            crate::deploy::Request {
+                vm: r.vm,
+                version: r.version,
+                rooms: r.rooms,
+                reboot_now: r.reboot_now,
+                test_first: r.test_first,
+            },
         )
         .map_err(|e| Status::failed_precondition(format!("{e:#}")))?;
         Ok(Response::new(deploy_info(d)))
@@ -461,10 +483,37 @@ impl Admin for AdminService {
         }))
     }
 
+    async fn save_version(&self, req: Request<labproto::SaveVersionRequest>) -> Res<labproto::VersionInfo> {
+        let r = req.into_inner();
+        let v = crate::version::start(&self.app, &r.vm, &r.note).map_err(|e| Status::failed_precondition(format!("{e:#}")))?;
+        let nodes = self.app.db().nodes().map_err(internal)?;
+        Ok(Response::new(crate::version::info(&self.app, v, &nodes)))
+    }
+
+    async fn list_versions(&self, _req: Request<Empty>) -> Res<labproto::VersionList> {
+        let (rows, nodes) = {
+            let db = self.app.db();
+            (db.versions().map_err(internal)?, db.nodes().map_err(internal)?)
+        };
+        let versions = rows.into_iter().map(|v| crate::version::info(&self.app, v, &nodes)).collect();
+        Ok(Response::new(labproto::VersionList { versions }))
+    }
+
     async fn go_back(&self, req: Request<labproto::GoBackRequest>) -> Res<JobList> {
         let room = req.into_inner().room;
         let app = &self.app;
         let image = crate::deploy::previous_image(app, &room).map_err(|e| Status::failed_precondition(format!("{e:#}")))?;
+        // A saved version: deploy it (computers that still have it only
+        // switch). The computers' own baseline: reset to it.
+        if let Some((vm, version)) = crate::deploy::version_of_image(app, &image).map_err(internal)? {
+            let d = crate::deploy::start(
+                app,
+                crate::deploy::Request { vm, version, rooms: vec![room.clone()], reboot_now: true, test_first: false },
+            )
+            .map_err(|e| Status::failed_precondition(format!("{e:#}")))?;
+            log(format!("{room}: going back to {image} (deploy {})", d.id));
+            return Ok(Response::new(JobList { jobs: Vec::new() }));
+        }
         let job = labproto::Job::reset_system(&image);
         let nodes: Vec<Node> = app
             .db()
@@ -586,6 +635,9 @@ impl Admin for AdminService {
             Action::Unspecified => return Err(Status::invalid_argument("no action")),
         }
         .map_err(vm_err)?;
+        if r.action() == Action::Delete {
+            retire_versions(&self.app, &r.name);
+        }
         log(format!("VM {}: {:?}", r.name, r.action()));
         Ok(Response::new(Empty {}))
     }

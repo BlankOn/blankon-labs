@@ -1,22 +1,23 @@
-//! Deploying a VM to rooms (docs/vm-golden-image.md).
+//! Deploying a saved version of a VM to rooms (docs/vm-golden-image.md).
+//! Saving the version is separate (version.rs, SaveVersion).
 //!
-//! 1. Save: the VM's disk (VM off, held) becomes the next image version
-//!    `<vm>-v<n>`, written as encrypted stream files (capture.rs): the whole
-//!    system, and the changes since the previous version when there is one.
+//! 1. Plan: per computer, from the images it reports (Facts.images):
+//!    - it has the version: it only switches (nothing is sent);
+//!    - it has the version before: it gets the changes;
+//!    - otherwise: the whole system.
 //! 2. Optionally try it on one computer first: it installs, restarts, and
-//!    must come back running the new image.
-//! 3. Send: one InstallImage job per computer. Computers that already have
-//!    the previous version get only the changes. Online computers on the
-//!    same network get the stream by one multicast session (udpcast) per
-//!    stream; the rest, and anyone the session misses, fetch it by unicast
-//!    (Node.FetchImage). Offline computers get their job when they connect.
+//!    must come back running the version.
+//! 3. Send: one InstallImage job per computer. Online computers on the same
+//!    network that need the same stream get it by one multicast session
+//!    (udpcast); the rest, and anyone the session misses, fetch it by
+//!    unicast (Node.FetchImage). Offline computers get their job when they
+//!    connect.
 //!
 //! A deploy's progress is worked out from its jobs when it is read.
 
 use crate::app::{log, App};
-use crate::capture;
-use crate::db::{DeployRow, DeployState, JobRow, Node, StreamRow};
-use anyhow::{anyhow, bail, Context, Result};
+use crate::db::{DeployRow, DeployState, JobRow, Node, StreamRow, VersionState};
+use anyhow::{bail, Context, Result};
 use labproto::{event, install_image, job, InstallImage, Job, JobState, Multicast};
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -37,6 +38,8 @@ pub fn images_dir(app: &App) -> PathBuf {
 /// What `Deploy` was asked for, checked.
 pub struct Request {
     pub vm: String,
+    /// 0: the newest saved version.
+    pub version: u32,
     pub rooms: Vec<String>,
     pub reboot_now: bool,
     pub test_first: bool,
@@ -52,30 +55,64 @@ fn nodes_in(app: &App, rooms: &[String]) -> Result<Vec<Node>> {
         .collect())
 }
 
-/// Starts a deploy: holds the VM and records it, then saves and sends in
-/// the background. Errors are for people.
+/// Starts a deploy of a saved version: checks that every computer can get
+/// it, records it, and sends in the background. Errors are for people.
 pub fn start(app: &Arc<App>, req: Request) -> Result<DeployRow> {
     let rooms: Vec<String> = req.rooms.iter().map(|r| r.trim().to_string()).filter(|r| !r.is_empty()).collect();
     if rooms.is_empty() {
         bail!("Choose at least one room.");
     }
-    if nodes_in(app, &rooms)?.is_empty() {
+    let targets = nodes_in(app, &rooms)?;
+    if targets.is_empty() {
         bail!("There are no computers in {}.", rooms.join(", "));
     }
-    let hold = app.vms.hold(&req.vm, "Saving a version to deploy")?;
-    let (id, version, image) = {
+    let version = {
         let db = app.db();
-        let version = db.next_version(&req.vm)?;
-        let image = format!("{}-v{version}", req.vm);
-        let id = db.add_deploy(&req.vm, version, &image, &rooms, req.reboot_now, req.test_first)?;
-        (id, version, image)
+        if req.version == 0 {
+            db.newest_version(&req.vm)?.with_context(|| {
+                format!("{} has no saved version yet. Save a version first (Save Version on its page).", req.vm)
+            })?
+        } else {
+            let v = db
+                .version(&req.vm, req.version)?
+                .with_context(|| format!("{} has no version {}.", req.vm, req.version))?;
+            match v.state {
+                VersionState::Ready => v,
+                VersionState::Saving => bail!("{} is still being saved.", v.image),
+                VersionState::Failed => bail!("{} wasn't saved: {}", v.image, v.message),
+            }
+        }
     };
-    log(format!("deploy {id}: saving {} as {image} for {}", req.vm, rooms.join(", ")));
+    let streams = app.db().streams_of(&version.image)?;
+    let plan = Plan::new(&req.vm, &version.image, streams);
+    let missing: Vec<&str> = targets.iter().filter(|n| plan.route(n) == Route::Missing).map(|n| n.name.as_str()).collect();
+    if !missing.is_empty() {
+        bail!(
+            "The master no longer keeps {} to send (it keeps the last versions saved in the VM), and {} \
+             {} have it. Deploy a newer version.",
+            version.image,
+            list_names(&missing),
+            if missing.len() == 1 { "doesn't" } else { "don't" }
+        );
+    }
+    let already = targets.iter().filter(|n| plan.route(n) == Route::Has).count() as u32;
+    let id = {
+        let db = app.db();
+        let id = db.add_deploy(&req.vm, version.version, &version.image, &rooms, req.reboot_now, req.test_first)?;
+        db.set_deploy_sizes(id, version.full_bytes, version.delta_bytes)?;
+        db.set_deploy_already_had(id, already)?;
+        id
+    };
+    log(format!(
+        "deploy {id}: {} to {} ({} computers, {already} already have it)",
+        version.image,
+        rooms.join(", "),
+        targets.len()
+    ));
     app.emit(event::Kind::Deploys);
     let app2 = app.clone();
-    let vm = req.vm.clone();
     tokio::spawn(async move {
-        if let Err(e) = run(&app2, id, hold, &vm, version, &rooms, req.reboot_now, req.test_first).await {
+        if let Err(e) = run(&app2, id, plan, &rooms, req.reboot_now, req.test_first).await {
             let msg = format!("{e:#}");
             log(format!("deploy {id} failed: {msg}"));
             let _ = app2.db().set_deploy_state(id, DeployState::Failed, &msg, 0);
@@ -85,62 +122,21 @@ pub fn start(app: &Arc<App>, req: Request) -> Result<DeployRow> {
     app.db().deploy(id)?.context("deploy vanished")
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run(
-    app: &Arc<App>,
-    id: i64,
-    hold: crate::vm::VmHold,
-    vm: &str,
-    version: u32,
-    rooms: &[String],
-    reboot_now: bool,
-    test_first: bool,
-) -> Result<()> {
-    // 1. Save.
-    let out_dir = images_dir(app);
-    std::fs::create_dir_all(&out_dir)?;
-    let captured = {
-        let (app, vm) = (app.clone(), vm.to_string());
-        tokio::task::spawn_blocking(move || {
-            let disk = hold.disk();
-            let mut last = Instant::now() - Duration::from_secs(10);
-            let mut progress = |text: &str, pct: u32| {
-                if last.elapsed() >= Duration::from_millis(700) {
-                    last = Instant::now();
-                    let _ = app.db().set_deploy_state(id, DeployState::Saving, text, pct);
-                    app.emit(event::Kind::Deploys);
-                }
-            };
-            let r = capture::capture(&disk, &vm, version, &out_dir, &mut progress);
-            drop(hold);
-            r
-        })
-        .await
-        .map_err(|e| anyhow!("saving crashed: {e}"))??
-    };
-    let full = stream_row(&captured.image, "", &captured.full);
-    let delta = captured.delta.as_ref().map(|(parent, s)| stream_row(&captured.image, parent, s));
-    {
-        let db = app.db();
-        db.add_stream(&full)?;
-        if let Some(d) = &delta {
-            db.add_stream(d)?;
-        }
-        db.set_deploy_sizes(id, full.size, delta.as_ref().map_or(0, |d| d.size))?;
-        db.prune_streams()?;
+fn list_names(names: &[&str]) -> String {
+    match names {
+        [] => String::new(),
+        [a] => a.to_string(),
+        _ if names.len() <= 4 => format!("{} and {}", names[..names.len() - 1].join(", "), names[names.len() - 1]),
+        _ => format!("{} and {} more", names[..3].join(", "), names.len() - 3),
     }
-    log(format!(
-        "deploy {id}: saved {} ({} MB whole{})",
-        captured.image,
-        full.size >> 20,
-        delta.as_ref().map(|d| format!(", {} MB changes since {}", d.size >> 20, d.parent)).unwrap_or_default()
-    ));
-    let plan = Plan { image: captured.image.clone(), vm: vm.to_string(), full, delta };
+}
 
+async fn run(app: &Arc<App>, id: i64, plan: Plan, rooms: &[String], reboot_now: bool, test_first: bool) -> Result<()> {
+    // Computers on the list now (one may have been removed meanwhile).
     let mut targets = nodes_in(app, rooms)?;
     cancel_older_installs(app, &targets, id)?;
 
-    // 2. One computer first.
+    // 1. One computer first.
     if test_first && targets.len() > 1 {
         let pick = targets.iter().position(|n| app.is_online(&n.id)).unwrap_or(0);
         let test = targets.remove(pick);
@@ -154,15 +150,16 @@ async fn run(
         log(format!("deploy {id}: {} runs {}", test.name, plan.image));
     }
 
-    // 3. Everyone else.
+    // 2. Everyone else.
     app.db().set_deploy_state(id, DeployState::Sending, "Sending", 0)?;
     let switch = if reboot_now { install_image::Switch::Now } else { install_image::Switch::NextBoot };
     let mut sessions: BTreeMap<(String, SocketAddr), Vec<Node>> = BTreeMap::new();
     let mut solo = Vec::new();
     for n in targets {
-        match app.local_addr(&n.id).filter(|a| !a.ip().is_loopback()) {
-            Some(addr) => sessions.entry((plan.stream_for(&n).id.clone(), addr)).or_default().push(n),
-            None => solo.push(n),
+        let addr = app.local_addr(&n.id).filter(|a| !a.ip().is_loopback());
+        match (plan.stream_for(&n), addr) {
+            (Some(s), Some(addr)) => sessions.entry((s.id.clone(), addr)).or_default().push(n),
+            _ => solo.push(n),
         }
     }
     let mut job_ids = Vec::new();
@@ -191,7 +188,7 @@ async fn run(
     Ok(())
 }
 
-fn stream_row(image: &str, parent: &str, s: &capture::Stream) -> StreamRow {
+pub fn stream_row(image: &str, parent: &str, s: &crate::capture::Stream) -> StreamRow {
     StreamRow {
         id: s.id.clone(),
         image: image.to_string(),
@@ -204,33 +201,72 @@ fn stream_row(image: &str, parent: &str, s: &capture::Stream) -> StreamRow {
     }
 }
 
+/// How a computer gets the version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Route {
+    /// It has it: it only switches.
+    Has,
+    /// The changes since a version it has.
+    Changes,
+    Whole,
+    /// It needs the version but the master no longer has a stream for it.
+    Missing,
+}
+
 struct Plan {
     image: String,
     vm: String,
-    full: StreamRow,
-    delta: Option<StreamRow>,
+    full: Option<StreamRow>,
+    /// Changes since earlier versions (each from one parent).
+    deltas: Vec<StreamRow>,
 }
 
 impl Plan {
-    /// The changes if the node has the previous version, else the whole system.
-    fn stream_for(&self, n: &Node) -> &StreamRow {
-        match &self.delta {
-            Some(d) if n.facts.images.contains(&d.parent) => d,
-            _ => &self.full,
+    fn new(vm: &str, image: &str, streams: Vec<StreamRow>) -> Plan {
+        let (full, deltas): (Vec<_>, Vec<_>) = streams.into_iter().partition(|s| s.parent.is_empty());
+        Plan { image: image.to_string(), vm: vm.to_string(), full: full.into_iter().next(), deltas }
+    }
+
+    fn delta_for(&self, n: &Node) -> Option<&StreamRow> {
+        self.deltas.iter().find(|d| n.facts.images.contains(&d.parent))
+    }
+
+    fn route(&self, n: &Node) -> Route {
+        if n.facts.images.contains(&self.image) {
+            Route::Has
+        } else if self.delta_for(n).is_some() {
+            Route::Changes
+        } else if self.full.is_some() {
+            Route::Whole
+        } else {
+            Route::Missing
+        }
+    }
+
+    /// What the node has to receive; None when it already has the version.
+    fn stream_for(&self, n: &Node) -> Option<&StreamRow> {
+        match self.route(n) {
+            Route::Has | Route::Missing => None,
+            Route::Changes => self.delta_for(n),
+            Route::Whole => self.full.as_ref(),
         }
     }
 
     fn job(&self, n: &Node, switch: install_image::Switch, multicast: Option<Multicast>) -> Job {
-        let s = self.stream_for(n);
+        // A computer that has the version gets the whole stream anyway (when
+        // the master has it), without multicast: the agent doesn't receive
+        // what it has, and if its copy is gone after all it can still fetch.
+        let s = self.stream_for(n).or(self.full.as_ref());
+        let multicast = if self.stream_for(n).is_some() { multicast } else { None };
         Job {
             kind: Some(job::Kind::InstallImage(InstallImage {
                 image: self.image.clone(),
-                parent: s.parent.clone(),
-                stream: s.id.clone(),
-                size: s.size,
-                sha256: s.sha256.clone(),
-                key: s.key.clone(),
-                nonce: s.nonce.clone(),
+                parent: s.map(|s| s.parent.clone()).unwrap_or_default(),
+                stream: s.map(|s| s.id.clone()).unwrap_or_default(),
+                size: s.map_or(0, |s| s.size),
+                sha256: s.map(|s| s.sha256.clone()).unwrap_or_default(),
+                key: s.map(|s| s.key.clone()).unwrap_or_default(),
+                nonce: s.map(|s| s.nonce.clone()).unwrap_or_default(),
                 multicast,
                 switch: switch as i32,
                 prune_prefix: format!("{}-v", self.vm),
@@ -411,6 +447,9 @@ pub fn view(app: &App, mut d: DeployRow) -> Result<DeployRow> {
     let waiting = jobs.iter().filter(|j| j.state == JobState::Queued && !app.is_online(&j.node_id)).count();
     let busy = total - ok - failed.len() - waiting;
     let mut parts = vec![format!("{ok} of {total} computers have it")];
+    if d.already_had > 0 {
+        parts[0].push_str(&format!(" ({} only switched)", d.already_had));
+    }
     if busy > 0 {
         parts.push(format!("{busy} receiving"));
     }
@@ -437,6 +476,11 @@ pub fn view(app: &App, mut d: DeployRow) -> Result<DeployRow> {
     Ok(d)
 }
 
+/// The VM and version an image name was deployed as, if it was.
+pub fn version_of_image(app: &App, image: &str) -> Result<Option<(String, u32)>> {
+    Ok(app.db().recent_deploys(500)?.into_iter().find(|d| d.image == image).map(|d| (d.vm, d.version)))
+}
+
 /// The image a room ran before its latest deploy (or the computers' own
 /// baseline).
 pub fn previous_image(app: &App, room: &str) -> Result<String> {
@@ -452,4 +496,68 @@ pub fn previous_image(app: &App, room: &str) -> Result<String> {
         .find(|d| d.image != latest.image)
         .map(|d| d.image)
         .unwrap_or_else(|| "local-baseline".to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use labproto::Facts;
+
+    fn node(name: &str, images: &[&str]) -> Node {
+        Node {
+            id: name.into(),
+            name: name.into(),
+            room: "Lab 1".into(),
+            facts: Facts { images: images.iter().map(|s| s.to_string()).collect(), ..Default::default() },
+            ..Default::default()
+        }
+    }
+
+    fn stream(image: &str, parent: &str) -> StreamRow {
+        let id = if parent.is_empty() { format!("{image}.full") } else { format!("{image}.from-{parent}") };
+        StreamRow {
+            id,
+            image: image.into(),
+            parent: parent.into(),
+            path: "/x".into(),
+            size: 10,
+            sha256: vec![1; 32],
+            key: vec![2; 32],
+            nonce: vec![3; 12],
+        }
+    }
+
+    #[test]
+    fn routes_per_computer() {
+        let plan = Plan::new("vm", "vm-v3", vec![stream("vm-v3", "vm-v2"), stream("vm-v3", "")]);
+        let has = node("a", &["vm-v1", "vm-v3"]);
+        let prev = node("b", &["vm-v2"]);
+        let none = node("c", &["vm-v1"]);
+        assert_eq!(plan.route(&has), Route::Has);
+        assert_eq!(plan.route(&prev), Route::Changes);
+        assert_eq!(plan.route(&none), Route::Whole);
+        assert!(plan.stream_for(&has).is_none());
+        assert_eq!(plan.stream_for(&prev).unwrap().id, "vm-v3.from-vm-v2");
+
+        // Has it: no multicast, but the whole stream as a fallback.
+        let m = Some(Multicast { sender: "10.0.0.1".into(), portbase: 9100 });
+        let Some(job::Kind::InstallImage(j)) = plan.job(&has, install_image::Switch::Now, m.clone()).kind else { panic!() };
+        assert_eq!((j.stream.as_str(), j.multicast.is_none()), ("vm-v3.full", true));
+        let Some(job::Kind::InstallImage(j)) = plan.job(&prev, install_image::Switch::Now, m).kind else { panic!() };
+        assert_eq!((j.parent.as_str(), j.multicast.is_some()), ("vm-v2", true));
+
+        // Streams gone: only computers that have it can switch.
+        let gone = Plan::new("vm", "vm-v3", vec![]);
+        assert_eq!(gone.route(&has), Route::Has);
+        assert_eq!(gone.route(&none), Route::Missing);
+        let Some(job::Kind::InstallImage(j)) = gone.job(&has, install_image::Switch::Now, None).kind else { panic!() };
+        assert!(j.stream.is_empty());
+    }
+
+    #[test]
+    fn lists_names() {
+        assert_eq!(list_names(&["a"]), "a");
+        assert_eq!(list_names(&["a", "b", "c"]), "a, b and c");
+        assert_eq!(list_names(&["a", "b", "c", "d", "e", "f"]), "a, b, c and 3 more");
+    }
 }

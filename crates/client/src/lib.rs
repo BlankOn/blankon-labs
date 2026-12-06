@@ -110,6 +110,17 @@ impl Client {
         Ok(self.inner.clone().deploy(req).await.map_err(status)?.into_inner())
     }
 
+    /// Starts saving the next version of a VM (it must be off).
+    pub async fn save_version(&self, vm: &str, note: &str) -> Result<labproto::VersionInfo> {
+        let req = labproto::SaveVersionRequest { vm: vm.into(), note: note.into() };
+        Ok(self.inner.clone().save_version(req).await.map_err(status)?.into_inner())
+    }
+
+    /// Every VM's versions, newest first per VM.
+    pub async fn versions(&self) -> Result<Vec<labproto::VersionInfo>> {
+        Ok(self.inner.clone().list_versions(labproto::Empty {}).await.map_err(status)?.into_inner().versions)
+    }
+
     /// Newest first.
     pub async fn deploys(&self) -> Result<Vec<labproto::DeployInfo>> {
         Ok(self.inner.clone().list_deploys(labproto::Empty {}).await.map_err(status)?.into_inner().deploys)

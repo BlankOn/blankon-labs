@@ -16,6 +16,7 @@ pub struct Db {
     conn: Connection,
 }
 
+#[derive(Default)]
 pub struct Node {
     pub id: String,
     pub name: String,
@@ -71,7 +72,72 @@ pub struct DeployRow {
     pub job_ids: Vec<i64>,
     pub created_at: i64,
     pub updated_at: i64,
+    pub already_had: u32,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VersionState {
+    Saving,
+    Ready,
+    Failed,
+}
+
+impl VersionState {
+    pub fn short(self) -> &'static str {
+        match self {
+            VersionState::Saving => "saving",
+            VersionState::Ready => "ready",
+            VersionState::Failed => "failed",
+        }
+    }
+    fn from_short(s: &str) -> VersionState {
+        match s {
+            "saving" => VersionState::Saving,
+            "ready" => VersionState::Ready,
+            _ => VersionState::Failed,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct VersionRow {
+    pub vm: String,
+    pub version: u32,
+    pub image: String,
+    pub state: VersionState,
+    pub message: String,
+    pub percent: u32,
+    pub note: String,
+    pub os: String,
+    pub full_bytes: u64,
+    pub delta_bytes: u64,
+    pub created_at: i64,
+    #[allow(dead_code)]
+    pub updated_at: i64,
+}
+
+impl VersionRow {
+    fn from_row(r: &rusqlite::Row) -> rusqlite::Result<VersionRow> {
+        let state: String = r.get(3)?;
+        Ok(VersionRow {
+            vm: r.get(0)?,
+            version: r.get(1)?,
+            image: r.get(2)?,
+            state: VersionState::from_short(&state),
+            message: r.get(4)?,
+            percent: r.get(5)?,
+            note: r.get(6)?,
+            os: r.get(7)?,
+            full_bytes: r.get(8)?,
+            delta_bytes: r.get(9)?,
+            created_at: r.get(10)?,
+            updated_at: r.get(11)?,
+        })
+    }
+}
+
+const VERSION_COLS: &str =
+    "vm, version, image, state, message, percent, note, os, full_bytes, delta_bytes, created_at, updated_at";
 
 #[derive(Debug, Clone)]
 pub struct StreamRow {
@@ -152,6 +218,25 @@ CREATE TABLE IF NOT EXISTS streams (
 ";
 
 /// Tables added after the first release (CREATE ... IF NOT EXISTS).
+const SCHEMA_VERSIONS: &str = "
+-- Saved versions of VMs (SaveVersion); their stream files are in streams.
+CREATE TABLE IF NOT EXISTS versions (
+    vm          TEXT NOT NULL,
+    version     INTEGER NOT NULL,
+    image       TEXT NOT NULL,
+    state       TEXT NOT NULL,          -- saving, ready, failed
+    message     TEXT NOT NULL DEFAULT '',
+    percent     INTEGER NOT NULL DEFAULT 0,
+    note        TEXT NOT NULL DEFAULT '',
+    os          TEXT NOT NULL DEFAULT '',
+    full_bytes  INTEGER NOT NULL DEFAULT 0,
+    delta_bytes INTEGER NOT NULL DEFAULT 0,
+    created_at  INTEGER NOT NULL,
+    updated_at  INTEGER NOT NULL,
+    PRIMARY KEY (vm, version)
+);
+";
+
 const SCHEMA_TEACHERS: &str = "
 CREATE TABLE IF NOT EXISTS teachers (
     name       TEXT PRIMARY KEY,
@@ -170,6 +255,22 @@ fn migrate(conn: &Connection) -> Result<()> {
         Ok(names.iter().any(|n| n == col))
     };
     conn.execute_batch(SCHEMA_TEACHERS)?;
+    if !has("deploys", "already_had")? {
+        conn.execute_batch("ALTER TABLE deploys ADD COLUMN already_had INTEGER NOT NULL DEFAULT 0")?;
+    }
+    let new_versions = conn
+        .query_row("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'versions'", [], |_| Ok(()))
+        .optional()?
+        .is_none();
+    conn.execute_batch(SCHEMA_VERSIONS)?;
+    if new_versions {
+        // Deploys used to save the version themselves.
+        conn.execute_batch(
+            "INSERT OR IGNORE INTO versions (vm, version, image, state, full_bytes, delta_bytes, created_at, updated_at)
+             SELECT vm, version, image, 'ready', full_bytes, delta_bytes, created_at, updated_at
+             FROM deploys WHERE state IN ('sending', 'done') OR full_bytes > 0",
+        )?;
+    }
     if !has("jobs", "percent")? {
         conn.execute_batch("ALTER TABLE jobs ADD COLUMN percent INTEGER NOT NULL DEFAULT 0")?;
     }
@@ -456,17 +557,104 @@ impl Db {
     // ----------------------------------------------------------- deploys
 
     /// The next version number for a VM's images.
+    /// Never reuses a number, even of a failed or deleted version.
     pub fn next_version(&self, vm: &str) -> Result<u32> {
-        let max: Option<u32> =
-            self.conn.query_row("SELECT MAX(version) FROM deploys WHERE vm = ?1", params![vm], |r| r.get(0))?;
+        let max: Option<u32> = self.conn.query_row(
+            "SELECT MAX(v) FROM (SELECT MAX(version) AS v FROM deploys WHERE vm = ?1
+                                 UNION ALL SELECT MAX(version) FROM versions WHERE vm = ?1)",
+            params![vm],
+            |r| r.get(0),
+        )?;
         Ok(max.unwrap_or(0) + 1)
+    }
+
+    // ---------------------------------------------------------- versions
+
+    pub fn add_version(&self, vm: &str, version: u32, image: &str, note: &str) -> Result<()> {
+        let t = now();
+        self.conn.execute(
+            "INSERT INTO versions (vm, version, image, state, message, note, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 'saving', 'Starting', ?4, ?5, ?5)",
+            params![vm, version, image, note, t],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_version_state(&self, vm: &str, version: u32, state: VersionState, message: &str, percent: u32) -> Result<()> {
+        self.conn.execute(
+            "UPDATE versions SET state = ?3, message = ?4, percent = ?5, updated_at = ?6 WHERE vm = ?1 AND version = ?2",
+            params![vm, version, state.short(), message, percent.min(100), now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_version_saved(&self, vm: &str, version: u32, os: &str, full: u64, delta: u64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE versions SET state = 'ready', message = '', percent = 100, os = ?3, full_bytes = ?4,
+                    delta_bytes = ?5, updated_at = ?6 WHERE vm = ?1 AND version = ?2",
+            params![vm, version, os, full, delta, now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn version(&self, vm: &str, version: u32) -> Result<Option<VersionRow>> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!("SELECT {VERSION_COLS} FROM versions WHERE vm = ?1 AND version = ?2"),
+                params![vm, version],
+                VersionRow::from_row,
+            )
+            .optional()?)
+    }
+
+    /// The newest saved (ready) version of `vm`.
+    pub fn newest_version(&self, vm: &str) -> Result<Option<VersionRow>> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT {VERSION_COLS} FROM versions WHERE vm = ?1 AND state = 'ready' ORDER BY version DESC LIMIT 1"
+                ),
+                params![vm],
+                VersionRow::from_row,
+            )
+            .optional()?)
+    }
+
+    /// All versions, by VM, newest first.
+    pub fn versions(&self) -> Result<Vec<VersionRow>> {
+        let mut st = self.conn.prepare(&format!("SELECT {VERSION_COLS} FROM versions ORDER BY vm, version DESC"))?;
+        let rows = st.query_map([], VersionRow::from_row)?.collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// When a VM is deleted its versions can't be sent any more. The rows
+    /// stay so a new VM of the same name never reuses a version number
+    /// (computers may still have the old images under those names).
+    pub fn retire_versions(&self, vm: &str) -> Result<Vec<String>> {
+        let images: Vec<String> = {
+            let mut st = self.conn.prepare("SELECT image FROM versions WHERE vm = ?1")?;
+            let rows = st.query_map(params![vm], |r| r.get(0))?;
+            rows.collect::<Result<_, _>>()?
+        };
+        self.conn.execute(
+            "UPDATE versions SET state = 'failed', message = 'Its VM was deleted.', updated_at = ?2 WHERE vm = ?1",
+            params![vm, now()],
+        )?;
+        Ok(images)
+    }
+
+    pub fn set_deploy_already_had(&self, id: i64, n: u32) -> Result<()> {
+        self.conn.execute("UPDATE deploys SET already_had = ?2 WHERE id = ?1", params![id, n])?;
+        Ok(())
     }
 
     pub fn add_deploy(&self, vm: &str, version: u32, image: &str, rooms: &[String], reboot_now: bool, test_first: bool) -> Result<i64> {
         let t = now();
         self.conn.execute(
-            "INSERT INTO deploys (vm, version, image, rooms, state, reboot_now, test_first, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, 'saving', ?5, ?6, ?7, ?7)",
+            "INSERT INTO deploys (vm, version, image, rooms, state, message, reboot_now, test_first, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 'sending', 'Preparing', ?5, ?6, ?7, ?7)",
             params![vm, version, image, rooms.join("\n"), reboot_now, test_first, t],
         )?;
         Ok(self.conn.last_insert_rowid())
@@ -497,7 +685,7 @@ impl Db {
     fn deploys_where(&self, clause: &str, args: &[&dyn rusqlite::ToSql]) -> Result<Vec<DeployRow>> {
         let sql = format!(
             "SELECT id, vm, version, image, rooms, state, message, percent, reboot_now, test_first,
-                    full_bytes, delta_bytes, job_ids, created_at, updated_at FROM deploys WHERE {clause}"
+                    full_bytes, delta_bytes, job_ids, created_at, updated_at, already_had FROM deploys WHERE {clause}"
         );
         let mut st = self.conn.prepare(&sql)?;
         let rows = st.query_map(args, |r| {
@@ -520,6 +708,7 @@ impl Db {
                 job_ids: jobs.split(',').filter_map(|j| j.parse().ok()).collect(),
                 created_at: r.get(13)?,
                 updated_at: r.get(14)?,
+                already_had: r.get(15)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -538,6 +727,11 @@ impl Db {
         self.conn.execute(
             "UPDATE deploys SET state = 'failed', message = 'The master stopped while saving the version.'
              WHERE state IN ('saving', 'testing')",
+            [],
+        )?;
+        self.conn.execute(
+            "UPDATE versions SET state = 'failed', message = 'The master stopped while saving this version.'
+             WHERE state = 'saving'",
             [],
         )?;
         Ok(())
@@ -578,6 +772,20 @@ impl Db {
 
     /// Forgets streams whose files are gone (capture keeps only the newest
     /// version's files per VM).
+    /// The stream files of `image`: the whole system first, then changes.
+    pub fn streams_of(&self, image: &str) -> Result<Vec<StreamRow>> {
+        let ids: Vec<String> = {
+            let mut st = self.conn.prepare("SELECT id FROM streams WHERE image = ?1 ORDER BY parent")?;
+            let rows = st.query_map(params![image], |r| r.get(0))?;
+            rows.collect::<Result<_, _>>()?
+        };
+        let mut out = Vec::new();
+        for id in ids {
+            out.extend(self.stream(&id)?);
+        }
+        Ok(out)
+    }
+
     pub fn prune_streams(&self) -> Result<()> {
         let ids: Vec<(String, String)> = {
             let mut st = self.conn.prepare("SELECT id, path FROM streams")?;
@@ -638,8 +846,48 @@ mod tests {
         };
         db.add_stream(&s).unwrap();
         assert_eq!(db.stream("image-1-v1.full").unwrap().unwrap().nonce, vec![3; 12]);
+        assert_eq!(db.streams_of("image-1-v1").unwrap().len(), 1);
         db.prune_streams().unwrap();
         assert!(db.stream("image-1-v1.full").unwrap().is_none());
+        db.set_deploy_already_had(id, 7).unwrap();
+        assert_eq!(db.deploy(id).unwrap().unwrap().already_had, 7);
+    }
+
+    #[test]
+    fn versions() {
+        let db = Db::memory();
+        db.add_version("image-1", 1, "image-1-v1", "first").unwrap();
+        assert_eq!(db.next_version("image-1").unwrap(), 2);
+        assert!(db.newest_version("image-1").unwrap().is_none(), "still saving");
+        db.set_version_saved("image-1", 1, "Debian", 100, 0).unwrap();
+        db.add_version("image-1", 2, "image-1-v2", "").unwrap();
+        db.set_version_state("image-1", 2, VersionState::Failed, "disk full", 40).unwrap();
+        let newest = db.newest_version("image-1").unwrap().unwrap();
+        assert_eq!((newest.version, newest.os.as_str(), newest.note.as_str()), (1, "Debian", "first"));
+        assert_eq!(db.next_version("image-1").unwrap(), 3, "failed numbers aren't reused");
+        let all = db.versions().unwrap();
+        assert_eq!(all.iter().map(|v| v.version).collect::<Vec<_>>(), vec![2, 1]);
+        db.add_version("image-1", 3, "image-1-v3", "").unwrap();
+        db.fail_unfinished_saves().unwrap();
+        assert_eq!(db.version("image-1", 3).unwrap().unwrap().state, VersionState::Failed);
+        assert_eq!(db.retire_versions("image-1").unwrap().len(), 3);
+        assert!(db.newest_version("image-1").unwrap().is_none());
+        assert_eq!(db.next_version("image-1").unwrap(), 4, "a new VM of that name doesn't reuse numbers");
+    }
+
+    #[test]
+    fn old_deploys_become_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db");
+        {
+            let db = Db::open(&path).unwrap();
+            let id = db.add_deploy("image-1", 1, "image-1-v1", &["Lab 1".into()], true, false).unwrap();
+            db.set_deploy_sizes(id, 1000, 0).unwrap();
+            db.conn.execute_batch("DROP TABLE versions").unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        let v = db.newest_version("image-1").unwrap().unwrap();
+        assert_eq!((v.image.as_str(), v.full_bytes), ("image-1-v1", 1000));
     }
 
     #[test]

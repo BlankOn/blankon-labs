@@ -14,6 +14,7 @@ mod deploy;
 mod db;
 mod node;
 mod pki;
+mod version;
 mod vm;
 
 use anyhow::{Context, Result};

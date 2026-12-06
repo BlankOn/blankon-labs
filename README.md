@@ -98,8 +98,10 @@ labctl vm start|shutdown|off|delete image-1
 labctl vm snapshot image-1 "before installing the IDE"
 labctl vm restore image-1 <snapshot id>
 
-labctl check-deploy image-1            # can this VM be deployed?
-labctl deploy image-1 --room "Lab 1" [--now] [--test-first] [--wait]
+labctl check-deploy image-1            # can this VM be saved as a version?
+labctl save image-1 --note "added GIMP" --wait   # VM must be off
+labctl versions                        # saved versions, who has and runs them
+labctl deploy image-1 --room "Lab 1" [--version 2] [--now] [--test-first] [--wait]
 labctl deploys                         # deploys and their progress
 labctl go-back --room "Lab 1"          # back to the version the room ran before
 
@@ -110,14 +112,21 @@ labctl teacher remove budi             # their connection file stops working
 
 ### Deploying a VM to rooms
 
-Prepare the system in a VM (install software, settings), then **Deploy…** on
-the VM page: choose rooms, and whether computers switch now (they restart;
-students lose unsaved work) or at their next restart. The master shuts the
-VM down, saves its disk as the next version (`<vm>-v1`, `-v2`, …), and sends
-it to every computer in the rooms: by multicast when several computers share
-a network (`udpcast` on the master and in the image), otherwise one by one
-from the master. Computers that already have the previous version only get
-the changes. Computers that are off get it when they come back.
+Prepare the system in a VM (install software, settings), then **Save
+Version…** on the VM page: the master shuts the VM down and saves its disk as
+the next version (`<vm>-v1`, `-v2`, …). The master keeps the versions the VM's
+disk keeps (the last three), each about the size of the compressed system.
+
+**Deploy…** sends a saved version (the newest, or one you pick) to rooms; choose
+whether computers switch now (they restart; students lose unsaved work) or at
+their next restart. Per computer, the master sends only what it lacks:
+
+- it already has the version (e.g. going back): nothing is sent, it switches;
+- it has the version saved before: only the changes;
+- otherwise the whole system, by multicast when several computers share a
+  network (`udpcast` on the master and in the image), else from the master.
+
+Computers that are off get it when they come back.
 
 - The VM's system must be on **btrfs, in one partition** (Debian's installer:
   choose btrfs for `/`). `labctl check-deploy` tells what's wrong if not.

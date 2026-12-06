@@ -77,8 +77,27 @@ enum Cmd {
     },
     /// Save a VM as the next image version and send it to rooms. The VM
     /// must be off.
+    /// Save a VM (it must be off) as its next version, ready to deploy.
+    Save {
+        vm: String,
+        /// What changed in this version.
+        #[arg(long, default_value = "")]
+        note: String,
+        /// Wait until it is saved.
+        #[arg(long)]
+        wait: bool,
+    },
+    /// Saved versions of VMs.
+    Versions {
+        /// Only this VM's.
+        vm: Option<String>,
+    },
+    /// Send a saved version of a VM to rooms; computers that have it only switch.
     Deploy {
         vm: String,
+        /// Which version (default: the newest saved one).
+        #[arg(long, default_value_t = 0)]
+        version: u32,
         /// Room to deploy to (repeatable).
         #[arg(long = "room", required = true)]
         rooms: Vec<String>,
@@ -343,9 +362,65 @@ async fn run() -> Result<()> {
                 );
             }
         }
-        Cmd::Deploy { vm, rooms, now, test_first, wait } => {
-            let d = c.deploy(labproto::DeployRequest { vm, rooms, reboot_now: now, test_first }).await?;
-            println!("Deploy {}: saving {} as {}.", d.id, d.vm, d.image);
+        Cmd::Save { vm, note, wait } => {
+            let v = c.save_version(&vm, &note).await?;
+            println!("Saving {} as {}.", v.vm, v.image);
+            if wait {
+                let mut last = String::new();
+                loop {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    let v = c
+                        .versions()
+                        .await?
+                        .into_iter()
+                        .find(|x| x.vm == v.vm && x.version == v.version)
+                        .context("the version vanished")?;
+                    match v.state() {
+                        labproto::VersionState::Ready => {
+                            println!("Saved {}: {} whole, {} changes.", v.image, mb(v.full_bytes), mb(v.delta_bytes));
+                            break;
+                        }
+                        labproto::VersionState::Failed => bail!("{}", v.message),
+                        _ => {
+                            let line = format!("  {}% {}", v.percent, v.message);
+                            if line != last {
+                                println!("{line}");
+                                last = line;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Cmd::Versions { vm } => {
+            println!("{:<16} {:<10} {:<18} {:>9} {:>9} {:>5} {:>8}  NOTE / ROOMS RUNNING IT", "IMAGE", "STATE", "SAVED", "WHOLE", "CHANGES", "HAVE", "RUNNING");
+            for v in c.versions().await?.into_iter().filter(|v| vm.as_ref().is_none_or(|m| m == &v.vm)) {
+                let state = match v.state() {
+                    labproto::VersionState::Saving => format!("{}%", v.percent),
+                    labproto::VersionState::Ready if v.available => "ready".into(),
+                    labproto::VersionState::Ready => "not kept".into(),
+                    _ => "failed".into(),
+                };
+                let mut extra = v.note.clone();
+                if !v.rooms_running.is_empty() {
+                    if !extra.is_empty() {
+                        extra.push_str(" · ");
+                    }
+                    extra.push_str(&v.rooms_running.join(", "));
+                }
+                if v.state() == labproto::VersionState::Failed {
+                    extra = v.message.clone();
+                }
+                println!(
+                    "{:<16} {:<10} {:<18} {:>9} {:>9} {:>5} {:>8}  {}",
+                    v.image, state, ago(v.created_at), mb(v.full_bytes), mb(v.delta_bytes), v.computers_have, v.computers_running, extra
+                );
+            }
+        }
+        Cmd::Deploy { vm, version, rooms, now, test_first, wait } => {
+            let d = c.deploy(labproto::DeployRequest { vm, version, rooms, reboot_now: now, test_first }).await?;
+            let had = if d.already_had > 0 { format!(" ({} already have it and only switch)", d.already_had) } else { String::new() };
+            println!("Deploy {}: sending {} to {}{had}.", d.id, d.image, d.rooms.join(", "));
             if wait {
                 let mut last = String::new();
                 let d = loop {

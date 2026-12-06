@@ -71,6 +71,12 @@ pub fn install(r: &Runner, job: &InstallImage, source: Source, progress: &dyn Fn
             r.note(&format!("deleting the incomplete {image} from an earlier attempt"));
             delete_subvol(&dest)?;
         }
+        if job.stream.is_empty() {
+            bail!(
+                "this computer doesn't have {image} any more, and the master no longer keeps it to send; \
+                 deploy a newer version"
+            );
+        }
         if !job.parent.is_empty() && !image_path(&job.parent).is_dir() {
             bail!(
                 "this computer doesn't have {}, which {image} is a change to; it needs the whole image",
