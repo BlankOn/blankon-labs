@@ -24,16 +24,6 @@ pub struct Node {
     pub last_seen: Option<i64>,
 }
 
-pub struct Enrollment {
-    pub id: String,
-    pub code: String,
-    pub csr_pem: String,
-    pub facts: Facts,
-    pub state: String,
-    pub node_id: Option<String>,
-    pub created_at: i64,
-}
-
 pub struct JobRow {
     pub id: i64,
     pub node_id: String,
@@ -46,20 +36,9 @@ pub struct JobRow {
 }
 
 const SCHEMA: &str = "
-CREATE TABLE IF NOT EXISTS tokens (
-    token      TEXT PRIMARY KEY,
-    created_at INTEGER NOT NULL,
-    expires_at INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS enrollments (
-    id         TEXT PRIMARY KEY,
-    code       TEXT NOT NULL UNIQUE,
-    csr_pem    TEXT NOT NULL,
-    facts      BLOB NOT NULL,
-    state      TEXT NOT NULL,          -- pending | approved | rejected
-    node_id    TEXT,
-    created_at INTEGER NOT NULL
-);
+-- Left from the token/approval enrollment of early versions.
+DROP TABLE IF EXISTS tokens;
+DROP TABLE IF EXISTS enrollments;
 CREATE TABLE IF NOT EXISTS nodes (
     id         TEXT PRIMARY KEY,       -- common name of the node's certificate
     name       TEXT NOT NULL UNIQUE,
@@ -104,101 +83,6 @@ impl Db {
         conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
         conn.execute_batch(SCHEMA).unwrap();
         Db { conn }
-    }
-
-    // ------------------------------------------------------------ tokens
-
-    pub fn add_token(&self, token: &str, hours: u32) -> Result<i64> {
-        let expires = now() + i64::from(hours) * 3600;
-        self.conn.execute(
-            "INSERT INTO tokens (token, created_at, expires_at) VALUES (?1, ?2, ?3)",
-            params![token, now(), expires],
-        )?;
-        Ok(expires)
-    }
-
-    pub fn token_valid(&self, token: &str) -> Result<bool> {
-        let n: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM tokens WHERE token = ?1 AND expires_at > ?2",
-            params![token, now()],
-            |r| r.get(0),
-        )?;
-        Ok(n > 0)
-    }
-
-    // ------------------------------------------------------- enrollments
-
-    pub fn add_enrollment(&self, id: &str, code: &str, csr_pem: &str, facts: &Facts) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO enrollments (id, code, csr_pem, facts, state, created_at)
-             VALUES (?1, ?2, ?3, ?4, 'pending', ?5)",
-            params![id, code, csr_pem, enc(facts), now()],
-        )?;
-        Ok(())
-    }
-
-    pub fn code_taken(&self, code: &str) -> Result<bool> {
-        let n: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM enrollments WHERE code = ?1",
-            params![code],
-            |r| r.get(0),
-        )?;
-        Ok(n > 0)
-    }
-
-    fn enrollment_where(&self, clause: &str, arg: &str) -> Result<Option<Enrollment>> {
-        let sql = format!(
-            "SELECT id, code, csr_pem, facts, state, node_id, created_at FROM enrollments WHERE {clause}"
-        );
-        Ok(self
-            .conn
-            .query_row(&sql, params![arg], |r| {
-                Ok(Enrollment {
-                    id: r.get(0)?,
-                    code: r.get(1)?,
-                    csr_pem: r.get(2)?,
-                    facts: facts_of(r.get(3)?),
-                    state: r.get(4)?,
-                    node_id: r.get(5)?,
-                    created_at: r.get(6)?,
-                })
-            })
-            .optional()?)
-    }
-
-    pub fn enrollment(&self, id: &str) -> Result<Option<Enrollment>> {
-        self.enrollment_where("id = ?1", id)
-    }
-
-    pub fn enrollment_by_code(&self, code: &str) -> Result<Option<Enrollment>> {
-        self.enrollment_where("code = ?1 COLLATE NOCASE", code)
-    }
-
-    pub fn pending_enrollments(&self) -> Result<Vec<Enrollment>> {
-        let mut st = self.conn.prepare(
-            "SELECT id, code, csr_pem, facts, state, node_id, created_at
-             FROM enrollments WHERE state = 'pending' ORDER BY created_at",
-        )?;
-        let rows = st.query_map([], |r| {
-            Ok(Enrollment {
-                id: r.get(0)?,
-                code: r.get(1)?,
-                csr_pem: r.get(2)?,
-                facts: facts_of(r.get(3)?),
-                state: r.get(4)?,
-                node_id: r.get(5)?,
-                created_at: r.get(6)?,
-            })
-        })?;
-        Ok(rows.collect::<Result<_, _>>()?)
-    }
-
-    pub fn finish_enrollment(&self, id: &str, state: &str, node_id: Option<&str>) -> Result<()> {
-        self.conn.execute(
-            "UPDATE enrollments SET state = ?2, node_id = ?3 WHERE id = ?1",
-            params![id, state, node_id],
-        )?;
-        Ok(())
     }
 
     // ------------------------------------------------------------- nodes
@@ -267,8 +151,15 @@ impl Db {
         Ok(())
     }
 
-    pub fn node_cert(&self, id: &str) -> Result<String> {
-        Ok(self.conn.query_row("SELECT cert_pem FROM nodes WHERE id = ?1", params![id], |r| r.get(0))?)
+    /// Renames a node and/or moves it to another room.
+    pub fn update_node(&self, id: &str, name: &str, room: &str) -> Result<()> {
+        if let Some(other) = self.node_by_name(name)? {
+            if other.id != id {
+                bail!("a computer named {name} already exists");
+            }
+        }
+        self.conn.execute("UPDATE nodes SET name = ?2, room = ?3 WHERE id = ?1", params![id, name, room])?;
+        Ok(())
     }
 
     /// Deleting a node revokes it: its certificate is no longer accepted.
@@ -376,12 +267,14 @@ mod tests {
     }
 
     #[test]
-    fn tokens_expire() {
+    fn renames_nodes() {
         let db = Db::memory();
-        db.add_token("t1", 1).unwrap();
-        assert!(db.token_valid("t1").unwrap());
-        assert!(!db.token_valid("nope").unwrap());
-        db.add_token("t0", 0).unwrap();
-        assert!(!db.token_valid("t0").unwrap());
+        db.add_node("n1", "pc-01", "lab1", "cert", &Facts::default()).unwrap();
+        db.add_node("n2", "pc-02", "lab1", "cert", &Facts::default()).unwrap();
+        assert!(db.update_node("n2", "PC-01", "lab1").is_err());
+        db.update_node("n2", "pc-03", "lab2").unwrap();
+        let n = db.node("n2").unwrap().unwrap();
+        assert_eq!((n.name.as_str(), n.room.as_str()), ("pc-03", "lab2"));
+        db.update_node("n2", "PC-03", "lab2").unwrap();
     }
 }

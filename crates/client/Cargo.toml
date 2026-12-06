@@ -10,5 +10,6 @@ anyhow.workspace = true
 tokio.workspace = true
 tonic.workspace = true
 labproto.workspace = true
+tokio-stream.workspace = true
 hyper-util = { version = "0.1", features = ["tokio"] }
 tower = { version = "0.5", features = ["util"] }

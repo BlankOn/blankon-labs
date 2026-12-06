@@ -1,7 +1,7 @@
 #!/bin/bash
 # End-to-end test of the master and agent: a real labmasterd on this machine,
-# a fresh VM adopted, enrolled, approved with labctl, then reset, rebooted and
-# revoked through the master.
+# a fresh VM adopted, joined with a PIN (finding the master by broadcast on a
+# tap "lab network"), then reset, rebooted and revoked through the master.
 # Usage: test/vm/master-e2e.sh bios|uefi
 # Needs work/<fw>-clean.qcow2 (from install.sh; see README.md).
 set -euo pipefail
@@ -16,8 +16,14 @@ PORT=2222
 [ "$FW" = uefi ] && PORT=2223
 
 M=$WORK/master-$FW
-# Not 7443, so the test runs next to an installed master.
+# Not 7443/7444, so the test runs next to an installed master.
 MPORT=7743
+PPORT=7744
+# The "lab network": a tap device on this machine, 10.77.<n>.0/24.
+NET=1
+[ "$FW" = uefi ] && NET=2
+TAP=tap-lab$NET
+export LAB_TAP=$TAP
 export LABMASTER_SOCKET=$M/labmaster.sock
 
 say() { printf '\n\033[1m### %s\033[0m\n' "$*"; }
@@ -65,6 +71,7 @@ job_state() { "$LABCTL" jobs | awk -v id="$1" '$1 == id { print }' | grep -q " $
 
 cleanup() {
 	[ -n "${MASTER_PID:-}" ] && kill "$MASTER_PID" 2>/dev/null || true
+	sudo ip link del "$TAP" 2>/dev/null || true
 }
 trap cleanup EXIT
 
@@ -72,10 +79,16 @@ say "build"
 (cd "$REPO" && cargo build -q --release --target x86_64-unknown-linux-musl -p labagent &&
 	cargo build -q --release -p labmasterd -p labctl)
 
-say "start a master (agents reach it from the VM as 10.0.2.2)"
+say "lab network $TAP (10.77.$NET.1/24) and a master"
+sudo ip link del "$TAP" 2>/dev/null || true
+sudo ip tuntap add dev "$TAP" mode tap user "$(id -un)"
+sudo ip addr add "10.77.$NET.1/24" dev "$TAP"
+sudo ip link set "$TAP" up
 rm -rf "$M" && mkdir -p "$M"
-"$MASTERD" --data-dir "$M" init --name 10.0.2.2 --name localhost
-"$MASTERD" --data-dir "$M" serve --listen 127.0.0.1:$MPORT --socket "$LABMASTER_SOCKET" >"$M/master.log" 2>&1 &
+"$MASTERD" --data-dir "$M" init
+# 0.0.0.0: broadcasts only reach sockets bound to the wildcard address.
+"$MASTERD" --data-dir "$M" serve --listen 0.0.0.0:$MPORT --pair-listen 0.0.0.0:$PPORT \
+	--socket "$LABMASTER_SOCKET" >"$M/master.log" 2>&1 &
 MASTER_PID=$!
 eventually "master answers on its admin socket" 10 "$LABCTL" nodes
 
@@ -87,6 +100,9 @@ cp "$WORK/$FW-clean.qcow2" "$WORK/$FW.qcow2"
 : >"$WORK/run-$FW.log"
 setsid "$HERE/run.sh" "$FW" </dev/null >/dev/null 2>&1 &
 wait_up
+# Configure the lab NIC before adopting, so the baseline image keeps it.
+vm "IF=\$(ip -o link | awk -F': ' '/52:54:00:77/ { print \$2 }'); printf 'auto %s\niface %s inet static\n  address 10.77.$NET.2/24\n' \$IF \$IF | sudo tee /etc/network/interfaces.d/lab >/dev/null; sudo ifup \$IF"
+expect "the VM is on the lab network" "ping -c1 -W2 10.77.$NET.1 >/dev/null"
 scp -q -i "$WORK/id_ed25519" -P "$PORT" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
 	"$AGENT" labadmin@127.0.0.1:/tmp/labagent
 vm 'sudo install -m 0755 /tmp/labagent /usr/local/sbin/labagent'
@@ -101,27 +117,31 @@ expect "labagent.service is running, waiting to be enrolled" 'systemctl is-activ
 expect "the service is part of the baseline image" \
 	'sudo test -e /run/labagent/top/@snapshots/images/local-baseline/etc/systemd/system/multi-user.target.wants/labagent.service'
 
-say "enroll"
-"$LABCTL" token --hours 1 --ca-out "$M/ca-for-node.pem" | tee "$M/token.txt"
-TOKEN=$(awk '/^Token:/ { print $2 }' "$M/token.txt")
-scp -q -i "$WORK/id_ed25519" -P "$PORT" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-	"$M/ca-for-node.pem" labadmin@127.0.0.1:/tmp/lab-ca.pem
-WRONG=$(vm "sudo labagent enroll --master 10.0.2.2:$MPORT --token wrong --ca /tmp/lab-ca.pem" 2>&1 || true)
-if grep -q 'invalid or expired token' <<<"$WRONG"; then
-	pass "a wrong token is refused"
-else
-	fail "a wrong token is refused"
-fi
-vm "sudo setsid nohup labagent enroll --master 10.0.2.2:$MPORT --token $TOKEN --ca /tmp/lab-ca.pem </dev/null >/tmp/enroll.log 2>&1 &"
-eventually "the node waits for approval with a code" 20 sh -c '"$0" pending | grep -q "^[A-Z0-9][A-Z0-9]-"' "$LABCTL"
-"$LABCTL" pending
-CODE=$("$LABCTL" pending | awk 'NR == 1 { print $1 }')
-expect "the node shows the same code" "grep -q '$CODE' /tmp/enroll.log"
-"$LABCTL" approve "$CODE" --name pc-01 --room lab1
-eventually "enroll finished on the node" 20 vm 'grep -q "Approved: this node is pc-01" /tmp/enroll.log'
+say "join with a PIN"
+ENROLL="sudo LABAGENT_PAIR_PORT=$PPORT labagent enroll"
+OUT=$(vm "$ENROLL --pin 123456" 2>&1 || true)
+echo "$OUT" | tail -1
+grep -q "isn't adding computers right now" <<<"$OUT" && pass "found the master by broadcast; no PIN running yet" ||
+	fail "found the master by broadcast; no PIN running yet"
+"$LABCTL" add --room lab1 --minutes 10 | tee "$M/pin.txt"
+PIN=$(awk '/PIN/ { for (i = 1; i <= NF; i++) if ($i == "PIN") print $(i + 1) }' "$M/pin.txt" | head -1)
+BAD=$(printf '%06d' $(((10#$PIN + 1) % 1000000)))
+OUT=$(vm "$ENROLL --pin $BAD" 2>&1 || true)
+echo "$OUT" | tail -1
+grep -q "wrong PIN" <<<"$OUT" && pass "a wrong PIN is refused" || fail "a wrong PIN is refused"
+OUT=$(vm "$ENROLL --pin $PIN" 2>&1)
+echo "$OUT" | tail -1
+grep -q "joined lab1 as pc-test" <<<"$OUT" && pass "joined with the PIN, no address or files" || fail "joined with the PIN, no address or files"
+# (QEMU's user network passes broadcasts too, so the answer may come from
+# 10.0.2.2 or from the tap address; both reach this master.)
+expect "the agent stored the master it found" "sudo grep -qE '\"(10.77.$NET.1|10.0.2.2):$MPORT\"' /var/lib/labagent/identity/node.json"
+[ "$(grep -c 'wrong PIN from' "$M/master.log")" = 1 ] && pass "the master counted one wrong PIN" || fail "the master counted one wrong PIN"
 expect "identity key is private" 'test "$(sudo stat -c %a /var/lib/labagent/identity/key.pem)" = 600'
-eventually "labagent.service connects with its certificate" 30 node_online
+"$LABCTL" pin | head -1 | grep -q "1 added" && pass "the PIN counts the computer" || fail "the PIN counts the computer"
+"$LABCTL" edit pc-test --name pc-01
+eventually "labagent.service connects with its certificate, under its new name" 30 node_online
 "$LABCTL" nodes
+"$LABCTL" pin --stop
 
 say "reset through the master"
 vm 'sudo sh -c "echo junk > /etc/reset-test"'

@@ -18,8 +18,7 @@ pub fn install(ui: &Rc<Ui>) {
             }
         });
     });
-    with_name(ui, "approve", approve);
-    with_name(ui, "reject", reject);
+    with_name(ui, "node-edit", edit_node);
     with_name(ui, "node-reset", |ui, n| reset(ui, Scope::Node(n)));
     with_name(ui, "node-reboot", |ui, n| power(ui, Scope::Node(n), Power::Reboot));
     with_name(ui, "node-poweroff", |ui, n| power(ui, Scope::Node(n), Power::Off));
@@ -48,7 +47,7 @@ fn with_name(ui: &Rc<Ui>, name: &str, f: fn(Rc<Ui>, String)) {
 }
 
 /// An alert with Cancel and one other response; `then` runs if it's chosen.
-fn confirm(
+pub fn confirm(
     ui: &Rc<Ui>,
     heading: &str,
     body: &str,
@@ -79,190 +78,204 @@ fn confirm(
     d
 }
 
-// ------------------------------------------------------------ enrollment
+// ------------------------------------------------------- adding computers
 
-fn approve(ui: Rc<Ui>, code: String) {
-    let Some((e, taken, rooms)) = ui.data(|d| {
-        let e = d.enrollments.iter().find(|e| e.code == code)?.clone();
-        Some((e, d.nodes.iter().map(|n| n.name.clone()).collect::<Vec<_>>(), d.rooms()))
-    }) else {
-        return;
-    };
-    let f = e.facts.clone().unwrap_or_default();
-    let name = adw::EntryRow::builder().title("Name").text(fmt::suggest_name(&f.hostname, &taken)).build();
-    let room_text = match ui.last_room() {
-        r if !r.is_empty() => r,
-        _ => rooms.first().cloned().unwrap_or_else(|| "Lab 1".into()),
-    };
-    let room = adw::EntryRow::builder().title("Room").text(room_text).build();
-    let list = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).css_classes(["boxed-list"]).build();
-    list.append(&name);
-    list.append(&room);
-
-    let host = if f.hostname.is_empty() { "A computer".to_string() } else { format!("“{}”", f.hostname) };
-    let body = format!(
-        "{host} wants to join. Approve it only if its screen shows the code {code}.\n\nOnce approved, it can be reset and switched off from here."
-    );
-    let (name2, room2, ui2, code2) = (name.clone(), room.clone(), ui.clone(), code.clone());
-    let d = confirm(&ui, &format!("Approve {code}?"), &body, ("approve", "_Approve"), false, Some(list.upcast_ref()), move || {
-        let (n, r) = (name2.text().trim().to_string(), room2.text().trim().to_string());
-        let (ui, code) = (ui2.clone(), code2.clone());
-        ui.set_last_room(&r);
-        glib::spawn_future_local(async move {
-            let c = match ui.client() {
-                Ok(c) => c,
-                Err(e) => return ui.error("Couldn’t approve", &e),
-            };
-            let (n2, r2) = (n.clone(), r.clone());
-            crate::ui::debug("approving");
-            match run(async move { c.approve(&code, &n2, &r2).await }).await {
-                Ok(node) => ui.toast(format!("{} added to {}", node.name, node.room)),
-                Err(e) => ui.error("Couldn’t approve", &e),
-            }
-        });
-    });
-    // Both fields are needed.
-    let check = {
-        let (d, name, room) = (d.clone(), name.clone(), room.clone());
-        move || d.set_response_enabled("approve", !name.text().trim().is_empty() && !room.text().trim().is_empty())
-    };
-    let c1 = check.clone();
-    name.connect_changed(move |_| c1());
-    room.connect_changed(move |_| check());
-    name.grab_focus();
-}
-
-fn reject(ui: Rc<Ui>, code: String) {
-    let ui2 = ui.clone();
-    confirm(
-        &ui,
-        &format!("Reject {code}?"),
-        "The computer won’t be added. It can ask again later.",
-        ("reject", "_Reject"),
-        true,
-        None,
-        move || {
-            let (ui, code) = (ui2.clone(), code.clone());
-            glib::spawn_future_local(async move {
-                let Ok(c) = ui.client() else { return };
-                if let Err(e) = run(async move { c.reject(&code).await }).await {
-                    ui.error("Couldn’t reject", &e);
-                }
-            });
-        },
-    );
+/// The room to offer: the last one used, else the first one, else "Lab 1".
+fn default_room(ui: &Ui) -> String {
+    let last = ui.last_room();
+    if !last.is_empty() {
+        return last;
+    }
+    ui.data(|d| d.rooms().into_iter().next()).unwrap_or_else(|| "Lab 1".into())
 }
 
 fn add_computer(ui: Rc<Ui>) {
-    glib::spawn_future_local(async move {
-        let c = match ui.client() {
-            Ok(c) => c,
-            Err(e) => return ui.error("Couldn’t create a token", &e),
-        };
-        let token = match run(async move { c.create_token(24).await }).await {
-            Ok(t) => t,
-            Err(e) => return ui.error("Couldn’t create a token", &e),
-        };
-        add_computer_dialog(&ui, token);
-    });
-}
-
-fn add_computer_dialog(ui: &Rc<Ui>, token: labproto::Token) {
-    // Prefer an address other PCs can reach.
-    let master = token
-        .master_addresses
-        .iter()
-        .find(|a| !matches!(a.as_str(), "localhost" | "127.0.0.1" | "::1"))
-        .or(token.master_addresses.first())
-        .cloned()
-        .unwrap_or_else(|| "<master address>".into());
-    let master = match token.master_port {
-        0 => master,
-        p if p == u32::from(labproto::MASTER_PORT) => master,
-        p if master.contains(':') => format!("[{master}]:{p}"),
-        p => format!("{master}:{p}"),
-    };
-    let command = format!("sudo labagent enroll --master {master} --token {} --ca lab-ca.pem", token.token);
-
-    let content = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(18)
-        .margin_top(12)
-        .margin_bottom(24)
-        .margin_start(24)
-        .margin_end(24)
+    // Page 1: choose the room.
+    let room = adw::EntryRow::builder().title("Room").text(default_room(&ui)).build();
+    let rooms = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).css_classes(["boxed-list"]).build();
+    rooms.append(&room);
+    let start = gtk::Button::builder()
+        .label("_Start Adding")
+        .use_underline(true)
+        .halign(gtk::Align::Center)
+        .css_classes(["pill", "suggested-action"])
         .build();
-    content.append(
-        &gtk::Label::builder()
-            .label("The computer needs Debian with labagent, adopted into the lab layout. Then:")
-            .wrap(true)
-            .xalign(0.0)
-            .build(),
-    );
-
-    let step1 = adw::PreferencesGroup::builder()
-        .title("1. Copy the Lab Certificate to It")
-        .description("For example with a USB stick, into the folder you run the command from.")
+    let intro = gtk::Label::builder()
+        .label(
+            "You get a PIN to type on each computer. They find this computer on the network by themselves \
+             and join the room right away. The computers need Debian with labagent, adopted into the lab layout.",
+        )
+        .wrap(true)
+        .xalign(0.0)
         .build();
-    let save = gtk::Button::builder().label("Save…").valign(gtk::Align::Center).build();
-    let cert_row = adw::ActionRow::builder().title("lab-ca.pem").use_markup(false).build();
-    cert_row.add_prefix(&gtk::Image::from_icon_name("application-certificate-symbolic"));
-    cert_row.add_suffix(&save);
-    step1.add(&cert_row);
-    content.append(&step1);
+    let page_start = vbox(18);
+    page_start.append(&intro);
+    page_start.append(&rooms);
+    page_start.append(&start);
 
-    let step2 = adw::PreferencesGroup::builder().title("2. Run This on the Computer").build();
+    // Page 2: the PIN.
+    let lead = gtk::Label::builder().wrap(true).build();
+    let pin = gtk::Label::builder().css_classes(["pin-code"]).build();
+    let command = gtk::Label::builder()
+        .selectable(true)
+        .wrap(true)
+        .wrap_mode(gtk::pango::WrapMode::WordChar)
+        .xalign(0.0)
+        .hexpand(true)
+        .css_classes(["monospace"])
+        .build();
     let copy = gtk::Button::builder()
         .icon_name("edit-copy-symbolic")
         .tooltip_text("Copy")
         .valign(gtk::Align::Center)
         .css_classes(["flat"])
         .build();
-    step2.set_header_suffix(Some(&copy));
-    let cmd = gtk::Label::builder()
-        .label(&command)
-        .selectable(true)
-        .wrap(true)
-        .wrap_mode(gtk::pango::WrapMode::WordChar)
-        .xalign(0.0)
-        .css_classes(["monospace", "command"])
-        .build();
-    step2.add(&cmd);
-    content.append(&step2);
+    let command_box = gtk::Box::builder().spacing(6).css_classes(["command"]).build();
+    command_box.append(&command);
+    command_box.append(&copy);
+    let status = gtk::Label::builder().wrap(true).css_classes(["dim-label"]).build();
+    let stop = gtk::Button::builder().label("Stop _Adding").use_underline(true).css_classes(["pill", "destructive-action"]).build();
+    let done = gtk::Button::builder().label("_Done").use_underline(true).css_classes(["pill"]).build();
+    let buttons = gtk::Box::builder().spacing(12).halign(gtk::Align::Center).homogeneous(true).build();
+    buttons.append(&stop);
+    buttons.append(&done);
+    let page_pin = vbox(18);
+    for w in [lead.upcast_ref::<gtk::Widget>(), pin.upcast_ref(), command_box.upcast_ref(), status.upcast_ref(), buttons.upcast_ref()] {
+        page_pin.append(w);
+    }
 
-    let step3 = adw::PreferencesGroup::builder()
-        .title("3. Approve It Here")
-        .description(
-            "It shows a code and appears under Waiting for Approval. Check the codes match, then approve. \
-             The token works for 24 hours, for any number of computers.",
-        )
-        .build();
-    content.append(&step3);
-
+    let pages = gtk::Stack::builder().transition_type(gtk::StackTransitionType::Crossfade).vhomogeneous(false).build();
+    pages.add_named(&page_start, Some("start"));
+    pages.add_named(&page_pin, Some("pin"));
     let toolbar = adw::ToolbarView::new();
     toolbar.add_top_bar(&adw::HeaderBar::new());
-    toolbar.set_content(Some(&content));
-    let dialog = adw::Dialog::builder().title("Add a Computer").content_width(600).child(&toolbar).build();
+    toolbar.set_content(Some(&pages));
+    let dialog = adw::Dialog::builder().title("Add Computers").content_width(520).child(&toolbar).build();
 
-    let (ui2, command2) = (ui.clone(), command.clone());
-    copy.connect_clicked(move |b| {
-        b.clipboard().set_text(&command2);
-        ui2.toast("Command copied");
+    // Show whatever the master says, now and as it changes.
+    let refresh = {
+        let ui = ui.clone();
+        let (pages, lead, pin, command, status) = (pages.clone(), lead.clone(), pin.clone(), command.clone(), status.clone());
+        move || match ui.data(|d| d.pin.clone()) {
+            Some(p) => {
+                lead.set_label(&format!("To add a computer to {}, run this on it:", p.room));
+                pin.set_label(&fmt::pin(&p.pin));
+                command.set_label(&format!("sudo labagent enroll --pin {}", p.pin));
+                let added = match p.added {
+                    0 => "No computers added yet".to_string(),
+                    1 => "1 computer added".to_string(),
+                    n => format!("{n} computers added"),
+                };
+                status.set_label(&format!("{added} · The PIN works until {}", fmt::clock(p.expires_at)));
+                pages.set_visible_child_name("pin");
+            }
+            None => pages.set_visible_child_name("start"),
+        }
+    };
+    refresh();
+    let weak = dialog.downgrade();
+    glib::timeout_add_local(std::time::Duration::from_millis(500), {
+        let refresh = refresh.clone();
+        move || {
+            if weak.upgrade().is_none() {
+                return glib::ControlFlow::Break;
+            }
+            refresh();
+            glib::ControlFlow::Continue
+        }
     });
-    let (ui3, pem) = (ui.clone(), token.ca_pem.clone());
-    save.connect_clicked(move |_| {
-        let fd = gtk::FileDialog::builder().title("Save Lab Certificate").initial_name("lab-ca.pem").build();
-        let (ui, pem) = (ui3.clone(), pem.clone());
-        fd.save(Some(&ui3.window), None::<&gio::Cancellable>, move |res| {
-            let Ok(file) = res else { return };
-            match file.path().map(|p| std::fs::write(&p, &pem).map(|_| p)) {
-                Some(Ok(p)) => ui.toast(format!("Saved {}", p.display())),
-                Some(Err(e)) => ui.toast(format!("Couldn’t save: {e}")),
-                None => ui.toast("Couldn’t save there"),
+
+    let (ui2, room2) = (ui.clone(), room.clone());
+    let begin = move || {
+        let r = room2.text().trim().to_string();
+        if r.is_empty() {
+            return;
+        }
+        let ui = ui2.clone();
+        glib::spawn_future_local(async move {
+            let Ok(c) = ui.client() else { return };
+            let r2 = r.clone();
+            match run(async move { c.start_pin(&r2, 60).await }).await {
+                Ok(_) => {
+                    ui.set_last_room(&r);
+                    let _ = ui.reload().await;
+                }
+                Err(e) => ui.error("Couldn’t start adding computers", &e),
+            }
+        });
+    };
+    start.connect_clicked({
+        let begin = begin.clone();
+        move |_| begin()
+    });
+    room.connect_entry_activated(move |_| begin());
+    let ui3 = ui.clone();
+    stop.connect_clicked(move |_| {
+        let ui = ui3.clone();
+        glib::spawn_future_local(async move {
+            let Ok(c) = ui.client() else { return };
+            if let Err(e) = run(async move { c.stop_pin().await }).await {
+                return ui.error("Couldn’t stop", &e);
+            }
+            let _ = ui.reload().await;
+        });
+    });
+    let d2 = dialog.clone();
+    done.connect_clicked(move |_| {
+        d2.close();
+    });
+    let (ui4, command2) = (ui.clone(), command.clone());
+    copy.connect_clicked(move |b| {
+        b.clipboard().set_text(&command2.label());
+        ui4.toast("Command copied");
+    });
+    dialog.present(Some(&ui.window));
+}
+
+fn vbox(spacing: i32) -> gtk::Box {
+    gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(spacing)
+        .margin_top(12)
+        .margin_bottom(24)
+        .margin_start(24)
+        .margin_end(24)
+        .build()
+}
+
+fn edit_node(ui: Rc<Ui>, name: String) {
+    let Some(n) = ui.data(|d| d.node(&name).cloned()) else { return };
+    let new_name = adw::EntryRow::builder().title("Name").text(&n.name).build();
+    let room = adw::EntryRow::builder().title("Room").text(&n.room).build();
+    let list = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).css_classes(["boxed-list"]).build();
+    list.append(&new_name);
+    list.append(&room);
+    let ui2 = ui.clone();
+    let (nn, rr) = (new_name.clone(), room.clone());
+    let d = confirm(&ui, &format!("Edit {name}"), "", ("save", "_Save"), false, Some(list.upcast_ref()), move || {
+        let (ui, old) = (ui2.clone(), name.clone());
+        let (n2, r2) = (nn.text().trim().to_string(), rr.text().trim().to_string());
+        glib::spawn_future_local(async move {
+            let Ok(c) = ui.client() else { return };
+            let (o, n, r) = (old.clone(), n2.clone(), r2.clone());
+            match run(async move { c.update_node(&o, &n, &r).await }).await {
+                Ok(node) => ui.toast(format!("{old} is now {} in {}", node.name, node.room)),
+                Err(e) => ui.error("Couldn’t save", &e),
             }
         });
     });
-    dialog.present(Some(&ui.window));
+    let check = glib::clone!(
+        #[weak]
+        d,
+        #[weak]
+        new_name,
+        #[weak]
+        room,
+        move || d.set_response_enabled("save", !new_name.text().trim().is_empty() && !room.text().trim().is_empty())
+    );
+    let c2 = check.clone();
+    new_name.connect_changed(move |_| c2());
+    room.connect_changed(move |_| check());
 }
 
 // --------------------------------------------------------------- jobs
@@ -439,7 +452,7 @@ fn remove(ui: Rc<Ui>, name: String) {
     confirm(
         &ui,
         &format!("Remove {name}?"),
-        "It can no longer connect, and its job history is deleted. To manage it again, add it again; on the computer, use labagent enroll --force.",
+        "It can no longer connect, and its job history is deleted. To manage it again, add it again with a PIN; on the computer, add --force to the enroll command.",
         ("remove", "_Remove"),
         true,
         None,

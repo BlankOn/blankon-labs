@@ -1,6 +1,6 @@
 //! The main window.
 //!
-//! The app connects to labmasterd's admin socket, loads nodes, enrollments
+//! The app connects to labmasterd's admin socket, loads nodes, the PIN
 //! and jobs, and reloads whenever the master says something changed. Rows are
 //! updated in place when the set of computers stays the same, so open menus
 //! aren't closed by every update.
@@ -11,7 +11,7 @@ use adw::prelude::*;
 use anyhow::{anyhow, Result};
 use gtk::{gio, glib};
 use labclient::Client;
-use labproto::{EnrollmentInfo, JobInfo, JobState, NodeInfo};
+use labproto::{JobInfo, JobState, NodeInfo, PinInfo, VmInfo};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -20,8 +20,10 @@ use std::time::Duration;
 #[derive(Default)]
 pub struct Data {
     pub nodes: Vec<NodeInfo>,
-    pub enrollments: Vec<EnrollmentInfo>,
+    /// The running PIN for adding computers.
+    pub pin: Option<PinInfo>,
     pub jobs: Vec<JobInfo>,
+    pub vms: Vec<VmInfo>,
 }
 
 impl Data {
@@ -56,9 +58,11 @@ struct State {
     /// What the computers page was built from (None: not built yet); it is
     /// rebuilt only when this changes.
     shape: Option<Vec<String>>,
+    /// Same for the VMs page.
+    vm_shape: Option<String>,
     rows: HashMap<String, NodeRow>,
     groups: HashMap<String, adw::PreferencesGroup>,
-    /// Room typed in the last approval, offered again for the next one.
+    /// Room used last time computers were added, offered again.
     pub last_room: String,
 }
 
@@ -70,9 +74,11 @@ pub struct Ui {
     /// On the offline page: runs `labmasterd setup` through pkexec.
     setup_button: gtk::Button,
     setting_up: std::cell::Cell<bool>,
-    computers_page: adw::ViewStackPage,
     computers: gtk::Box,
+    /// "Adding computers to Lab 1 — PIN 482 913", while a PIN runs.
+    pin_banner: adw::Banner,
     jobs: gtk::Box,
+    vms: gtk::Box,
     add_button: gtk::Button,
     state: RefCell<State>,
 }
@@ -90,18 +96,39 @@ pub fn build(app: &adw::Application) -> Rc<Ui> {
     let stack = adw::ViewStack::new();
 
     let computers = gtk::Box::new(gtk::Orientation::Vertical, 24);
-    let computers_page = stack.add_titled_with_icon(&page(&computers), Some("computers"), "Computers", "computer-symbolic");
+    let pin_banner = adw::Banner::builder().button_label("_Show PIN").action_name("win.add-computer").build();
+    let computers_view = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    computers_view.append(&pin_banner);
+    let scroller = page(&computers);
+    scroller.set_vexpand(true);
+    computers_view.append(&scroller);
+    stack.add_titled_with_icon(&computers_view, Some("computers"), "Computers", "computer-symbolic");
     let jobs = gtk::Box::new(gtk::Orientation::Vertical, 24);
+    let vms = gtk::Box::new(gtk::Orientation::Vertical, 24);
+    stack.add_titled_with_icon(&page(&vms), Some("vms"), "Virtual Machines", "applications-system-symbolic");
     stack.add_titled_with_icon(&page(&jobs), Some("jobs"), "Jobs", "view-list-symbolic");
 
     let switcher = adw::ViewSwitcher::builder().stack(&stack).policy(adw::ViewSwitcherPolicy::Wide).build();
     let header = adw::HeaderBar::builder().title_widget(&switcher).build();
     let add_button = gtk::Button::builder()
         .icon_name("list-add-symbolic")
-        .tooltip_text("Add a Computer")
+        .tooltip_text("Add Computers")
         .action_name("win.add-computer")
         .build();
     header.pack_start(&add_button);
+    // The + button adds what the page shows.
+    stack.connect_visible_child_name_notify(glib::clone!(
+        #[weak]
+        add_button,
+        move |st| {
+            let (action, tip) = match st.visible_child_name().as_deref() {
+                Some("vms") => ("win.vm-new", "New Virtual Machine"),
+                _ => ("win.add-computer", "Add Computers"),
+            };
+            add_button.set_action_name(Some(action));
+            add_button.set_tooltip_text(Some(tip));
+        }
+    ));
     let menu = gio::Menu::new();
     menu.append(Some("_Refresh"), Some("win.refresh"));
     menu.append(Some("_About BlankOn Labs"), Some("app.about"));
@@ -171,13 +198,15 @@ pub fn build(app: &adw::Application) -> Rc<Ui> {
         offline,
         setup_button,
         setting_up: std::cell::Cell::new(false),
-        computers_page,
         computers,
+        pin_banner,
         jobs,
+        vms,
         add_button,
         state: RefCell::new(State::default()),
     });
     crate::actions::install(&ui);
+    crate::vms::install(&ui);
     ui.setup_button.connect_clicked(glib::clone!(
         #[weak]
         ui,
@@ -383,10 +412,14 @@ impl Ui {
 
     pub async fn reload(&self) -> Result<()> {
         let c = self.client()?;
-        let (nodes, enrollments, jobs) =
-            run(async move { Ok((c.nodes().await?, c.enrollments().await?, c.jobs().await?)) }).await?;
-        debug(format!("reloaded: {} nodes, {} waiting, {} jobs", nodes.len(), enrollments.len(), jobs.len()));
-        self.state.borrow_mut().data = Data { nodes, enrollments, jobs };
+        let (nodes, pin, jobs, vms) = run(async move {
+            // A master without VM support (or an older one) still works.
+            let vms = c.vms().await.unwrap_or_default();
+            Ok((c.nodes().await?, c.pin().await?, c.jobs().await?, vms))
+        })
+        .await?;
+        debug(format!("reloaded: {} nodes, {} jobs, {} VMs, pin {}", nodes.len(), jobs.len(), vms.len(), pin.is_some()));
+        self.state.borrow_mut().data = Data { nodes, pin, jobs, vms };
         self.render();
         Ok(())
     }
@@ -434,21 +467,25 @@ impl Ui {
         self.add_button.set_sensitive(true);
         self.render_computers();
         self.render_jobs();
+        self.render_vms();
     }
 
     // ------------------------------------------------------ computers page
 
     fn render_computers(&self) {
-        let shape = {
-            let st = self.state.borrow();
-            let mut shape: Vec<String> =
-                st.data.enrollments.iter().map(|e| format!("e:{}:{}", e.code, e.waiting)).collect();
-            shape.extend(st.data.nodes.iter().map(|n| format!("n:{}:{}", n.room, n.name)));
-            shape
-        };
-        let pending = self.state.borrow().data.enrollments.len();
-        self.computers_page.set_needs_attention(pending > 0);
-        self.computers_page.set_badge_number(pending as u32);
+        let shape: Vec<String> =
+            self.state.borrow().data.nodes.iter().map(|n| format!("{}:{}", n.room, n.name)).collect();
+        match &self.state.borrow().data.pin {
+            Some(p) => {
+                self.pin_banner.set_title(&format!(
+                    "Adding computers to {} — PIN {}",
+                    glib::markup_escape_text(&p.room),
+                    fmt::pin(&p.pin)
+                ));
+                self.pin_banner.set_revealed(true);
+            }
+            None => self.pin_banner.set_revealed(false),
+        }
         if self.state.borrow().shape.as_ref() != Some(&shape) {
             self.rebuild_computers();
             self.state.borrow_mut().shape = Some(shape);
@@ -463,12 +500,9 @@ impl Ui {
         st.rows.clear();
         st.groups.clear();
 
-        if !st.data.enrollments.is_empty() {
-            self.computers.append(&pending_group(&st.data.enrollments));
-        }
-        if st.data.nodes.is_empty() && st.data.enrollments.is_empty() {
+        if st.data.nodes.is_empty() {
             let add = gtk::Button::builder()
-                .label("Add a Computer")
+                .label("Add Computers")
                 .action_name("win.add-computer")
                 .halign(gtk::Align::Center)
                 .css_classes(["pill", "suggested-action"])
@@ -528,6 +562,17 @@ impl Ui {
         }
     }
 
+    // ------------------------------------------------------------ VMs page
+
+    fn render_vms(&self) {
+        let shape = crate::vms::shape(&self.state.borrow().data.vms);
+        if self.state.borrow().vm_shape.as_ref() == Some(&shape) {
+            return;
+        }
+        crate::vms::render(&self.vms, &self.state.borrow().data.vms);
+        self.state.borrow_mut().vm_shape = Some(shape);
+    }
+
     // ----------------------------------------------------------- jobs page
 
     fn render_jobs(&self) {
@@ -582,47 +627,6 @@ fn state_icon(state: JobState) -> gtk::Widget {
     gtk::Image::builder().icon_name(icon).css_classes([class]).tooltip_text(tip).build().upcast()
 }
 
-fn pending_group(enrollments: &[EnrollmentInfo]) -> adw::PreferencesGroup {
-    let group = adw::PreferencesGroup::builder()
-        .title("Waiting for Approval")
-        .description("Approve a computer only if its screen shows the same code.")
-        .build();
-    for e in enrollments {
-        let f = e.facts.clone().unwrap_or_default();
-        let mac = f.links.first().map(|l| l.mac.clone()).unwrap_or_default();
-        let mut subtitle = [f.hostname.as_str(), mac.as_str()]
-            .iter()
-            .filter(|s| !s.is_empty())
-            .cloned()
-            .collect::<Vec<_>>()
-            .join(" · ");
-        if !e.waiting {
-            subtitle += " · not connected now";
-        }
-        let row = adw::ActionRow::builder().title(&e.code).subtitle(subtitle).use_markup(false).build();
-        row.add_css_class("enroll-row");
-        row.add_prefix(&gtk::Image::builder().icon_name("computer-symbolic").build());
-        let reject = gtk::Button::builder()
-            .label("Reject")
-            .valign(gtk::Align::Center)
-            .css_classes(["flat"])
-            .action_name("win.reject")
-            .action_target(&e.code.to_variant())
-            .build();
-        let approve = gtk::Button::builder()
-            .label("Approve…")
-            .valign(gtk::Align::Center)
-            .css_classes(["suggested-action"])
-            .action_name("win.approve")
-            .action_target(&e.code.to_variant())
-            .build();
-        row.add_suffix(&reject);
-        row.add_suffix(&approve);
-        group.add(&row);
-    }
-    group
-}
-
 fn item(label: &str, action: &str, target: &str) -> gio::MenuItem {
     let i = gio::MenuItem::new(Some(label), None);
     i.set_action_and_target_value(Some(action), Some(&target.to_variant()));
@@ -654,6 +658,7 @@ fn node_row(name: &str) -> (adw::ActionRow, NodeRow) {
 
     let menu = gio::Menu::new();
     let main = gio::Menu::new();
+    main.append_item(&item("_Edit…", "win.node-edit", name));
     main.append_item(&item("_Reset…", "win.node-reset", name));
     main.append_item(&item("Re_boot", "win.node-reboot", name));
     main.append_item(&item("_Power Off…", "win.node-poweroff", name));

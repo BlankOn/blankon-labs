@@ -1,15 +1,15 @@
 //! The `Admin` gRPC service for `labctl` and the desktop app, on a Unix socket.
 //!
-//! Access is controlled by the socket's file permissions (root and the
-//! `labmaster` group). Per-teacher accounts and roles come later.
+//! Anyone may open the socket; each call is checked against the caller's uid
+//! (root and the `labmaster` group). Per-teacher accounts and roles come later.
 
 use crate::app::{ev, log, App};
 use crate::db::{JobRow, Node};
 use anyhow::Context;
 use labproto::admin_server::{Admin, AdminServer};
 use labproto::{
-    event, ApproveRequest, EnrollCode, EnrollmentInfo, EnrollmentList, Event, JobInfo, JobList, NodeInfo, NodeList,
-    NodeName, SubmitJobRequest, Token, TokenRequest,
+    event, Event, JobInfo, JobList, NodeInfo, NodeList, NodeName, PinInfo, PinRequest, SubmitJobRequest,
+    UpdateNodeRequest,
 };
 use std::pin::Pin;
 use std::sync::Arc;
@@ -60,6 +60,97 @@ pub fn valid_room(s: &str) -> bool {
     !s.is_empty() && s.chars().count() <= 40 && s.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '.' | '-' | '_'))
 }
 
+fn check_name(name: &str) -> Result<(), Status> {
+    if valid_name(name) {
+        Ok(())
+    } else {
+        Err(Status::invalid_argument(
+            "a name has 1-32 letters, digits, '.', '-' or '_', and starts with a letter or digit",
+        ))
+    }
+}
+
+fn check_room(room: &str) -> Result<(), Status> {
+    if valid_room(room) {
+        Ok(())
+    } else {
+        Err(Status::invalid_argument("a room has 1-40 letters, digits, spaces, '.', '-' or '_'"))
+    }
+}
+
+/// The uid of the process on the other end of the admin socket.
+fn caller<T>(req: &Request<T>) -> Option<u32> {
+    req.extensions()
+        .get::<tonic::transport::server::UdsConnectInfo>()
+        .and_then(|i| i.peer_cred)
+        .map(|c| c.uid())
+}
+
+/// A file named by the caller, checked to be one they may read (empty: none).
+fn user_file(uid: Option<u32>, path: &str) -> Result<Option<std::path::PathBuf>, Status> {
+    if path.is_empty() {
+        return Ok(None);
+    }
+    let p = std::path::PathBuf::from(path);
+    if !p.is_absolute() {
+        return Err(Status::invalid_argument(format!("{path}: give the full path")));
+    }
+    match uid {
+        Some(uid) if crate::access::readable_by(uid, &p) => Ok(Some(p)),
+        _ => Err(Status::permission_denied(format!("{path}: your account can't read this file"))),
+    }
+}
+
+fn vm_err(e: anyhow::Error) -> Status {
+    let msg = format!("{e:#}");
+    if msg.contains("no VM named") {
+        Status::not_found(msg)
+    } else {
+        Status::failed_precondition(msg)
+    }
+}
+
+fn snapshot_info(s: crate::vm::SnapshotInfo) -> labproto::SnapshotInfo {
+    labproto::SnapshotInfo {
+        id: s.id,
+        label: s.label,
+        created: s.created,
+        size_bytes: s.size_bytes,
+        consistent: s.consistent,
+    }
+}
+
+fn vm_info(v: crate::vm::VmInfo) -> labproto::VmInfo {
+    use crate::vm::VmState as S;
+    let state = match v.state {
+        S::Off => labproto::VmState::Off,
+        S::Starting => labproto::VmState::Starting,
+        S::Running => labproto::VmState::Running,
+        S::Paused => labproto::VmState::Paused,
+        S::Stopping => labproto::VmState::Stopping,
+    };
+    labproto::VmInfo {
+        name: v.name,
+        state: state as i32,
+        memory_mb: v.memory_mb,
+        cpus: v.cpus,
+        disk_gb: v.disk_gb,
+        disk_used_bytes: v.disk_used_bytes,
+        iso: v.iso.unwrap_or_default(),
+        uefi: v.uefi,
+        created: v.created,
+        snapshots: v.snapshots.into_iter().map(snapshot_info).collect(),
+        guest_agent: v.guest_agent,
+    }
+}
+
+fn pin_info(p: Option<crate::app::Pin>) -> PinInfo {
+    match p {
+        Some(p) => PinInfo { pin: p.pin, room: p.room, expires_at: p.expires_at, added: p.added },
+        None => PinInfo::default(),
+    }
+}
+
 fn node_info(app: &App, n: Node) -> NodeInfo {
     NodeInfo {
         online: app.is_online(&n.id),
@@ -106,84 +197,46 @@ impl Admin for AdminService {
         Ok(Response::new(Empty {}))
     }
 
-    async fn list_enrollments(&self, _: Request<Empty>) -> Res<EnrollmentList> {
-        let pending = self.app.db().pending_enrollments().map_err(internal)?;
-        let waiting = self.app.enroll_waiting.lock().expect("waiting").clone();
-        let enrollments = pending
-            .into_iter()
-            .map(|e| EnrollmentInfo {
-                waiting: waiting.contains(&e.id),
-                id: e.id,
-                code: e.code,
-                facts: Some(e.facts),
-                created_at: e.created_at,
-            })
-            .collect();
-        Ok(Response::new(EnrollmentList { enrollments }))
-    }
-
-    async fn approve(&self, req: Request<ApproveRequest>) -> Res<NodeInfo> {
+    async fn update_node(&self, req: Request<UpdateNodeRequest>) -> Res<NodeInfo> {
         let app = &self.app;
         let req = req.into_inner();
-        let (name, room) = (req.name.trim(), req.room.trim());
-        if !valid_name(name) {
-            return Err(Status::invalid_argument(
-                "a name has 1-32 letters, digits, '.', '-' or '_', and starts with a letter or digit",
-            ));
-        }
-        if !valid_room(room) {
-            return Err(Status::invalid_argument("a room has 1-40 letters, digits, spaces, '.', '-' or '_'"));
-        }
-        let e = app
+        let node = app
             .db()
-            .enrollment_by_code(&req.code)
+            .node_by_name(&req.name)
             .map_err(internal)?
-            .filter(|e| e.state == "pending")
-            .ok_or_else(|| Status::not_found(format!("no pending enrollment {}", req.code)))?;
-        let node_id = uuid::Uuid::new_v4().to_string();
-        let cert = app.pki.sign_node(&e.csr_pem, &node_id).map_err(internal)?;
-        {
-            let db = app.db();
-            db.add_node(&node_id, name, room, &cert, &e.facts)
-                .map_err(|e| Status::already_exists(e.to_string()))?;
-            db.finish_enrollment(&e.id, "approved", Some(&node_id)).map_err(internal)?;
+            .ok_or_else(|| Status::not_found(format!("no computer named {}", req.name)))?;
+        let name = if req.new_name.trim().is_empty() { node.name.clone() } else { req.new_name.trim().to_string() };
+        let room = if req.room.trim().is_empty() { node.room.clone() } else { req.room.trim().to_string() };
+        check_name(&name)?;
+        check_room(&room)?;
+        app.db().update_node(&node.id, &name, &room).map_err(|e| Status::already_exists(e.to_string()))?;
+        if name != node.name || room != node.room {
+            log(format!("{} is now {name} in {room}", node.name));
+            // The agent learns its new name and room when it reconnects.
+            app.kick_quietly(&node.id);
         }
-        log(format!("enrollment {} approved as {name} in {room}", e.code));
-        app.emit(event::Kind::Enrollments);
         app.emit(event::Kind::Nodes);
-        let node = app.db().node(&node_id).map_err(internal)?.ok_or_else(|| Status::internal("node vanished"))?;
-        Ok(Response::new(node_info(app, node)))
+        let n = app.db().node(&node.id).map_err(internal)?.ok_or_else(|| Status::not_found("computer vanished"))?;
+        Ok(Response::new(node_info(app, n)))
     }
 
-    async fn reject(&self, req: Request<EnrollCode>) -> Res<Empty> {
-        let code = req.into_inner().code;
-        let e = self
-            .app
-            .db()
-            .enrollment_by_code(&code)
-            .map_err(internal)?
-            .filter(|e| e.state == "pending")
-            .ok_or_else(|| Status::not_found(format!("no pending enrollment {code}")))?;
-        self.app.db().finish_enrollment(&e.id, "rejected", None).map_err(internal)?;
-        log(format!("enrollment {} rejected", e.code));
-        self.app.emit(event::Kind::Enrollments);
+    async fn start_pin(&self, req: Request<PinRequest>) -> Res<PinInfo> {
+        let req = req.into_inner();
+        let room = req.room.trim();
+        check_room(room)?;
+        let minutes = if req.minutes == 0 { 60 } else { req.minutes.min(24 * 60) };
+        let pin = self.app.start_pin(room, minutes);
+        log(format!("adding computers to {room} for {minutes} min"));
+        Ok(Response::new(pin_info(Some(pin))))
+    }
+
+    async fn get_pin(&self, _: Request<Empty>) -> Res<PinInfo> {
+        Ok(Response::new(pin_info(self.app.current_pin())))
+    }
+
+    async fn stop_pin(&self, _: Request<Empty>) -> Res<Empty> {
+        self.app.stop_pin();
         Ok(Response::new(Empty {}))
-    }
-
-    async fn create_token(&self, req: Request<TokenRequest>) -> Res<Token> {
-        let hours = req.into_inner().hours;
-        if hours == 0 || hours > 24 * 30 {
-            return Err(Status::invalid_argument("hours must be between 1 and 720"));
-        }
-        let token = uuid::Uuid::new_v4().simple().to_string();
-        let expires_at = self.app.db().add_token(&token, hours).map_err(internal)?;
-        Ok(Response::new(Token {
-            token,
-            expires_at,
-            ca_pem: self.app.pki.ca_pem.clone(),
-            master_addresses: self.app.pki.server_names(),
-            master_port: u32::from(self.app.port),
-        }))
     }
 
     async fn list_jobs(&self, _: Request<Empty>) -> Res<JobList> {
@@ -246,6 +299,112 @@ impl Admin for AdminService {
     }
 
     type WatchStream = Pin<Box<dyn Stream<Item = Result<Event, Status>> + Send>>;
+
+    type VmDisplayStream = Pin<Box<dyn Stream<Item = Result<labproto::DisplayData, Status>> + Send>>;
+
+    async fn list_vms(&self, _: Request<Empty>) -> Res<labproto::VmList> {
+        let vms = self.app.vms.list().map_err(vm_err)?;
+        Ok(Response::new(labproto::VmList { vms: vms.into_iter().map(vm_info).collect() }))
+    }
+
+    async fn create_vm(&self, req: Request<labproto::CreateVmRequest>) -> Res<labproto::VmInfo> {
+        let uid = caller(&req);
+        let r = req.into_inner();
+        let iso = user_file(uid, &r.iso)?;
+        let import = user_file(uid, &r.import_path)?;
+        let spec = crate::vm::NewVm {
+            name: r.name.trim().to_string(),
+            memory_mb: if r.memory_mb == 0 { 4096 } else { r.memory_mb },
+            cpus: if r.cpus == 0 { 2 } else { r.cpus },
+            disk_gb: if r.disk_gb == 0 { 40 } else { r.disk_gb },
+            iso,
+            import,
+        };
+        let v = self.app.vms.create(spec).await.map_err(vm_err)?;
+        log(format!("VM {} created", v.name));
+        Ok(Response::new(vm_info(v)))
+    }
+
+    async fn vm_action(&self, req: Request<labproto::VmActionRequest>) -> Res<Empty> {
+        use labproto::vm_action_request::Action;
+        let r = req.into_inner();
+        let vms = &self.app.vms;
+        match r.action() {
+            Action::Start => vms.start(&r.name).await,
+            Action::Shutdown => vms.shutdown(&r.name).await,
+            Action::ForceOff => vms.force_off(&r.name).await,
+            Action::Delete => vms.delete(&r.name).await,
+            Action::Unspecified => return Err(Status::invalid_argument("no action")),
+        }
+        .map_err(vm_err)?;
+        log(format!("VM {}: {:?}", r.name, r.action()));
+        Ok(Response::new(Empty {}))
+    }
+
+    async fn set_vm_iso(&self, req: Request<labproto::SetVmIsoRequest>) -> Res<Empty> {
+        let uid = caller(&req);
+        let r = req.into_inner();
+        let iso = user_file(uid, &r.iso)?;
+        self.app.vms.set_iso(&r.name, iso).await.map_err(vm_err)?;
+        Ok(Response::new(Empty {}))
+    }
+
+    async fn take_snapshot(&self, req: Request<labproto::TakeSnapshotRequest>) -> Res<labproto::SnapshotInfo> {
+        let r = req.into_inner();
+        let s = self.app.vms.snapshot(&r.vm, &r.label).await.map_err(vm_err)?;
+        log(format!("VM {}: snapshot \"{}\"", r.vm, s.label));
+        Ok(Response::new(snapshot_info(s)))
+    }
+
+    async fn restore_snapshot(&self, req: Request<labproto::SnapshotRef>) -> Res<Empty> {
+        let r = req.into_inner();
+        self.app.vms.restore(&r.vm, &r.id).await.map_err(vm_err)?;
+        log(format!("VM {}: restored snapshot {}", r.vm, r.id));
+        Ok(Response::new(Empty {}))
+    }
+
+    async fn delete_snapshot(&self, req: Request<labproto::SnapshotRef>) -> Res<Empty> {
+        let r = req.into_inner();
+        self.app.vms.delete_snapshot(&r.vm, &r.id).await.map_err(vm_err)?;
+        Ok(Response::new(Empty {}))
+    }
+
+    async fn vm_display(&self, req: Request<tonic::Streaming<labproto::DisplayData>>) -> Res<Self::VmDisplayStream> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut inbound = req.into_inner();
+        let first = inbound.message().await?.ok_or_else(|| Status::invalid_argument("name the VM first"))?;
+        let sock = self.app.vms.display(&first.vm).await.map_err(vm_err)?;
+        let (mut rd, mut wr) = sock.into_split();
+        if !first.data.is_empty() {
+            wr.write_all(&first.data).await.map_err(|e| Status::unavailable(e.to_string()))?;
+        }
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<labproto::DisplayData, Status>>(64);
+        // App -> VNC server.
+        tokio::spawn(async move {
+            while let Ok(Some(m)) = inbound.message().await {
+                if wr.write_all(&m.data).await.is_err() {
+                    break;
+                }
+            }
+            let _ = wr.shutdown().await;
+        });
+        // VNC server -> app.
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 256 * 1024];
+            loop {
+                match rd.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let m = labproto::DisplayData { vm: String::new(), data: buf[..n].to_vec() };
+                        if tx.send(Ok(m)).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        Ok(Response::new(Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx))))
+    }
 
     async fn watch(&self, _: Request<Empty>) -> Res<Self::WatchStream> {
         let mut rx = self.app.events.subscribe();

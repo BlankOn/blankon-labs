@@ -1,7 +1,8 @@
 //! labmasterd: the BlankOn Labs master daemon.
 //!
 //! Holds all state (SQLite), the lab CA, and the connections to every node.
-//! Agents connect over gRPC + TLS on port 7443; `labctl` and the desktop app
+//! Agents connect over gRPC + TLS on port 7443 and join (PIN pairing) and
+//! find the master (UDP discovery) on port 7444; `labctl` and the desktop app
 //! use gRPC on a Unix socket. Images go by multicast, not over gRPC.
 
 mod access;
@@ -10,6 +11,7 @@ mod app;
 mod db;
 mod node;
 mod pki;
+mod vm;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -31,8 +33,9 @@ struct Cli {
 enum Cmd {
     /// Create the lab CA and the master's certificate.
     Init {
-        /// DNS names and IP addresses nodes use to reach the master. Repeatable.
-        #[arg(long = "name", required = true)]
+        /// Extra DNS names or IP addresses for the master's certificate
+        /// (agents use the name "labmaster", which is always included).
+        #[arg(long = "name")]
         names: Vec<String>,
     },
     /// Set up this PC as the master: the lab CA (with this PC's addresses
@@ -51,6 +54,9 @@ enum Cmd {
         /// Address for agent connections.
         #[arg(long, default_value = "0.0.0.0:7443")]
         listen: std::net::SocketAddr,
+        /// Address for pairing (TCP) and discovery (UDP).
+        #[arg(long, default_value = "0.0.0.0:7444")]
+        pair_listen: std::net::SocketAddr,
         /// Admin socket for labctl and the desktop app.
         #[arg(long, default_value = labproto::DEFAULT_SOCKET)]
         socket: PathBuf,
@@ -70,22 +76,29 @@ async fn real_main() -> Result<()> {
     match cli.cmd {
         Cmd::Init { names } => {
             pki::init(&cli.data_dir, &names)?;
-            println!(
-                "Created the lab CA and master certificate in {} for: {}",
-                cli.data_dir.display(),
-                names.join(", ")
-            );
+            println!("Created the lab CA and master certificate in {}", cli.data_dir.display());
             Ok(())
         }
         Cmd::Setup { user, names } => access::setup(&cli.data_dir, user.as_deref(), names),
-        Cmd::Serve { listen, socket } => serve(cli.data_dir, listen, socket).await,
+        Cmd::Serve { listen, pair_listen, socket } => serve(cli.data_dir, listen, pair_listen, socket).await,
     }
 }
 
-async fn serve(data_dir: PathBuf, listen: std::net::SocketAddr, socket: PathBuf) -> Result<()> {
+async fn serve(data_dir: PathBuf, listen: std::net::SocketAddr, pair_listen: std::net::SocketAddr, socket: PathBuf) -> Result<()> {
     let pki = pki::load(&data_dir)?;
     let db = db::Db::open(&data_dir.join("master.db"))?;
-    let app = Arc::new(app::App::new(db, pki, listen.port()));
+    let vms = vm::Vms::new(&data_dir)?;
+    let app = Arc::new(app::App::new(db, pki, listen.port(), vms.clone()));
+    // VM changes (including a VM powering off by itself) go to Watch.
+    {
+        let (app, mut changes) = (app.clone(), vms.subscribe());
+        tokio::spawn(async move {
+            use tokio::sync::broadcast::error::RecvError;
+            while !matches!(changes.recv().await, Err(RecvError::Closed)) {
+                app.emit(labproto::event::Kind::Vms);
+            }
+        });
+    }
 
     if let Some(dir) = socket.parent() {
         std::fs::create_dir_all(dir)?;
@@ -97,9 +110,11 @@ async fn serve(data_dir: PathBuf, listen: std::net::SocketAddr, socket: PathBuf)
     // labmaster group (checked per connection, so no re-login is needed).
     std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o666))?;
 
-    app::log(format!("agents: {listen}; admin socket: {}", socket.display()));
+    app::log(format!("agents: {listen}; pairing and discovery: {pair_listen}; admin socket: {}", socket.display()));
     tokio::select! {
         r = node::serve(app.clone(), listen) => r,
+        r = node::serve_pairing(app.clone(), pair_listen) => r,
+        r = node::serve_discovery(app.clone(), pair_listen) => r,
         r = admin::serve(app.clone(), admin) => r,
         _ = tokio::signal::ctrl_c() => {
             app::log("shutting down");

@@ -1,5 +1,5 @@
-//! The agent's side of the master connection (gRPC `Node` service): enrolling,
-//! then staying connected and running jobs (`labagent run`, from
+//! The agent's side of the master connection (gRPC `Node` service): joining
+//! with a PIN, then staying connected and running jobs (`labagent run`, from
 //! labagent.service).
 //!
 //! The identity lives in /var/lib/labagent/identity on `@agent`, so a node
@@ -11,8 +11,8 @@ use crate::{facts, reset};
 use anyhow::{anyhow, bail, Context, Result};
 use labproto::node_client::NodeClient;
 use labproto::{
-    agent_msg, enroll_reply, job, master_msg, AgentMsg, EnrollRequest, Hello, Job, JobState, JobUpdate, MASTER_PORT,
-    PROTOCOL_VERSION,
+    agent_msg, job, master_msg, pair_msg, pair_reply, pairing, AgentMsg, Hello, Job, JobState, JobUpdate, PairFinish,
+    PairMsg, PairStart, MASTER_PORT, MASTER_TLS_NAME, PROTOCOL_VERSION,
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -31,12 +31,6 @@ struct NodeConfig {
     master: String,
     node_id: String,
     node_name: String,
-}
-
-#[derive(Serialize, Deserialize)]
-struct PendingEnroll {
-    master: String,
-    request_id: String,
 }
 
 /// A job result written before a reboot, sent again on the next connection
@@ -92,19 +86,19 @@ fn write_file(name: &str, content: &str, mode: u32) -> Result<()> {
     Ok(())
 }
 
-/// "10.0.0.1" or "master.lab" gets the default port.
+/// "10.0.0.1" or "master.lab" gets `default_port`.
 /// "[fd00::1]:7543" and bare IPv6 addresses work too.
-fn split_master(master: &str) -> (String, u16) {
+fn split_master(master: &str, default_port: u16) -> (String, u16) {
     if let Some(rest) = master.strip_prefix('[') {
         if let Some((h, tail)) = rest.split_once(']') {
-            let port = tail.strip_prefix(':').and_then(|p| p.parse().ok()).unwrap_or(MASTER_PORT);
+            let port = tail.strip_prefix(':').and_then(|p| p.parse().ok()).unwrap_or(default_port);
             return (h.to_string(), port);
         }
     }
     match master.rsplit_once(':') {
         // More than one colon without brackets: a bare IPv6 address.
         Some((h, p)) if !h.contains(':') && p.parse::<u16>().is_ok() => (h.to_string(), p.parse().unwrap()),
-        _ => (master.to_string(), MASTER_PORT),
+        _ => (master.to_string(), default_port),
     }
 }
 
@@ -117,8 +111,11 @@ pub fn install_crypto() {
 }
 
 async fn channel(master: &str, ca_pem: &str, client: Option<(&str, &str)>) -> Result<Channel> {
-    let (host, port) = split_master(master);
-    let mut tls = ClientTlsConfig::new().ca_certificate(Certificate::from_pem(ca_pem)).domain_name(host.clone());
+    let (host, port) = split_master(master, MASTER_PORT);
+    // The lab CA is private: the master's certificate carries the agreed
+    // name, so it doesn't matter which address the master has today.
+    let mut tls =
+        ClientTlsConfig::new().ca_certificate(Certificate::from_pem(ca_pem)).domain_name(MASTER_TLS_NAME);
     if let Some((cert, key)) = client {
         tls = tls.identity(TlsIdentity::from_pem(cert, key));
     }
@@ -132,110 +129,184 @@ async fn channel(master: &str, ca_pem: &str, client: Option<(&str, &str)>) -> Re
     ep.connect().await.with_context(|| format!("connecting to the master at {host}:{port}"))
 }
 
-// --------------------------------------------------------------- enrollment
+// ------------------------------------------------------------------ joining
 
-pub async fn enroll(master: &str, token: &str, ca_file: &str, force: bool) -> Result<()> {
+fn url_host(host: &str) -> String {
+    if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    }
+}
+
+enum PairError {
+    WrongPin,
+    Other(anyhow::Error),
+}
+
+impl<E: Into<anyhow::Error>> From<E> for PairError {
+    fn from(e: E) -> Self {
+        PairError::Other(e.into())
+    }
+}
+
+struct Joined {
+    master: String,
+    node_id: String,
+    node_name: String,
+    room: String,
+    key_pem: String,
+    cert_pem: String,
+    ca_pem: String,
+}
+
+/// One pairing attempt with the master at host:pair_port.
+async fn pair(host: &str, pair_port: u16, pin: &str, facts: labproto::Facts) -> Result<Joined, PairError> {
+    let ch = Endpoint::from_shared(format!("http://{}:{pair_port}", url_host(host)))?
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(30))
+        .connect()
+        .await
+        .with_context(|| format!("connecting to {host}:{pair_port}"))?;
+    let key = rcgen::KeyPair::generate()?;
+    let csr = rcgen::CertificateParams::new(Vec::<String>::new())?.serialize_request(&key)?.pem()?;
+
+    let (exchange, spake) = pairing::start(pin);
+    let (tx, rx) = mpsc::unbounded_channel();
+    let _ = tx.send(PairMsg { msg: Some(pair_msg::Msg::Start(PairStart { spake, facts: Some(facts) })) });
+    let status = |s: tonic::Status| match s.code() {
+        Code::PermissionDenied => PairError::WrongPin,
+        _ => PairError::Other(anyhow!("{}", s.message())),
+    };
+    let mut replies = NodeClient::new(ch).pair(UnboundedReceiverStream::new(rx)).await.map_err(status)?.into_inner();
+
+    let Some(pair_reply::Reply::Spake(peer)) = replies.message().await.map_err(status)?.and_then(|r| r.reply) else {
+        return Err(anyhow!("the master ended pairing early").into());
+    };
+    let shared = exchange.finish(&peer).map_err(|e| anyhow!(e))?;
+    let mac = shared.mac("agent", &[csr.as_bytes()]);
+    let _ = tx.send(PairMsg { msg: Some(pair_msg::Msg::Finish(PairFinish { csr_pem: csr.clone(), mac })) });
+
+    let Some(pair_reply::Reply::Done(d)) = replies.message().await.map_err(status)?.and_then(|r| r.reply) else {
+        return Err(anyhow!("the master ended pairing early").into());
+    };
+    let parts: [&[u8]; 5] =
+        [d.node_id.as_bytes(), d.node_name.as_bytes(), d.room.as_bytes(), d.cert_pem.as_bytes(), d.ca_pem.as_bytes()];
+    if !shared.verify("master", &parts, &d.mac) {
+        return Err(anyhow!("the answer from {host} doesn't match the PIN; not trusting it").into());
+    }
+    let port = u16::try_from(d.master_port).ok().filter(|p| *p != 0).unwrap_or(MASTER_PORT);
+    Ok(Joined {
+        master: format!("{}:{port}", url_host(host)),
+        node_id: d.node_id,
+        node_name: d.node_name,
+        room: d.room,
+        key_pem: key.serialize_pem(),
+        cert_pem: d.cert_pem,
+        ca_pem: d.ca_pem,
+    })
+}
+
+/// Joins the lab with the PIN shown in the master's app. Finds the master by
+/// broadcast unless `master` (host[:pairing port]) is given.
+pub async fn enroll(pin: &str, master: Option<&str>, force: bool) -> Result<()> {
+    if !pairing::valid_pin(pin) {
+        bail!("the PIN has 6 digits");
+    }
     if let Some(id) = Identity::load()? {
         if !force {
             bail!(
-                "already enrolled as {} with {}; use --force to replace that identity (e.g. after it was removed on the master)",
-                id.cfg.node_name,
-                id.cfg.master
+                "this computer already joined as {}; use --force to join again (e.g. after it was removed in the app)",
+                id.cfg.node_name
             );
         }
-        // Keep the old identity aside instead of deleting it.
-        let old = PathBuf::from(STATE_DIR).join(format!("identity.old-{}", crate::adopt::now()));
-        std::fs::rename(id_dir(), &old)?;
-        eprintln!("moved the old identity ({}) to {}", id.cfg.node_name, old.display());
     }
-    let ca_pem = std::fs::read_to_string(ca_file).with_context(|| format!("reading {ca_file}"))?;
-    std::fs::create_dir_all(id_dir())?;
-    std::fs::set_permissions(id_dir(), std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
 
-    // The key is made once and kept, so a resumed request matches it.
-    let key = match read("key.pem") {
-        Ok(pem) => rcgen::KeyPair::from_pem(&pem)?,
-        Err(_) => {
-            let k = rcgen::KeyPair::generate()?;
-            write_file("key.pem", &k.serialize_pem(), 0o600)?;
-            k
+    let candidates: Vec<(String, u16, String)> = match master {
+        Some(m) => {
+            let (h, p) = split_master(m, crate::discover::port());
+            vec![(h.clone(), p, h)]
+        }
+        None => {
+            println!("Looking for the lab master on the network…");
+            let found = crate::discover::discover(Duration::from_millis(1500)).await?;
+            // A master on several networks answers on each: same lab CA,
+            // same master. Ask it once, so a wrong PIN counts once.
+            let mut seen = std::collections::HashSet::new();
+            let open: Vec<_> = found
+                .iter()
+                .filter(|(_, a)| a.pairing && seen.insert(a.ca.clone()))
+                .map(|(ip, a)| (ip.to_string(), a.pair_port, format!("{} ({ip})", a.name)))
+                .collect();
+            if open.is_empty() {
+                match found.first() {
+                    Some((ip, a)) => bail!(
+                        "found the master {} ({ip}), but it isn't adding computers right now: click Add Computers in the BlankOn Labs app first",
+                        a.name
+                    ),
+                    None => bail!(
+                        "no lab master answered. Is this computer on the lab network, and is UDP port {} open on the master? If the master is on another network, add --master <its address>",
+                        crate::discover::port()
+                    ),
+                }
+            }
+            open
         }
     };
-    let csr = rcgen::CertificateParams::new(Vec::<String>::new())?.serialize_request(&key)?.pem()?;
-    let mut request_id = read("pending.json")
-        .ok()
-        .and_then(|s| serde_json::from_str::<PendingEnroll>(&s).ok())
-        .filter(|p| p.master == master)
-        .map(|p| p.request_id)
-        .unwrap_or_default();
 
     let facts = tokio::task::spawn_blocking(facts::gather).await?;
-    let mut connected_once = false;
-    loop {
-        let ch = match channel(master, &ca_pem, None).await {
-            Ok(c) => c,
-            Err(e) if connected_once => {
-                eprintln!("{e:#}; retrying in 5 seconds");
-                tokio::time::sleep(Duration::from_secs(5)).await;
-                continue;
+    let mut wrong_pin = false;
+    for (host, port, label) in candidates {
+        println!("Joining {label}…");
+        match pair(&host, port, pin, facts.clone()).await {
+            Ok(j) => {
+                save_identity(&j)?;
+                println!("This computer joined {} as {}. labagent.service connects to the master.", j.room, j.node_name);
+                return Ok(());
             }
-            Err(e) => return Err(e),
-        };
-        connected_once = true;
-        let req = EnrollRequest {
-            token: token.into(),
-            csr_pem: csr.clone(),
-            facts: Some(facts.clone()),
-            request_id: request_id.clone(),
-        };
-        let mut replies = match NodeClient::new(ch).enroll(req).await {
-            Ok(r) => r.into_inner(),
-            Err(s) if matches!(s.code(), Code::PermissionDenied | Code::InvalidArgument) => {
-                bail!("enrollment refused: {}", s.message())
-            }
-            Err(s) => {
-                eprintln!("enroll: {}; retrying in 5 seconds", s.message());
-                tokio::time::sleep(Duration::from_secs(5)).await;
-                continue;
-            }
-        };
-        loop {
-            let reply = match replies.message().await {
-                Ok(Some(r)) => r,
-                Ok(None) => break,
-                Err(s) => {
-                    eprintln!("lost the master ({}); resuming", s.message());
-                    break;
-                }
-            };
-            match reply.reply {
-                Some(enroll_reply::Reply::Pending(p)) => {
-                    if request_id != p.request_id {
-                        let pending = PendingEnroll { master: master.into(), request_id: p.request_id.clone() };
-                        write_file("pending.json", &serde_json::to_string(&pending)?, 0o600)?;
-                        request_id = p.request_id;
-                    }
-                    println!("\nWaiting for approval. Code for the master:\n\n        {}\n", p.code);
-                    println!("On the master: labctl approve {} --name <name> --room <room>", p.code);
-                }
-                Some(enroll_reply::Reply::Approved(a)) => {
-                    write_file("cert.pem", &a.cert_pem, 0o644)?;
-                    write_file("ca.pem", &a.ca_pem, 0o644)?;
-                    let cfg = NodeConfig { master: master.into(), node_id: a.node_id, node_name: a.node_name.clone() };
-                    write_file("node.json", &serde_json::to_string_pretty(&cfg)?, 0o644)?;
-                    let _ = std::fs::remove_file(id_dir().join("pending.json"));
-                    println!("Approved: this node is {}. labagent.service connects to the master.", a.node_name);
-                    return Ok(());
-                }
-                Some(enroll_reply::Reply::Rejected(r)) => {
-                    let _ = std::fs::remove_file(id_dir().join("pending.json"));
-                    bail!("enrollment rejected: {}", r.reason);
-                }
-                None => {}
-            }
+            Err(PairError::WrongPin) => wrong_pin = true,
+            Err(PairError::Other(e)) => eprintln!("{label}: {e:#}"),
         }
-        tokio::time::sleep(Duration::from_secs(2)).await;
     }
+    if wrong_pin {
+        bail!("wrong PIN: check the PIN shown in the BlankOn Labs app");
+    }
+    bail!("couldn't join the lab")
+}
+
+fn save_identity(j: &Joined) -> Result<()> {
+    if id_dir().exists() {
+        // Keep an old identity aside instead of deleting it.
+        let old = PathBuf::from(STATE_DIR).join(format!("identity.old-{}", crate::adopt::now()));
+        std::fs::rename(id_dir(), &old)?;
+        eprintln!("moved the old identity to {}", old.display());
+    }
+    std::fs::create_dir_all(id_dir())?;
+    std::fs::set_permissions(id_dir(), std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+    write_file("key.pem", &j.key_pem, 0o600)?;
+    write_file("cert.pem", &j.cert_pem, 0o644)?;
+    write_file("ca.pem", &j.ca_pem, 0o644)?;
+    let cfg = NodeConfig { master: j.master.clone(), node_id: j.node_id.clone(), node_name: j.node_name.clone() };
+    write_file("node.json", &serde_json::to_string_pretty(&cfg)?, 0o644)?;
+    Ok(())
+}
+
+/// If the master moved (new address), finds it again by its lab CA and
+/// updates node.json. Returns whether the address changed.
+async fn rediscover(id: &mut Identity) -> bool {
+    let want = pairing::ca_fingerprint(&id.ca_pem);
+    let Ok(found) = crate::discover::discover(Duration::from_millis(1500)).await else { return false };
+    let Some((ip, a)) = found.into_iter().find(|(_, a)| a.ca == want) else { return false };
+    let master = format!("{}:{}", url_host(&ip.to_string()), a.port);
+    if master == id.cfg.master {
+        return false;
+    }
+    eprintln!("the master is now at {master}");
+    id.cfg.master = master;
+    if let Ok(s) = serde_json::to_string_pretty(&id.cfg) {
+        let _ = write_file("node.json", &s, 0o644);
+    }
+    true
 }
 
 // ------------------------------------------------------------------ run loop
@@ -243,6 +314,7 @@ pub async fn enroll(master: &str, token: &str, ca_file: &str, force: bool) -> Re
 pub async fn run_forever() -> Result<()> {
     let mut backoff = 1u64;
     let mut said_waiting = false;
+    let mut failures = 0u32;
     loop {
         match Identity::load() {
             Ok(None) => {
@@ -254,12 +326,21 @@ pub async fn run_forever() -> Result<()> {
                 continue;
             }
             Err(e) => eprintln!("identity: {e:#}"),
-            Ok(Some(id)) => match session(&id).await {
+            Ok(Some(mut id)) => match session(&id).await {
                 Ok(()) => {
                     eprintln!("the master closed the connection");
                     backoff = 1;
+                    failures = 0;
                 }
-                Err(e) => eprintln!("master connection: {e:#}"),
+                Err(e) => {
+                    eprintln!("master connection: {e:#}");
+                    failures += 1;
+                    // Maybe the master got a new address: look for it.
+                    if failures.is_multiple_of(3) && rediscover(&mut id).await {
+                        backoff = 1;
+                        continue;
+                    }
+                }
             },
         }
         tokio::time::sleep(Duration::from_secs(backoff)).await;
@@ -379,9 +460,9 @@ mod tests {
 
     #[test]
     fn master_addresses() {
-        assert_eq!(split_master("10.0.0.1"), ("10.0.0.1".into(), 7443));
-        assert_eq!(split_master("master.lab:7543"), ("master.lab".into(), 7543));
-        assert_eq!(split_master("[fd00::1]:7543"), ("fd00::1".into(), 7543));
-        assert_eq!(split_master("fd00::1"), ("fd00::1".into(), 7443));
+        assert_eq!(split_master("10.0.0.1", 7443), ("10.0.0.1".into(), 7443));
+        assert_eq!(split_master("master.lab:7543", 7443), ("master.lab".into(), 7543));
+        assert_eq!(split_master("[fd00::1]:7543", 7443), ("fd00::1".into(), 7543));
+        assert_eq!(split_master("fd00::1", 7444), ("fd00::1".into(), 7444));
     }
 }

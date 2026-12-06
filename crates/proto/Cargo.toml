@@ -9,6 +9,10 @@ version.workspace = true
 prost.workspace = true
 tonic.workspace = true
 tonic-prost.workspace = true
+spake2 = "0.4"
+hmac = "0.12"
+sha2 = "0.10"
+getrandom = "0.2"
 
 [build-dependencies]
 tonic-prost-build = "0.14"

@@ -2,7 +2,8 @@
 //! (`labmasterd`), the node agent (`labagent`), and the tools (`labctl`, the
 //! desktop app).
 //!
-//! - `Node` service: agents -> master over TLS on [`MASTER_PORT`].
+//! - `Node` service: agents -> master: `Session` over TLS on [`MASTER_PORT`],
+//!   `Pair` over plain TCP on [`PAIR_PORT`] (protected by [`pairing`]).
 //! - `Admin` service: tools -> master on the Unix socket [`DEFAULT_SOCKET`].
 //!
 //! Images are not sent over gRPC; they go by multicast (docs/image-transfer.md).
@@ -15,11 +16,21 @@ pub use pb::*;
 
 pub use prost::Message;
 
+pub mod discovery;
+pub mod pairing;
+
 /// Bumped only for changes old agents can't cope with.
 pub const PROTOCOL_VERSION: u32 = 1;
 
 /// TLS port for agents.
 pub const MASTER_PORT: u16 = 7443;
+
+/// UDP discovery and TCP pairing.
+pub const PAIR_PORT: u16 = 7444;
+
+/// Name agents check in the master's TLS certificate, whatever address they
+/// reach it at (the lab CA is private, so the name only has to be agreed on).
+pub const MASTER_TLS_NAME: &str = "labmaster";
 
 /// Default path of the master's admin socket.
 pub const DEFAULT_SOCKET: &str = "/run/labmaster/labmaster.sock";

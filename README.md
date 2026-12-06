@@ -12,18 +12,21 @@ everything on the node.
 Status: early. Working and tested on BIOS and UEFI VMs:
 
 - `labagent` adopts a stock Debian install into the node layout and resets it.
-- `labmasterd` + `labctl`: nodes enroll with a token and an admin's approval
-  (by on-screen code), get a per-node certificate, stay connected, and run
-  jobs from the master: reset system, reboot, power off. Jobs for an offline
-  node wait until it reconnects. Removing a node revokes it.
-
+- `labmasterd` + `labctl`: a computer joins with `labagent enroll --pin
+  482913`: no address, token or certificate to copy. It finds the master by
+  broadcast, the PIN (SPAKE2) proves both sides, and it gets a per-node
+  certificate. Nodes stay connected and run jobs from the master: reset
+  system, reboot, power off. Jobs for an offline node wait until it
+  reconnects. Removing a node revokes it.
 - `labmaster`, the desktop app (GTK4 + libadwaita): computers grouped by
-  room with live status and who's logged in, approving new computers by code,
-  adding a computer, reset / reboot / power off for one computer or a whole
-  room, removing a computer, and a jobs list.
+  room with live status and who's logged in; adding computers with a PIN;
+  rename / move, reset / reboot / power off for one computer or a whole room;
+  removing a computer; a jobs list; and **virtual machines** on the master
+  (create from an installer ISO or a disk image, start, shut down, see and
+  use the screen, disk snapshots and restore).
 
-Not yet: users and packages jobs, image transfer, the VM editor, the
-installer, teacher accounts.
+Not yet: capturing a VM as an image and deploying it to a room (image
+transfer), users and packages jobs, the installer, teacher accounts.
 
 ## Master (what works today)
 
@@ -35,51 +38,80 @@ sudo make install         # programs, unit and menu entry into /usr/local, then 
 ```
 
 `make install` ends with `labmasterd setup --user <you>`, which creates the
-lab CA for this PC's host name and addresses, starts the master, and adds
-you to the `labmaster` group. It is safe to run again, e.g. to allow another
-teacher: `sudo labmasterd setup --user <name>`. Pass `--name <address>`
-(repeatable) to choose the CA's addresses yourself.
+lab CA, starts the master, and adds you to the `labmaster` group. It is safe
+to run again, e.g. to allow another teacher: `sudo labmasterd setup --user
+<name>`. The app can do the same: if the master isn't set up or your account
+isn't allowed yet, it offers to and asks for an administrator password
+(pkexec). No logging out is needed: the master checks the group each time a
+user connects (the admin socket is open to everyone; the daemon serves only
+root and the group).
 
-Then open **BlankOn Labs** from the app menu, or run `labmaster`. If the
-master isn't set up or your account isn't allowed yet, the app offers to do
-it and asks for an administrator password (pkexec). No logging out is
-needed: the master checks the group each time a user connects (the admin
-socket is open to everyone; the daemon serves only root and the group).
-`$LABMASTER_SOCKET` overrides the socket path. `LABMASTER_DEBUG=1 labmaster` logs
-updates to the terminal.
+Then open **BlankOn Labs** from the app menu, or run `labmaster`.
+`$LABMASTER_SOCKET` overrides the socket path; `LABMASTER_DEBUG=1 labmaster`
+logs updates to the terminal.
+
+Ports on the master, if a firewall is on: TCP 7443 (agents), TCP and UDP 7444
+(joining and discovery). VMs need `qemu-system-x86` (and `ovmf` for UEFI) on
+the master; their disks are in `/var/lib/labmaster/vms`. Restarting
+`labmasterd` (e.g. `make install`) stops running VMs.
 
 `sudo make uninstall` removes the programs, the unit and the app's menu entry but keeps
 `/var/lib/labmaster` (the CA and database).
 
 
-```
-labmasterd init --name 192.168.1.10 --name master.lab   # lab CA + master certificate
-labmasterd serve                                         # agents on :7443, admin socket in /run/labmaster
+### Adding computers
 
-labctl token --ca-out lab-ca.pem       # enrollment token; copy lab-ca.pem to the node
-labctl pending                         # nodes waiting, with their codes
-labctl approve K7-4M --name pc-01 --room lab1
+In the app: **Add Computers** (the + button), choose the room, and you get a
+6-digit PIN. On each computer (Debian with `labagent`, adopted):
+
+```
+sudo labagent enroll --pin 482913
+```
+
+It finds the master on the network by itself and joins the room, named after
+its host name (generic names like `debian` become `pc-01`, `pc-02`, …; rename
+it in the app). The PIN works for an hour, for any number of computers, and
+stops after 10 wrong guesses. `--force` joins again after the computer was
+removed. If the master is on another network (broadcasts don't cross
+routers), add `--master <address>`. `labagent discover` lists the masters
+that answer.
+
+### labctl
+
+```
+labctl add --room "Lab 1"              # start adding computers: prints the PIN
+labctl pin [--stop]                    # the running PIN, or stop it
 labctl nodes                           # online state, root, phase, logged-in users
-labctl reset --room lab1 --wait        # every PC in the room back to its baseline
+labctl edit pc-test --name pc-01 --room "Lab 2"
+labctl reset --room "Lab 1" --wait     # every PC in the room back to its baseline
 labctl reboot pc-01
-labctl poweroff --room lab1
+labctl poweroff --room "Lab 1"
 labctl jobs                            # recent jobs and their results
 labctl watch                           # print changes as they happen
 labctl remove pc-01                    # revoke the node
+
+labctl vms                             # virtual machines and their snapshots
+labctl vm create image-1 --iso debian-13.iso --memory 4 --disk 40
+labctl vm start|shutdown|off|delete image-1
+labctl vm snapshot image-1 "before installing the IDE"
+labctl vm restore image-1 <snapshot id>
 ```
 
-On the node, once: `labagent enroll --master 192.168.1.10 --token <token> --ca lab-ca.pem`
-(`--force` replaces an old identity, e.g. after the node was removed).
-It prints the code and waits for approval. `labagent.service` (installed by
-`adopt`) then keeps the connection. The node's identity lives on `@agent`, so it
-survives resets.
+### How it connects
 
-Connection: gRPC over TLS on port 7443 (`Node` service); `labctl` and the
-desktop app use gRPC on the admin socket (`Admin` service). A private lab CA
-signs the master's certificate and one client certificate per node. The
-protocol is [crates/proto/proto/lab.proto](crates/proto/proto/lab.proto),
-compiled with protox, so `protoc` isn't needed. Images don't go over gRPC:
-they go by multicast ([docs/image-transfer.md](docs/image-transfer.md)).
+- Agents find the master by UDP broadcast on port 7444 and join over TCP 7444
+  with the PIN. SPAKE2 turns the PIN into a shared key, so the PIN isn't
+  sent and can't be guessed offline. Each side proves it knows the key, so
+  the agent can trust the lab CA it receives.
+- After that, the `Node` service runs gRPC over TLS on port 7443 with a
+  per-node client certificate. Agents check the master's certificate under
+  the fixed name `labmaster`, so its IP address can change; when it does,
+  agents find it again by broadcast.
+- `labctl` and the desktop app use gRPC on the admin socket (`Admin`
+  service), and the VM screen is VNC carried over that.
+- The protocol is [crates/proto/proto/lab.proto](crates/proto/proto/lab.proto),
+  compiled with protox, so `protoc` isn't needed. Images don't go over gRPC:
+  they go by multicast ([docs/image-transfer.md](docs/image-transfer.md)).
 
 ## labagent
 

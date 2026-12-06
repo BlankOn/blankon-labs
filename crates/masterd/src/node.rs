@@ -1,20 +1,20 @@
-//! The `Node` gRPC service agents call, over TLS on port 7443.
+//! The `Node` gRPC service agents call.
 //!
-//! - `Enroll`: a new node sends a token and a certificate request; the reply
-//!   stream says Pending (with a code), then Approved or Rejected.
+//! - `Pair`: a new node joins with the PIN (plain TCP on the pairing port;
+//!   SPAKE2 protects it). It gets a certificate and its name and room.
 //! - `Session`: an enrolled node, identified by its client certificate, keeps
-//!   this stream open; jobs go down it and results come back.
+//!   this stream open over TLS; jobs go down it and results come back.
 //!
-//! Client certificates are optional at the TLS level (so `Enroll` works) and
-//! required by `Session`.
+//! Also here: the UDP responder agents use to find the master.
 
 use crate::app::{log, App, ToAgent};
 use crate::pki::{node_id_from_cert, Pki};
+use labproto::discovery;
 use anyhow::{Context, Result};
 use labproto::node_server::{Node, NodeServer};
 use labproto::{
-    agent_msg, enroll_reply, event, master_msg, AgentMsg, Approved, EnrollReply, EnrollRequest, JobState,
-    MasterMsg, Pending, Rejected, Welcome, PROTOCOL_VERSION,
+    agent_msg, event, master_msg, pair_msg, pair_reply, AgentMsg, JobState, MasterMsg, PairDone, PairMsg, PairReply,
+    Welcome, PROTOCOL_VERSION,
 };
 use std::pin::Pin;
 use std::sync::Arc;
@@ -50,68 +50,129 @@ pub async fn serve(app: Arc<App>, addr: std::net::SocketAddr) -> Result<()> {
         .context("node service")
 }
 
+/// Pairing: the same service without TLS (Session refuses calls without a
+/// client certificate, so only Pair works here).
+pub async fn serve_pairing(app: Arc<App>, addr: std::net::SocketAddr) -> Result<()> {
+    Server::builder()
+        .timeout(Duration::from_secs(30))
+        .add_service(NodeServer::new(NodeService { app }))
+        .serve(addr)
+        .await
+        .context("pairing service")
+}
+
+/// Answers agents looking for a master on the network.
+pub async fn serve_discovery(app: Arc<App>, addr: std::net::SocketAddr) -> Result<()> {
+    let sock = tokio::net::UdpSocket::bind(addr).await.with_context(|| format!("binding UDP {addr}"))?;
+    let ca = labproto::pairing::ca_fingerprint(&app.pki.ca_pem);
+    let name = crate::access::hostname();
+    let mut buf = [0u8; 512];
+    loop {
+        let (n, from) = match sock.recv_from(&mut buf).await {
+            Ok(v) => v,
+            Err(e) => {
+                log(format!("discovery: {e}"));
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+        };
+        if &buf[..n] != discovery::QUESTION {
+            continue;
+        }
+        let answer = discovery::Answer {
+            port: app.port,
+            pair_port: addr.port(),
+            pairing: app.current_pin().is_some(),
+            ca: ca.clone(),
+            name: name.clone(),
+        };
+        let _ = sock.send_to(&answer.encode(), from).await;
+    }
+}
+
 fn internal(e: anyhow::Error) -> Status {
     Status::internal(format!("{e:#}"))
 }
 
-/// A short code shown on the node's screen and in the app, e.g. "K7-4M".
-fn new_code(app: &App) -> Result<String> {
-    const ALPHABET: &[u8] = b"ACDEFHJKLMNPQRTUVWXY3479";
-    loop {
-        let bytes = uuid::Uuid::new_v4().into_bytes();
-        let pick = |i: usize| ALPHABET[bytes[i] as usize % ALPHABET.len()] as char;
-        let code = format!("{}{}-{}{}", pick(0), pick(1), pick(2), pick(3));
-        if !app.db().code_taken(&code)? {
-            return Ok(code);
+/// A name for a new computer: its host name if that's usable and free, else
+/// the next free "pc-NN" (also for generic names like "debian").
+fn free_name(db: &crate::db::Db, hostname: &str) -> Result<String> {
+    let host = hostname.split('.').next().unwrap_or("").to_ascii_lowercase();
+    let generic = matches!(host.as_str(), "" | "localhost" | "debian" | "blankon" | "ubuntu");
+    if !generic && crate::admin::valid_name(&host) && db.node_by_name(&host)?.is_none() {
+        return Ok(host);
+    }
+    for i in 1..10_000 {
+        let name = format!("pc-{i:02}");
+        if db.node_by_name(&name)?.is_none() {
+            return Ok(name);
         }
+    }
+    anyhow::bail!("no free name")
+}
+
+async fn next(inbound: &mut Streaming<PairMsg>) -> Result<pair_msg::Msg, Status> {
+    match inbound.message().await? {
+        Some(PairMsg { msg: Some(m) }) => Ok(m),
+        _ => Err(Status::invalid_argument("pairing ended early")),
     }
 }
 
-fn reply(r: enroll_reply::Reply) -> Result<EnrollReply, Status> {
-    Ok(EnrollReply { reply: Some(r) })
+async fn pair(app: Arc<App>, mut inbound: Streaming<PairMsg>, tx: mpsc::UnboundedSender<Result<PairReply, Status>>) -> Result<(), Status> {
+    let pair_msg::Msg::Start(start) = next(&mut inbound).await? else {
+        return Err(Status::invalid_argument("pairing must begin with start"));
+    };
+    let Some(pin) = app.current_pin() else {
+        return Err(Status::failed_precondition(
+            "no computers are being added right now: start adding computers in the BlankOn Labs app",
+        ));
+    };
+    let (exchange, msg) = labproto::pairing::start(&pin.pin);
+    let key = exchange.finish(&start.spake).map_err(Status::invalid_argument)?;
+    let _ = tx.send(Ok(PairReply { reply: Some(pair_reply::Reply::Spake(msg)) }));
+
+    let pair_msg::Msg::Finish(finish) = next(&mut inbound).await? else {
+        return Err(Status::invalid_argument("expected finish"));
+    };
+    if !key.verify("agent", &[finish.csr_pem.as_bytes()], &finish.mac) {
+        app.wrong_pin(&pin.pin);
+        log(format!("wrong PIN from {}", start.facts.as_ref().map(|f| f.hostname.as_str()).unwrap_or("?")));
+        return Err(Status::permission_denied("wrong PIN"));
+    }
+    Pki::check_csr(&finish.csr_pem).map_err(|e| Status::invalid_argument(e.to_string()))?;
+    let facts = start.facts.unwrap_or_default();
+    let node_id = uuid::Uuid::new_v4().to_string();
+    let cert_pem = app.pki.sign_node(&finish.csr_pem, &node_id).map_err(internal)?;
+    let name = {
+        // Name and insert under one lock, so two computers can't take one name.
+        let db = app.db();
+        let name = free_name(&db, &facts.hostname).map_err(internal)?;
+        db.add_node(&node_id, &name, &pin.room, &cert_pem, &facts).map_err(internal)?;
+        name
+    };
+    app.joined_with_pin(&pin.pin);
+    app.emit(event::Kind::Nodes);
+    log(format!("{name} joined {} (host {})", pin.room, facts.hostname));
+    let ca_pem = app.pki.ca_pem.clone();
+    let mac = key.mac("master", &[node_id.as_bytes(), name.as_bytes(), pin.room.as_bytes(), cert_pem.as_bytes(), ca_pem.as_bytes()]);
+    let done = PairDone { node_id, node_name: name, room: pin.room, cert_pem, ca_pem, master_port: u32::from(app.port), mac };
+    let _ = tx.send(Ok(PairReply { reply: Some(pair_reply::Reply::Done(done)) }));
+    Ok(())
 }
 
 #[tonic::async_trait]
 impl Node for NodeService {
-    type EnrollStream = Out<EnrollReply>;
+    type PairStream = Out<PairReply>;
     type SessionStream = Out<MasterMsg>;
 
-    async fn enroll(&self, req: Request<EnrollRequest>) -> Result<Response<Self::EnrollStream>, Status> {
+    async fn pair(&self, req: Request<Streaming<PairMsg>>) -> Result<Response<Self::PairStream>, Status> {
         let app = self.app.clone();
-        let req = req.into_inner();
-
-        // Resume an earlier request, or start a new one.
-        let existing = if req.request_id.is_empty() {
-            None
-        } else {
-            app.db().enrollment(&req.request_id).map_err(internal)?
-        };
-        let id = match existing {
-            Some(e) => e.id,
-            None => {
-                if !app.db().token_valid(&req.token).map_err(internal)? {
-                    return Err(Status::permission_denied("invalid or expired token"));
-                }
-                Pki::check_csr(&req.csr_pem).map_err(|e| Status::invalid_argument(e.to_string()))?;
-                let id = uuid::Uuid::new_v4().to_string();
-                let code = new_code(&app).map_err(internal)?;
-                let facts = req.facts.unwrap_or_default();
-                app.db().add_enrollment(&id, &code, &req.csr_pem, &facts).map_err(internal)?;
-                log(format!("enrollment request {code} from {}", facts.hostname));
-                id
-            }
-        };
-
+        let inbound = req.into_inner();
         let (tx, rx) = mpsc::unbounded_channel();
         tokio::spawn(async move {
-            app.enroll_waiting.lock().expect("waiting").insert(id.clone());
-            app.emit(event::Kind::Enrollments);
-            if let Err(e) = wait_for_decision(&app, &tx, &id).await {
-                log(format!("enrollment {id}: {e:#}"));
-                let _ = tx.send(Err(internal(e)));
+            if let Err(st) = pair(app, inbound, tx.clone()).await {
+                let _ = tx.send(Err(st));
             }
-            app.enroll_waiting.lock().expect("waiting").remove(&id);
-            app.emit(event::Kind::Enrollments);
         });
         Ok(Response::new(Box::pin(UnboundedReceiverStream::new(rx))))
     }
@@ -158,49 +219,6 @@ impl Node for NodeService {
             log(format!("{name} disconnected"));
         });
         Ok(Response::new(Box::pin(UnboundedReceiverStream::new(rx))))
-    }
-}
-
-async fn wait_for_decision(
-    app: &App,
-    tx: &mpsc::UnboundedSender<Result<EnrollReply, Status>>,
-    id: &str,
-) -> Result<()> {
-    let mut events = app.events.subscribe();
-    let mut told_pending = false;
-    loop {
-        let e = app.db().enrollment(id)?.context("enrollment vanished")?;
-        match e.state.as_str() {
-            "approved" => {
-                let node_id = e.node_id.context("approved without node")?;
-                let (node_name, cert_pem) = {
-                    let db = app.db();
-                    let node = db.node(&node_id)?.context("approved node vanished")?;
-                    (node.name, db.node_cert(&node_id)?)
-                };
-                let ca_pem = app.pki.ca_pem.clone();
-                let _ = tx.send(reply(enroll_reply::Reply::Approved(Approved { node_id, node_name, cert_pem, ca_pem })));
-                return Ok(());
-            }
-            "rejected" => {
-                let reason = "rejected by an admin".to_string();
-                let _ = tx.send(reply(enroll_reply::Reply::Rejected(Rejected { reason })));
-                return Ok(());
-            }
-            _ if !told_pending => {
-                let p = Pending { request_id: e.id.clone(), code: e.code.clone() };
-                if tx.send(reply(enroll_reply::Reply::Pending(p))).is_err() {
-                    return Ok(());
-                }
-                told_pending = true;
-            }
-            _ => {}
-        }
-        tokio::select! {
-            _ = events.recv() => {}
-            // The node went away; it can resume with its request id.
-            _ = tx.closed() => return Ok(()),
-        }
     }
 }
 

@@ -4,8 +4,8 @@ use crate::db::{Db, JobRow};
 use crate::pki::Pki;
 use anyhow::Result;
 use labproto::{event, master_msg, Event, JobState, MasterMsg, RunJob};
-use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tonic::Status;
 
@@ -20,16 +20,29 @@ struct Conn {
     _kill: oneshot::Sender<()>,
 }
 
+/// The PIN new computers join with, for one room. Kept in memory only.
+#[derive(Clone)]
+pub struct Pin {
+    pub pin: String,
+    pub room: String,
+    pub expires_at: i64,
+    pub added: u32,
+    pub wrong: u32,
+}
+
+/// A PIN stops working after this many wrong guesses.
+pub const MAX_WRONG_PINS: u32 = 10;
+
 pub struct App {
     db: Mutex<Db>,
     pub pki: Pki,
-    /// Port nodes connect to, for enrollment instructions.
+    /// TLS port nodes connect to.
     pub port: u16,
     conns: Mutex<HashMap<String, Conn>>,
-    /// Enrollment ids whose node is connected and waiting for an answer.
-    pub enroll_waiting: Mutex<HashSet<String>>,
+    pin: Mutex<Option<Pin>>,
     pub events: broadcast::Sender<event::Kind>,
     next_serial: Mutex<u64>,
+    pub vms: Arc<crate::vm::Vms>,
 }
 
 pub fn log(msg: impl AsRef<str>) {
@@ -41,16 +54,17 @@ pub fn ev(kind: event::Kind) -> Event {
 }
 
 impl App {
-    pub fn new(db: Db, pki: Pki, port: u16) -> App {
+    pub fn new(db: Db, pki: Pki, port: u16, vms: Arc<crate::vm::Vms>) -> App {
         let (events, _) = broadcast::channel(64);
         App {
             db: Mutex::new(db),
             pki,
             port,
             conns: Mutex::new(HashMap::new()),
-            enroll_waiting: Mutex::new(HashSet::new()),
+            pin: Mutex::new(None),
             events,
             next_serial: Mutex::new(0),
+            vms,
         }
     }
 
@@ -92,6 +106,63 @@ impl App {
         if let Some(c) = self.conns.lock().expect("conns").remove(node_id) {
             let _ = c.tx.send(Err(Status::permission_denied("this node was removed")));
         }
+    }
+
+    /// Ends a node's session so it reconnects (e.g. to learn a new name).
+    pub fn kick_quietly(&self, node_id: &str) {
+        self.conns.lock().expect("conns").remove(node_id);
+    }
+
+    // ------------------------------------------------------------ the PIN
+
+    pub fn start_pin(&self, room: &str, minutes: u32) -> Pin {
+        let pin = Pin {
+            pin: labproto::pairing::new_pin(),
+            room: room.to_string(),
+            expires_at: crate::db::now() + i64::from(minutes) * 60,
+            added: 0,
+            wrong: 0,
+        };
+        *self.pin.lock().expect("pin") = Some(pin.clone());
+        self.emit(event::Kind::Pin);
+        pin
+    }
+
+    /// The running PIN, if it hasn't expired.
+    pub fn current_pin(&self) -> Option<Pin> {
+        let mut p = self.pin.lock().expect("pin");
+        if p.as_ref().is_some_and(|p| p.expires_at <= crate::db::now()) {
+            *p = None;
+        }
+        p.clone()
+    }
+
+    pub fn stop_pin(&self) {
+        if self.pin.lock().expect("pin").take().is_some() {
+            log("stopped adding computers");
+            self.emit(event::Kind::Pin);
+        }
+    }
+
+    /// Counts a wrong guess against `pin`; too many end it.
+    pub fn wrong_pin(&self, pin: &str) {
+        let mut p = self.pin.lock().expect("pin");
+        let Some(cur) = p.as_mut().filter(|c| c.pin == pin) else { return };
+        cur.wrong += 1;
+        if cur.wrong >= MAX_WRONG_PINS {
+            log(format!("{} wrong PINs: stopped adding computers", cur.wrong));
+            *p = None;
+            drop(p);
+            self.emit(event::Kind::Pin);
+        }
+    }
+
+    /// Counts a computer that joined with `pin`.
+    pub fn joined_with_pin(&self, pin: &str) {
+        if let Some(cur) = self.pin.lock().expect("pin").as_mut().filter(|c| c.pin == pin) {
+            cur.added += 1;
+        }
+        self.emit(event::Kind::Pin);
     }
 
     pub fn send(&self, node_id: &str, msg: master_msg::Msg) -> bool {

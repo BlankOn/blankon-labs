@@ -1,0 +1,732 @@
+//! The Virtual Machines page: VMs on the master for preparing lab images by
+//! hand, their disk-only snapshots, and a window with a VM's screen.
+
+use crate::rt::run;
+use crate::ui::Ui;
+use crate::vnc::VncView;
+use adw::prelude::*;
+use gtk::{gio, glib};
+use labproto::vm_action_request::Action;
+use labproto::{CreateVmRequest, VmInfo, VmState};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+thread_local! {
+    /// Open screen windows, one per VM.
+    static SCREENS: RefCell<HashMap<String, adw::Window>> = RefCell::new(HashMap::new());
+}
+
+pub fn install(ui: &Rc<Ui>) {
+    plain(ui, "vm-new", new_vm);
+    with_name(ui, "vm-start", |ui, n| action(ui, n, Action::Start, "Couldn’t start"));
+    with_name(ui, "vm-shutdown", |ui, n| action(ui, n, Action::Shutdown, "Couldn’t shut down"));
+    with_name(ui, "vm-force-off", force_off);
+    with_name(ui, "vm-delete", delete_vm);
+    with_name(ui, "vm-screen", open_screen);
+    with_name(ui, "vm-snapshot", take_snapshot);
+    with_name(ui, "vm-iso", choose_iso);
+    with_name(ui, "vm-eject", |ui, n| set_iso(ui, n, String::new()));
+    // Target: "<vm>/<snapshot id>".
+    with_name(ui, "snapshot-restore", restore_snapshot);
+    with_name(ui, "snapshot-delete", delete_snapshot);
+}
+
+fn plain(ui: &Rc<Ui>, name: &str, f: fn(Rc<Ui>)) {
+    let a = gio::SimpleAction::new(name, None);
+    let ui2 = ui.clone();
+    a.connect_activate(move |_, _| f(ui2.clone()));
+    ui.window.add_action(&a);
+}
+
+fn with_name(ui: &Rc<Ui>, name: &str, f: fn(Rc<Ui>, String)) {
+    let a = gio::SimpleAction::new(name, Some(glib::VariantTy::STRING));
+    let ui2 = ui.clone();
+    a.connect_activate(move |_, p| {
+        if let Some(s) = p.and_then(|p| p.get::<String>()) {
+            f(ui2.clone(), s);
+        }
+    });
+    ui.window.add_action(&a);
+}
+
+fn state_text(s: VmState) -> &'static str {
+    match s {
+        VmState::Off | VmState::Unspecified => "Off",
+        VmState::Starting => "Starting…",
+        VmState::Running => "Running",
+        VmState::Paused => "Paused",
+        VmState::Stopping => "Shutting down…",
+    }
+}
+
+fn gb(bytes: u64) -> String {
+    let g = bytes as f64 / 1e9;
+    if g < 10.0 {
+        format!("{g:.1} GB")
+    } else {
+        format!("{g:.0} GB")
+    }
+}
+
+fn specs(v: &VmInfo) -> String {
+    let mem = if v.memory_mb.is_multiple_of(1024) { format!("{} GB", v.memory_mb / 1024) } else { format!("{} MB", v.memory_mb) };
+    format!(
+        "{} · {mem} memory · {} CPU{} · {} GB disk ({} used)",
+        state_text(v.state()),
+        v.cpus,
+        if v.cpus == 1 { "" } else { "s" },
+        v.disk_gb,
+        gb(v.disk_used_bytes)
+    )
+}
+
+fn when(t: i64) -> String {
+    glib::DateTime::from_unix_local(t)
+        .and_then(|d| d.format("%e %b, %H:%M"))
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+}
+
+fn item(label: &str, action: &str, target: &str) -> gio::MenuItem {
+    let i = gio::MenuItem::new(Some(label), None);
+    i.set_action_and_target_value(Some(action), Some(&target.to_variant()));
+    i
+}
+
+/// What the page shows depends on this; it is rebuilt only when it changes
+/// (so an open menu survives unrelated updates).
+pub fn shape(vms: &[VmInfo]) -> String {
+    vms.iter()
+        .map(|v| {
+            let snaps: Vec<&str> = v.snapshots.iter().map(|s| s.id.as_str()).collect();
+            format!("{}|{}|{}|{}|{}|{}", v.name, v.state, v.iso, v.memory_mb, v.disk_gb, snaps.join(","))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub fn render(container: &gtk::Box, vms: &[VmInfo]) {
+    while let Some(c) = container.first_child() {
+        container.remove(&c);
+    }
+    if vms.is_empty() {
+        let add = gtk::Button::builder()
+            .label("New Virtual Machine")
+            .action_name("win.vm-new")
+            .halign(gtk::Align::Center)
+            .css_classes(["pill", "suggested-action"])
+            .build();
+        container.append(
+            &adw::StatusPage::builder()
+                .icon_name("computer-symbolic")
+                .title("No Virtual Machines")
+                .description(
+                    "Prepare a lab computer by hand in a virtual machine: install software, set up the desktop, \
+                     and take snapshots to undo mistakes.",
+                )
+                .child(&add)
+                .vexpand(true)
+                .build(),
+        );
+        return;
+    }
+    for v in vms {
+        container.append(&vm_group(v));
+    }
+}
+
+fn vm_group(v: &VmInfo) -> adw::PreferencesGroup {
+    let name = v.name.as_str();
+    let group = adw::PreferencesGroup::builder().title(name).description(specs(v)).build();
+
+    let suffix = gtk::Box::builder().spacing(6).valign(gtk::Align::Center).build();
+    match v.state() {
+        VmState::Off | VmState::Unspecified => suffix.append(
+            &gtk::Button::builder()
+                .label("Start")
+                .action_name("win.vm-start")
+                .action_target(&name.to_variant())
+                .css_classes(["suggested-action"])
+                .build(),
+        ),
+        VmState::Starting | VmState::Stopping => suffix.append(&adw::Spinner::new()),
+        VmState::Running | VmState::Paused => suffix.append(
+            &gtk::Button::builder()
+                .label("Open Screen")
+                .action_name("win.vm-screen")
+                .action_target(&name.to_variant())
+                .css_classes(["suggested-action"])
+                .build(),
+        ),
+    }
+    let off = matches!(v.state(), VmState::Off | VmState::Unspecified);
+    let menu = gio::Menu::new();
+    if !off {
+        let power = gio::Menu::new();
+        power.append_item(&item("_Shut Down", "win.vm-shutdown", name));
+        power.append_item(&item("_Force Off…", "win.vm-force-off", name));
+        menu.append_section(None, &power);
+    }
+    let media = gio::Menu::new();
+    media.append_item(&item("_Insert Installer ISO…", "win.vm-iso", name));
+    if !v.iso.is_empty() {
+        media.append_item(&item("_Eject ISO", "win.vm-eject", name));
+    }
+    menu.append_section(None, &media);
+    if off {
+        let danger = gio::Menu::new();
+        danger.append_item(&item("_Delete…", "win.vm-delete", name));
+        menu.append_section(None, &danger);
+    }
+    suffix.append(
+        &gtk::MenuButton::builder()
+            .icon_name("view-more-symbolic")
+            .menu_model(&menu)
+            .tooltip_text("More")
+            .css_classes(["flat"])
+            .build(),
+    );
+    group.set_header_suffix(Some(&suffix));
+
+    if !v.iso.is_empty() {
+        let file = std::path::Path::new(&v.iso).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+        let row = adw::ActionRow::builder()
+            .title("Installer ISO")
+            .subtitle(if file.is_empty() { v.iso.clone() } else { file })
+            .use_markup(false)
+            .build();
+        row.add_prefix(&gtk::Image::from_icon_name("media-optical-symbolic"));
+        row.add_suffix(
+            &gtk::Button::builder()
+                .label("Eject")
+                .valign(gtk::Align::Center)
+                .css_classes(["flat"])
+                .action_name("win.vm-eject")
+                .action_target(&name.to_variant())
+                .build(),
+        );
+        group.add(&row);
+    }
+
+    for s in v.snapshots.iter().rev() {
+        let target = format!("{name}/{}", s.id);
+        let row = adw::ActionRow::builder()
+            .title(&s.label)
+            .subtitle(format!(
+                "{} · {}{}",
+                when(s.created),
+                gb(s.size_bytes),
+                if s.consistent { "" } else { " · may miss the last seconds of changes" }
+            ))
+            .use_markup(false)
+            .build();
+        row.add_prefix(&gtk::Image::from_icon_name("camera-photo-symbolic"));
+        row.add_suffix(
+            &gtk::Button::builder()
+                .label("Restore…")
+                .valign(gtk::Align::Center)
+                .css_classes(["flat"])
+                .action_name("win.snapshot-restore")
+                .action_target(&target.to_variant())
+                .build(),
+        );
+        row.add_suffix(
+            &gtk::Button::builder()
+                .icon_name("user-trash-symbolic")
+                .tooltip_text("Delete Snapshot")
+                .valign(gtk::Align::Center)
+                .css_classes(["flat"])
+                .action_name("win.snapshot-delete")
+                .action_target(&target.to_variant())
+                .build(),
+        );
+        group.add(&row);
+    }
+    let snap = adw::ButtonRow::builder()
+        .title("Take Snapshot…")
+        .start_icon_name("camera-photo-symbolic")
+        .action_name("win.vm-snapshot")
+        .action_target(&name.to_variant())
+        .build();
+    group.add(&snap);
+    group
+}
+
+// ------------------------------------------------------------------ actions
+
+fn call<F, Fut, T>(ui: &Rc<Ui>, what: &'static str, f: F, done: impl FnOnce(&Rc<Ui>, T) + 'static)
+where
+    F: FnOnce(labclient::Client) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = anyhow::Result<T>> + Send + 'static,
+    T: Send + 'static,
+{
+    let ui = ui.clone();
+    glib::spawn_future_local(async move {
+        let c = match ui.client() {
+            Ok(c) => c,
+            Err(e) => return ui.error(what, &e),
+        };
+        match run(f(c)).await {
+            Ok(v) => done(&ui, v),
+            Err(e) => ui.error(what, &e),
+        }
+    });
+}
+
+fn action(ui: Rc<Ui>, name: String, a: Action, what: &'static str) {
+    call(&ui, what, move |c| async move { c.vm_action(&name, a).await }, |_, _| {});
+}
+
+fn vm(ui: &Ui, name: &str) -> Option<VmInfo> {
+    ui.data(|d| d.vms.iter().find(|v| v.name == name).cloned())
+}
+
+fn force_off(ui: Rc<Ui>, name: String) {
+    let ui2 = ui.clone();
+    let n2 = name.clone();
+    crate::actions::confirm(
+        &ui,
+        &format!("Force {name} Off?"),
+        "Like pulling the plug: unsaved work in the virtual machine is lost, and its disk may need checking at the next start.",
+        ("off", "_Force Off"),
+        true,
+        None,
+        move || action(ui2.clone(), n2.clone(), Action::ForceOff, "Couldn’t force off"),
+    );
+}
+
+fn delete_vm(ui: Rc<Ui>, name: String) {
+    let snaps = vm(&ui, &name).map(|v| v.snapshots.len()).unwrap_or(0);
+    let body = match snaps {
+        0 => "Its disk is deleted. This can’t be undone.".to_string(),
+        1 => "Its disk and its snapshot are deleted. This can’t be undone.".to_string(),
+        n => format!("Its disk and its {n} snapshots are deleted. This can’t be undone."),
+    };
+    let ui2 = ui.clone();
+    let n2 = name.clone();
+    crate::actions::confirm(&ui, &format!("Delete {name}?"), &body, ("delete", "_Delete"), true, None, move || {
+        let n3 = n2.clone();
+        call(&ui2, "Couldn’t delete", move |c| async move { c.vm_action(&n3, Action::Delete).await }, {
+            let n = n2.clone();
+            move |ui, _| ui.toast(format!("Deleted {n}"))
+        });
+    });
+}
+
+fn split_target(t: &str) -> Option<(String, String)> {
+    let (vm, id) = t.split_once('/')?;
+    Some((vm.to_string(), id.to_string()))
+}
+
+fn snapshot_label(ui: &Ui, vm_name: &str, id: &str) -> String {
+    vm(ui, vm_name)
+        .and_then(|v| v.snapshots.into_iter().find(|s| s.id == id))
+        .map(|s| s.label)
+        .unwrap_or_else(|| "this snapshot".into())
+}
+
+fn restore_snapshot(ui: Rc<Ui>, target: String) {
+    let Some((name, id)) = split_target(&target) else { return };
+    let label = snapshot_label(&ui, &name, &id);
+    let running = vm(&ui, &name).is_some_and(|v| !matches!(v.state(), VmState::Off | VmState::Unspecified));
+    let mut body = format!("The disk goes back to how it was at “{label}”. Changes made since then are lost.");
+    if running {
+        body += &format!("\n\n{name} is running: it is forced off first.");
+    }
+    let ui2 = ui.clone();
+    crate::actions::confirm(&ui, &format!("Restore {name}?"), &body, ("restore", "_Restore"), true, None, move || {
+        let (n, i) = (name.clone(), id.clone());
+        call(
+            &ui2,
+            "Couldn’t restore",
+            move |c| async move {
+                if running {
+                    c.vm_action(&n, Action::ForceOff).await?;
+                }
+                c.restore_snapshot(&n, &i).await
+            },
+            {
+                let (n, l) = (name.clone(), label.clone());
+                move |ui, _| ui.toast(format!("{n} is back at “{l}”"))
+            },
+        );
+    });
+}
+
+fn delete_snapshot(ui: Rc<Ui>, target: String) {
+    let Some((name, id)) = split_target(&target) else { return };
+    let label = snapshot_label(&ui, &name, &id);
+    let ui2 = ui.clone();
+    crate::actions::confirm(
+        &ui,
+        &format!("Delete “{label}”?"),
+        "The virtual machine can no longer go back to this snapshot.",
+        ("delete", "_Delete"),
+        true,
+        None,
+        move || {
+            let (n, i) = (name.clone(), id.clone());
+            call(&ui2, "Couldn’t delete the snapshot", move |c| async move { c.delete_snapshot(&n, &i).await }, |_, _| {});
+        },
+    );
+}
+
+fn take_snapshot(ui: Rc<Ui>, name: String) {
+    let parent = SCREENS.with(|s| s.borrow().get(&name).cloned());
+    let body = match vm(&ui, &name) {
+        Some(v) if !matches!(v.state(), VmState::Off | VmState::Unspecified) && !v.guest_agent => {
+            "Saves the disk as it is now, so you can go back to it. A running VM pauses for a moment.\n\n\
+             Files saved in the last seconds may be missing: install qemu-guest-agent in the VM so it \
+             can flush its disks first, or shut it down."
+        }
+        _ => "Saves the disk as it is now, so you can go back to it. A running VM pauses for a moment.",
+    };
+    let label = adw::EntryRow::builder().title("Name").build();
+    let list = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).css_classes(["boxed-list"]).build();
+    list.append(&label);
+    let d = adw::AlertDialog::builder()
+        .heading(format!("Snapshot of {name}"))
+        .body(body)
+        .extra_child(&list)
+        .build();
+    d.add_response("cancel", "_Cancel");
+    d.add_response("take", "_Take Snapshot");
+    d.set_response_appearance("take", adw::ResponseAppearance::Suggested);
+    d.set_default_response(Some("take"));
+    d.set_close_response("cancel");
+    d.set_response_enabled("take", false);
+    label.connect_changed(glib::clone!(
+        #[weak]
+        d,
+        move |e| d.set_response_enabled("take", !e.text().trim().is_empty())
+    ));
+    let take: Rc<dyn Fn()> = {
+        let (ui, label) = (ui.clone(), label.clone());
+        Rc::new(move || {
+            let (n, l) = (name.clone(), label.text().trim().to_string());
+            if l.is_empty() {
+                return;
+            }
+            ui.toast(format!("Taking a snapshot of {n}…"));
+            call(&ui, "Couldn’t take a snapshot", move |c| async move { c.take_snapshot(&n, &l).await }, |ui, s| {
+                ui.toast(format!("Snapshot “{}” saved", s.label))
+            });
+        })
+    };
+    {
+        let (d, take) = (d.clone(), take.clone());
+        label.connect_entry_activated(move |e| {
+            if !e.text().trim().is_empty() {
+                take();
+                d.close();
+            }
+        });
+    }
+    d.connect_response(None, move |_, r| {
+        if r == "take" {
+            take();
+        }
+    });
+    match parent {
+        Some(w) => d.present(Some(&w)),
+        None => d.present(Some(&ui.window)),
+    }
+}
+
+fn set_iso(ui: Rc<Ui>, name: String, iso: String) {
+    let ejecting = iso.is_empty();
+    call(&ui, "Couldn’t change the ISO", move |c| async move { c.set_vm_iso(&name, &iso).await }, move |ui, _| {
+        ui.toast(if ejecting { "ISO ejected; takes effect at the next start" } else { "ISO inserted; used at the next start" })
+    });
+}
+
+fn iso_filter() -> gio::ListStore {
+    let f = gtk::FileFilter::new();
+    f.set_name(Some("Disc images (ISO)"));
+    f.add_suffix("iso");
+    let all = gtk::FileFilter::new();
+    all.set_name(Some("All files"));
+    all.add_pattern("*");
+    let store = gio::ListStore::new::<gtk::FileFilter>();
+    store.append(&f);
+    store.append(&all);
+    store
+}
+
+fn choose_iso(ui: Rc<Ui>, name: String) {
+    let fd = gtk::FileDialog::builder().title("Choose an Installer ISO").filters(&iso_filter()).build();
+    let ui2 = ui.clone();
+    fd.open(Some(&ui.window), None::<&gio::Cancellable>, move |res| {
+        let Ok(file) = res else { return };
+        let Some(path) = file.path() else { return ui2.toast("Choose a file on this computer") };
+        set_iso(ui2.clone(), name.clone(), path.to_string_lossy().into_owned());
+    });
+}
+
+// ------------------------------------------------------------- new VM
+
+fn new_vm(ui: Rc<Ui>) {
+    let taken: Vec<String> = ui.data(|d| d.vms.iter().map(|v| v.name.clone()).collect());
+    let suggested = (1..100).map(|i| format!("image-{i}")).find(|n| !taken.contains(n)).unwrap_or_default();
+    let name = adw::EntryRow::builder().title("Name").text(&suggested).build();
+    let memory = adw::SpinRow::with_range(1.0, 64.0, 1.0);
+    memory.set_title("Memory (GB)");
+    memory.set_value(4.0);
+    let cpus = adw::SpinRow::with_range(1.0, 32.0, 1.0);
+    cpus.set_title("Processors");
+    cpus.set_value(2.0);
+    let disk = adw::SpinRow::with_range(8.0, 2000.0, 1.0);
+    disk.set_title("Disk (GB)");
+    disk.set_value(40.0);
+    let machine = adw::PreferencesGroup::new();
+    for w in [name.upcast_ref::<gtk::Widget>(), memory.upcast_ref(), cpus.upcast_ref(), disk.upcast_ref()] {
+        machine.add(w);
+    }
+
+    let source = adw::ComboRow::builder()
+        .title("Start From")
+        .model(&gtk::StringList::new(&["An installer ISO", "An existing disk image", "An empty disk"]))
+        .build();
+    let file_row = adw::ActionRow::builder().title("File").subtitle("None chosen").use_markup(false).build();
+    let choose = gtk::Button::builder().label("Choose…").valign(gtk::Align::Center).build();
+    file_row.add_suffix(&choose);
+    let start_group = adw::PreferencesGroup::new();
+    start_group.add(&source);
+    start_group.add(&file_row);
+
+    let page = adw::PreferencesPage::new();
+    page.add(&machine);
+    page.add(&start_group);
+    let create = gtk::Button::builder().label("_Create").use_underline(true).css_classes(["suggested-action"]).build();
+    let header = adw::HeaderBar::builder().show_end_title_buttons(false).show_start_title_buttons(false).build();
+    let cancel = gtk::Button::builder().label("_Cancel").use_underline(true).build();
+    header.pack_start(&cancel);
+    header.pack_end(&create);
+    let toolbar = adw::ToolbarView::new();
+    toolbar.add_top_bar(&header);
+    toolbar.set_content(Some(&page));
+    let dialog = adw::Dialog::builder()
+        .title("New Virtual Machine")
+        .content_width(480)
+        .content_height(560)
+        .child(&toolbar)
+        .build();
+
+    let chosen: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    let validate = {
+        let (name, source, chosen, create) = (name.clone(), source.clone(), chosen.clone(), create.clone());
+        move || {
+            let needs_file = source.selected() != 2;
+            create.set_sensitive(!name.text().trim().is_empty() && (!needs_file || chosen.borrow().is_some()));
+        }
+    };
+    validate();
+    {
+        let v = validate.clone();
+        name.connect_changed(move |_| v());
+    }
+    {
+        let (v, file_row, chosen) = (validate.clone(), file_row.clone(), chosen.clone());
+        source.connect_selected_notify(move |s| {
+            file_row.set_visible(s.selected() != 2);
+            *chosen.borrow_mut() = None;
+            file_row.set_subtitle("None chosen");
+            v();
+        });
+    }
+    {
+        let (ui, source, file_row, chosen, v, dialog) =
+            (ui.clone(), source.clone(), file_row.clone(), chosen.clone(), validate.clone(), dialog.clone());
+        choose.connect_clicked(move |_| {
+            let iso = source.selected() == 0;
+            let fd = gtk::FileDialog::builder()
+                .title(if iso { "Choose an Installer ISO" } else { "Choose a Disk Image" })
+                .build();
+            if iso {
+                fd.set_filters(Some(&iso_filter()));
+            }
+            let (ui, file_row, chosen, v) = (ui.clone(), file_row.clone(), chosen.clone(), v.clone());
+            let parent = dialog.root().and_downcast::<gtk::Window>();
+            fd.open(parent.as_ref(), None::<&gio::Cancellable>, move |res| {
+                let Ok(file) = res else { return };
+                let Some(path) = file.path() else { return ui.toast("Choose a file on this computer") };
+                let p = path.to_string_lossy().into_owned();
+                file_row.set_subtitle(&p);
+                *chosen.borrow_mut() = Some(p);
+                v();
+            });
+        });
+    }
+    let d2 = dialog.clone();
+    cancel.connect_clicked(move |_| {
+        d2.close();
+    });
+    let d3 = dialog.clone();
+    let ui_c = ui.clone();
+    create.connect_clicked(move |b| {
+        let ui = ui_c.clone();
+        let file = chosen.borrow().clone().unwrap_or_default();
+        let (iso, import_path) = match source.selected() {
+            0 => (file, String::new()),
+            1 => (String::new(), file),
+            _ => (String::new(), String::new()),
+        };
+        let req = CreateVmRequest {
+            name: name.text().trim().to_string(),
+            memory_mb: memory.value() as u32 * 1024,
+            cpus: cpus.value() as u32,
+            disk_gb: disk.value() as u32,
+            iso,
+            import_path,
+        };
+        let importing = !req.import_path.is_empty();
+        b.set_sensitive(false);
+        if importing {
+            ui.toast("Copying the disk image; this can take a few minutes…");
+        }
+        let (d, b) = (d3.clone(), b.clone());
+        let ui2 = ui.clone();
+        glib::spawn_future_local(async move {
+            let c = match ui2.client() {
+                Ok(c) => c,
+                Err(e) => return ui2.error("Couldn’t create", &e),
+            };
+            match run(async move { c.create_vm(req).await }).await {
+                Ok(v) => {
+                    d.close();
+                    ui2.toast(format!("Created {}", v.name));
+                }
+                Err(e) => {
+                    b.set_sensitive(true);
+                    ui2.error("Couldn’t create", &e);
+                }
+            }
+        });
+    });
+    dialog.present(Some(&ui.window));
+}
+
+// ------------------------------------------------------------- screen
+
+fn open_screen(ui: Rc<Ui>, name: String) {
+    if let Some(w) = SCREENS.with(|s| s.borrow().get(&name).cloned()) {
+        w.present();
+        return;
+    }
+    let view = Rc::new(VncView::new());
+    let status = adw::StatusPage::builder().title("Connecting…").build();
+    let connect_btn = gtk::Button::builder()
+        .label("Start and Connect")
+        .halign(gtk::Align::Center)
+        .css_classes(["pill", "suggested-action"])
+        .visible(false)
+        .build();
+    status.set_child(Some(&connect_btn));
+    let stack = gtk::Stack::new();
+    stack.add_named(&status, Some("status"));
+    stack.add_named(&view.widget(), Some("screen"));
+
+    let header = adw::HeaderBar::new();
+    let snap = gtk::Button::builder()
+        .icon_name("camera-photo-symbolic")
+        .tooltip_text("Take Snapshot…")
+        .action_name("win.vm-snapshot")
+        .action_target(&name.to_variant())
+        .build();
+    let cad = gtk::Button::builder().icon_name("input-keyboard-symbolic").tooltip_text("Send Ctrl+Alt+Del").build();
+    let power = gio::Menu::new();
+    power.append_item(&item("_Shut Down", "win.vm-shutdown", &name));
+    power.append_item(&item("_Force Off…", "win.vm-force-off", &name));
+    let power_btn = gtk::MenuButton::builder()
+        .icon_name("system-shutdown-symbolic")
+        .tooltip_text("Power")
+        .menu_model(&power)
+        .build();
+    header.pack_start(&power_btn);
+    header.pack_start(&cad);
+    header.pack_end(&snap);
+    let toolbar = adw::ToolbarView::new();
+    toolbar.add_top_bar(&header);
+    toolbar.set_content(Some(&stack));
+    let window = adw::Window::builder()
+        .title(format!("{name} — BlankOn Labs"))
+        .default_width(1100)
+        .default_height(760)
+        .content(&toolbar)
+        .build();
+    // The menu items and buttons use the main window's actions.
+    window.insert_action_group("win", Some(&ui.window.clone().upcast::<gio::ActionGroup>()));
+    SCREENS.with(|s| s.borrow_mut().insert(name.clone(), window.clone()));
+
+    let connect: Rc<dyn Fn(bool)> = {
+        let (ui, name, view, stack, status, connect_btn) =
+            (ui.clone(), name.clone(), view.clone(), stack.clone(), status.clone(), connect_btn.clone());
+        Rc::new(move |start: bool| {
+            status.set_title("Connecting…");
+            status.set_description(None);
+            connect_btn.set_visible(false);
+            stack.set_visible_child_name("status");
+            let (ui, name, view, stack, status, connect_btn) =
+                (ui.clone(), name.clone(), view.clone(), stack.clone(), status.clone(), connect_btn.clone());
+            glib::spawn_future_local(async move {
+                let c = match ui.client() {
+                    Ok(c) => c,
+                    Err(e) => return status.set_description(Some(&glib::markup_escape_text(&format!("{e:#}")))),
+                };
+                let n = name.clone();
+                let r = run(async move {
+                    if start {
+                        let off = c.vms().await?.iter().any(|v| v.name == n && v.state() == VmState::Off);
+                        if off {
+                            c.vm_action(&n, Action::Start).await?;
+                        }
+                    }
+                    c.vm_display(&n).await
+                })
+                .await;
+                match r {
+                    Ok(stream) => {
+                        // The guest draws its own pointer.
+                        view.widget().set_cursor_from_name(Some("none"));
+                        view.connect(stream);
+                        stack.set_visible_child_name("screen");
+                        view.widget().grab_focus();
+                    }
+                    Err(e) => {
+                        status.set_title(&format!("{name} Isn’t Running"));
+                        status.set_description(Some(&glib::markup_escape_text(&format!("{e:#}"))));
+                        connect_btn.set_visible(true);
+                    }
+                }
+            });
+        })
+    };
+    {
+        let (stack, status, connect_btn, name) = (stack.clone(), status.clone(), connect_btn.clone(), name.clone());
+        view.connect_closed(move |err| {
+            status.set_title(&format!("{name} Is Off"));
+            status.set_description(err.as_deref().map(|e| glib::markup_escape_text(e).to_string()).as_deref());
+            connect_btn.set_visible(true);
+            stack.set_visible_child_name("status");
+        });
+    }
+    {
+        let c = connect.clone();
+        connect_btn.connect_clicked(move |_| c(true));
+    }
+    {
+        let view = view.clone();
+        cad.connect_clicked(move |_| view.send_ctrl_alt_del());
+    }
+    {
+        let (view, name) = (view.clone(), name.clone());
+        window.connect_close_request(move |_| {
+            view.disconnect();
+            SCREENS.with(|s| s.borrow_mut().remove(&name));
+            glib::Propagation::Proceed
+        });
+    }
+    window.present();
+    connect(false);
+}

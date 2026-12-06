@@ -7,6 +7,8 @@ mod actions;
 mod fmt;
 mod rt;
 mod ui;
+mod vms;
+mod vnc;
 
 use adw::prelude::*;
 use gtk::{gio, glib};
@@ -27,7 +29,7 @@ const CSS: &str = "
   font-weight: bold;
   color: var(--accent-color, #3584e4);
 }
-.enroll-row label.title { font-family: monospace; font-size: 1.2em; font-weight: bold; letter-spacing: 2px; }
+.pin-code { font-family: monospace; font-size: 3.2em; font-weight: 800; letter-spacing: 6px; }
 .command {
   padding: 12px;
   border-radius: 12px;

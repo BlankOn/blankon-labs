@@ -4,6 +4,7 @@
 //! an image, and keeps a connection to the master to run its jobs.
 
 mod adopt;
+mod discover;
 mod facts;
 mod grub;
 mod layout;
@@ -50,21 +51,22 @@ enum Cmd {
         #[command(subcommand)]
         scope: ResetCmd,
     },
-    /// Ask the master to accept this node, and wait for an admin's approval.
+    /// Join the lab with the PIN shown in the BlankOn Labs app.
     Enroll {
-        /// Master address, e.g. 192.168.1.10 or master.lab:7443.
+        /// The 6-digit PIN. Asked for when left out.
         #[arg(long)]
-        master: String,
-        /// Enrollment token from `labctl token`.
+        pin: Option<String>,
+        /// The master's address, when it can't be found by broadcast (e.g. on
+        /// another network): host[:pairing port].
         #[arg(long)]
-        token: String,
-        /// The lab CA certificate (`labctl token --ca-out`).
-        #[arg(long)]
-        ca: String,
-        /// Replace an existing identity, e.g. after the node was removed on the master.
+        master: Option<String>,
+        /// Join again even though this computer already joined, e.g. after it
+        /// was removed in the app.
         #[arg(long)]
         force: bool,
     },
+    /// List the lab masters that answer on this network.
+    Discover,
     /// Stay connected to the master and run its jobs (labagent.service).
     Run,
     /// Print the facts reported to the master.
@@ -129,11 +131,34 @@ fn real_main() -> Result<()> {
             adopt::adopt(&Runner { dry_run }, &facts, !no_reboot && !dry_run)
         }
         Cmd::Status => status(),
-        Cmd::Enroll { master, token, ca, force } => {
+        Cmd::Enroll { pin, master, force } => {
             require_root()?;
             net::install_crypto();
-            tokio_main(net::enroll(&master, &token, &ca, force))
+            let pin = match pin {
+                Some(p) => p,
+                None => {
+                    use std::io::Write;
+                    print!("PIN shown in the BlankOn Labs app: ");
+                    std::io::stdout().flush()?;
+                    let mut line = String::new();
+                    std::io::stdin().read_line(&mut line)?;
+                    line
+                }
+            };
+            let pin: String = pin.chars().filter(|c| !c.is_whitespace() && *c != '-').collect();
+            tokio_main(net::enroll(&pin, master.as_deref(), force))
         }
+        Cmd::Discover => tokio_main(async {
+            let found = discover::discover(std::time::Duration::from_millis(1500)).await?;
+            if found.is_empty() {
+                println!("No lab master answered on UDP port {}.", discover::port());
+            }
+            for (ip, a) in found {
+                let state = if a.pairing { "adding computers now" } else { "not adding computers" };
+                println!("{}  {ip}  port {}  ({state})", a.name, a.port);
+            }
+            Ok(())
+        }),
         Cmd::Run => {
             require_root()?;
             net::install_crypto();

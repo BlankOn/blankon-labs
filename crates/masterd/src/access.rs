@@ -17,6 +17,35 @@ pub fn allowed(uid: u32) -> bool {
     uid == 0 || user_in_group(uid, GROUP).unwrap_or(false)
 }
 
+/// Whether the user `uid` could read `path` themselves: the daemon runs as
+/// root, so it must not open files for callers that they can't open.
+pub fn readable_by(uid: u32, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    if uid == 0 {
+        return true;
+    }
+    let Some(user) = user_by_uid(uid) else { return false };
+    let Ok(path) = path.canonicalize() else { return false };
+    let may = |meta: &std::fs::Metadata, bit: u32| {
+        let mode = meta.mode();
+        if meta.uid() == uid {
+            mode & (bit << 6) != 0
+        } else if in_group(&user, meta.gid()) {
+            mode & (bit << 3) != 0
+        } else {
+            mode & bit != 0
+        }
+    };
+    // Every directory on the way must be searchable, and the file readable.
+    for dir in path.ancestors().skip(1) {
+        match std::fs::metadata(dir) {
+            Ok(m) if may(&m, 0o1) => {}
+            _ => return false,
+        }
+    }
+    matches!(std::fs::metadata(&path), Ok(m) if m.is_file() && may(&m, 0o4))
+}
+
 struct User {
     name: CString,
     gid: libc::gid_t,
@@ -84,17 +113,22 @@ fn user_in_group(uid: u32, group: &str) -> Option<bool> {
     Some(in_group(&user, group_gid(group)?))
 }
 
+pub fn hostname() -> String {
+    let mut host = [0 as libc::c_char; 256];
+    if unsafe { libc::gethostname(host.as_mut_ptr(), host.len()) } != 0 {
+        return String::new();
+    }
+    unsafe { CStr::from_ptr(host.as_ptr()) }.to_string_lossy().into_owned()
+}
+
 /// Addresses lab computers can probably reach this PC by: its host name and
 /// its IPv4 addresses, leaving out loopback and container/VM bridges.
 pub fn detect_names() -> Vec<String> {
-    let mut names = Vec::new();
-    let mut host = [0 as libc::c_char; 256];
-    if unsafe { libc::gethostname(host.as_mut_ptr(), host.len()) } == 0 {
-        let h = unsafe { CStr::from_ptr(host.as_ptr()) }.to_string_lossy().into_owned();
-        if !h.is_empty() && h != "localhost" {
-            names.push(format!("{h}.local"));
-            names.push(h);
-        }
+    let mut names = vec![labproto::MASTER_TLS_NAME.to_string()];
+    let h = hostname();
+    if !h.is_empty() && h != "localhost" {
+        names.push(format!("{h}.local"));
+        names.push(h);
     }
     let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
     if unsafe { libc::getifaddrs(&mut ifap) } == 0 {
@@ -142,15 +176,15 @@ pub fn setup(data_dir: &Path, user: Option<&str>, names: Vec<String>) -> Result<
     }
 
     if data_dir.join("ca.key").exists() {
-        let pki = crate::pki::load(data_dir)?;
-        println!("The lab CA already exists, for: {}", pki.server_names().join(", "));
+        crate::pki::load(data_dir)?;
+        println!("The lab CA already exists.");
     } else {
         let names = if names.is_empty() { detect_names() } else { names };
         if names.is_empty() {
             bail!("couldn't find this PC's addresses; pass them with --name");
         }
         crate::pki::init(data_dir, &names)?;
-        println!("Created the lab CA. Lab computers can reach this PC as: {}", names.join(", "));
+        println!("Created the lab CA.");
     }
 
     if let Some(name) = user.filter(|u| *u != "root") {

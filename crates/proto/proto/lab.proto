@@ -1,9 +1,12 @@
 // BlankOn Labs protocol.
 //
 // Two services:
-//   Node  - agents -> master, over TLS on port 7443. Enroll needs no client
-//           certificate; Session requires the node's certificate.
+//   Node  - agents -> master. Session runs over TLS on port 7443 and requires
+//           the node's certificate. Pair runs over plain TCP on port 7444:
+//           SPAKE2 with the PIN protects it (labproto::pairing).
 //   Admin - labctl and the desktop app -> master, on a local Unix socket.
+//
+// Agents find the master by UDP broadcast on port 7444 (labproto::discovery).
 //
 // Images do NOT travel over gRPC: they go by multicast (udpcast) or a unicast
 // fallback, started by jobs on this channel (docs/image-transfer.md).
@@ -62,43 +65,49 @@ enum JobState {
 // -------------------------------------------------------------- node side
 
 service Node {
-  // A new node asks to join. The master answers Pending (with a code to show
-  // on screen), then Approved or Rejected once an admin decides. Calling
-  // again with request_id resumes after a dropped connection.
-  rpc Enroll(EnrollRequest) returns (stream EnrollReply);
+  // A new node joins with the PIN a teacher started for a room:
+  //   agent  -> start  {spake, facts}
+  //   master -> spake
+  //   agent  -> finish {csr, mac}      (proves the agent knows the PIN)
+  //   master -> done   {cert, ca, mac} (proves the master knows the PIN)
+  // A wrong PIN ends the call with PERMISSION_DENIED; no PIN running with
+  // FAILED_PRECONDITION.
+  rpc Pair(stream PairMsg) returns (stream PairReply);
 
   // An enrolled node stays connected. Jobs go down, results come back.
   rpc Session(stream AgentMsg) returns (stream MasterMsg);
 }
 
-message EnrollRequest {
-  string token = 1;
-  string csr_pem = 2;  // certificate request for the node's own key
-  Facts facts = 3;
-  string request_id = 4;
-}
-
-message EnrollReply {
-  oneof reply {
-    Pending pending = 1;
-    Approved approved = 2;
-    Rejected rejected = 3;
+message PairMsg {
+  oneof msg {
+    PairStart start = 1;
+    PairFinish finish = 2;
   }
 }
-
-message Pending {
-  string request_id = 1;
-  string code = 2;
+message PairStart {
+  bytes spake = 1;
+  Facts facts = 2;
+}
+message PairFinish {
+  string csr_pem = 1;  // certificate request for the node's own key
+  bytes mac = 2;
 }
 
-message Approved {
+message PairReply {
+  oneof reply {
+    bytes spake = 1;
+    PairDone done = 2;
+  }
+}
+message PairDone {
   string node_id = 1;
   string node_name = 2;
-  string cert_pem = 3;
-  string ca_pem = 4;
+  string room = 3;
+  string cert_pem = 4;
+  string ca_pem = 5;
+  uint32 master_port = 6;  // TLS port for Session
+  bytes mac = 7;
 }
-
-message Rejected { string reason = 1; }
 
 message AgentMsg {
   oneof msg {
@@ -141,20 +150,33 @@ message RunJob {
 service Admin {
   rpc ListNodes(Empty) returns (NodeList);
   rpc RemoveNode(NodeName) returns (Empty);
-  rpc ListEnrollments(Empty) returns (EnrollmentList);
-  rpc Approve(ApproveRequest) returns (NodeInfo);
-  rpc Reject(EnrollCode) returns (Empty);
-  rpc CreateToken(TokenRequest) returns (Token);
+  // Rename a node and/or move it to another room.
+  rpc UpdateNode(UpdateNodeRequest) returns (NodeInfo);
+  // Adding computers: one PIN at a time, for one room.
+  rpc StartPin(PinRequest) returns (PinInfo);
+  rpc GetPin(Empty) returns (PinInfo);  // empty pin when none is running
+  rpc StopPin(Empty) returns (Empty);
   rpc ListJobs(Empty) returns (JobList);
   rpc SubmitJob(SubmitJobRequest) returns (JobList);
   // Change notifications; clients reload what changed.
   rpc Watch(Empty) returns (stream Event);
+
+  // Virtual machines on the master, for preparing images by hand
+  // (docs/vm-golden-image.md). Snapshots are disk-only.
+  rpc ListVms(Empty) returns (VmList);
+  rpc CreateVm(CreateVmRequest) returns (VmInfo);
+  rpc VmAction(VmActionRequest) returns (Empty);
+  rpc SetVmIso(SetVmIsoRequest) returns (Empty);
+  rpc TakeSnapshot(TakeSnapshotRequest) returns (SnapshotInfo);
+  rpc RestoreSnapshot(SnapshotRef) returns (Empty);
+  rpc DeleteSnapshot(SnapshotRef) returns (Empty);
+  // The VM's screen: a VNC (RFB) byte stream in both directions. The first
+  // client message names the VM.
+  rpc VmDisplay(stream DisplayData) returns (stream DisplayData);
 }
 
 message Empty {}
 message NodeName { string name = 1; }
-message EnrollCode { string code = 1; }
-
 message NodeInfo {
   string id = 1;
   string name = 2;
@@ -165,29 +187,21 @@ message NodeInfo {
 }
 message NodeList { repeated NodeInfo nodes = 1; }
 
-message EnrollmentInfo {
-  string id = 1;
-  string code = 2;
-  Facts facts = 3;
-  int64 created_at = 4;
-  bool waiting = 5;  // the node is connected, waiting for an answer
-}
-message EnrollmentList { repeated EnrollmentInfo enrollments = 1; }
-
-message ApproveRequest {
-  string code = 1;
-  string name = 2;
-  string room = 3;
+message UpdateNodeRequest {
+  string name = 1;
+  string new_name = 2;  // empty: keep
+  string room = 3;      // empty: keep
 }
 
-message TokenRequest { uint32 hours = 1; }
-message Token {
-  string token = 1;
-  int64 expires_at = 2;
-  string ca_pem = 3;
-  // Addresses in the master's certificate: what nodes can use as --master.
-  repeated string master_addresses = 4;
-  uint32 master_port = 5;  // port nodes connect to
+message PinRequest {
+  string room = 1;
+  uint32 minutes = 2;  // 0: 60
+}
+message PinInfo {
+  string pin = 1;  // 6 digits; empty when no PIN is running
+  string room = 2;
+  int64 expires_at = 3;
+  uint32 added = 4;  // computers that joined with this PIN
 }
 
 message JobInfo {
@@ -209,12 +223,88 @@ message SubmitJobRequest {
   Job job = 3;
 }
 
+enum VmState {
+  VM_STATE_UNSPECIFIED = 0;
+  VM_STATE_OFF = 1;
+  VM_STATE_STARTING = 2;
+  VM_STATE_RUNNING = 3;
+  VM_STATE_PAUSED = 4;
+  VM_STATE_STOPPING = 5;
+}
+
+message SnapshotInfo {
+  string id = 1;
+  string label = 2;
+  int64 created = 3;
+  uint64 size_bytes = 4;
+  // Taken with the guest's filesystems frozen (qemu-guest-agent) or while
+  // off. Otherwise it holds what the guest had written to disk: like
+  // pulling the plug.
+  bool consistent = 5;
+}
+
+message VmInfo {
+  string name = 1;
+  VmState state = 2;
+  uint32 memory_mb = 3;
+  uint32 cpus = 4;
+  uint32 disk_gb = 5;
+  uint64 disk_used_bytes = 6;
+  string iso = 7;  // empty: none
+  bool uefi = 8;
+  int64 created = 9;
+  repeated SnapshotInfo snapshots = 10;  // oldest first
+  bool guest_agent = 11;  // qemu-guest-agent answers inside the VM
+}
+message VmList { repeated VmInfo vms = 1; }
+
+message CreateVmRequest {
+  string name = 1;
+  uint32 memory_mb = 2;
+  uint32 cpus = 3;
+  uint32 disk_gb = 4;
+  string iso = 5;          // install medium to attach; empty: none
+  string import_path = 6;  // existing disk image to copy; empty: blank disk
+}
+
+message VmActionRequest {
+  enum Action {
+    ACTION_UNSPECIFIED = 0;
+    ACTION_START = 1;
+    ACTION_SHUTDOWN = 2;   // ACPI, like pressing the power button
+    ACTION_FORCE_OFF = 3;  // like pulling the plug
+    ACTION_DELETE = 4;
+  }
+  string name = 1;
+  Action action = 2;
+}
+
+message SetVmIsoRequest {
+  string name = 1;
+  string iso = 2;  // empty: eject
+}
+
+message TakeSnapshotRequest {
+  string vm = 1;
+  string label = 2;
+}
+message SnapshotRef {
+  string vm = 1;
+  string id = 2;
+}
+
+message DisplayData {
+  string vm = 1;  // first message only
+  bytes data = 2;
+}
+
 message Event {
   enum Kind {
     KIND_UNSPECIFIED = 0;
     KIND_NODES = 1;
-    KIND_ENROLLMENTS = 2;
+    KIND_PIN = 2;
     KIND_JOBS = 3;
+    KIND_VMS = 4;
   }
   Kind kind = 1;
 }

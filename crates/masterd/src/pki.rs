@@ -41,7 +41,9 @@ pub fn init(dir: &Path, names: &[String]) -> Result<()> {
     let ca_cert = ca.self_signed(&ca_key)?;
 
     let server_key = KeyPair::generate()?;
-    let mut server = CertificateParams::new(names.to_vec())?;
+    let mut all = vec![labproto::MASTER_TLS_NAME.to_string()];
+    all.extend(names.iter().filter(|n| *n != labproto::MASTER_TLS_NAME).cloned());
+    let mut server = CertificateParams::new(all)?;
     server.distinguished_name = dn("BlankOn Labs master");
     server.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
     let server_cert = server.signed_by(&server_key, &ca_cert, &ca_key)?;
@@ -85,7 +87,23 @@ pub fn load(dir: &Path) -> Result<Pki> {
     let ca_cert = CertificateParams::from_ca_cert_pem(&ca_pem)?.self_signed(&ca_key)?;
     let server_pem = read(dir, SERVER_CERT)?;
     let server_key_pem = read(dir, SERVER_KEY)?;
-    Ok(Pki { ca_cert, ca_key, ca_pem, server_pem, server_key_pem })
+    let mut pki = Pki { ca_cert, ca_key, ca_pem, server_pem, server_key_pem };
+
+    // Agents check the name "labmaster", whatever address they use. A CA
+    // made before that gets a new server certificate (same key) once.
+    let mut names = pki.server_names();
+    if !names.iter().any(|n| n == labproto::MASTER_TLS_NAME) {
+        names.insert(0, labproto::MASTER_TLS_NAME.to_string());
+        let key = KeyPair::from_pem(&pki.server_key_pem)?;
+        let mut server = CertificateParams::new(names)?;
+        server.distinguished_name = dn("BlankOn Labs master");
+        server.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        pki.server_pem = server.signed_by(&key, &pki.ca_cert, &pki.ca_key)?.pem();
+        let tmp = dir.join(".server.pem.tmp");
+        std::fs::write(&tmp, &pki.server_pem)?;
+        std::fs::rename(&tmp, dir.join(SERVER_CERT))?;
+    }
+    Ok(pki)
 }
 
 impl Pki {
@@ -163,6 +181,6 @@ mod tests {
         let der = CertificateDer::from_pem_slice(cert_pem.as_bytes()).unwrap();
         assert_eq!(node_id_from_cert(&der).as_deref(), Some("node-1234"));
         assert!(init(dir.path(), &[]).is_err(), "must not overwrite an existing CA");
-        assert_eq!(pki.server_names(), vec!["10.0.2.2".to_string(), "localhost".to_string()]);
+        assert_eq!(pki.server_names(), vec!["labmaster".to_string(), "10.0.2.2".to_string(), "localhost".to_string()]);
     }
 }

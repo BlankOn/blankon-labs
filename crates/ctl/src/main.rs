@@ -21,28 +21,27 @@ struct Cli {
 enum Cmd {
     /// List nodes.
     Nodes,
-    /// Create an enrollment token and print what a node needs to enroll.
-    Token {
-        /// How long the token stays valid.
-        #[arg(long, default_value_t = 24)]
-        hours: u32,
-        /// Also write the CA certificate to this file.
-        #[arg(long)]
-        ca_out: Option<String>,
-    },
-    /// List nodes waiting for approval.
-    Pending,
-    /// Approve a waiting node.
-    Approve {
-        /// The code shown on the node.
-        code: String,
-        #[arg(long)]
-        name: String,
+    /// Start adding computers to a room: prints the PIN to enter on them.
+    Add {
         #[arg(long)]
         room: String,
+        /// How long the PIN works.
+        #[arg(long, default_value_t = 60)]
+        minutes: u32,
     },
-    /// Reject a waiting node.
-    Reject { code: String },
+    /// Show the running PIN, or stop it with --stop.
+    Pin {
+        #[arg(long)]
+        stop: bool,
+    },
+    /// Rename a computer and/or move it to another room.
+    Edit {
+        name: String,
+        #[arg(long = "name")]
+        new_name: Option<String>,
+        #[arg(long)]
+        room: Option<String>,
+    },
     /// Remove a node; its certificate stops working.
     Remove { name: String },
     /// Reset nodes' systems to an image (they reboot).
@@ -69,8 +68,60 @@ enum Cmd {
     },
     /// Recent jobs.
     Jobs,
+    /// List virtual machines.
+    Vms,
+    /// Manage a virtual machine.
+    Vm {
+        #[command(subcommand)]
+        cmd: VmCmd,
+    },
     /// Print changes as they happen.
     Watch,
+}
+
+#[derive(Subcommand)]
+enum VmCmd {
+    /// Create a VM from an installer ISO, an existing disk image, or blank.
+    Create {
+        name: String,
+        #[arg(long, conflicts_with = "import")]
+        iso: Option<PathBuf>,
+        #[arg(long)]
+        import: Option<PathBuf>,
+        /// Memory in GB.
+        #[arg(long, default_value_t = 4)]
+        memory: u32,
+        #[arg(long, default_value_t = 2)]
+        cpus: u32,
+        /// Disk size in GB.
+        #[arg(long, default_value_t = 40)]
+        disk: u32,
+    },
+    Start { name: String },
+    /// ACPI shutdown, like pressing the power button.
+    Shutdown { name: String },
+    /// Like pulling the plug.
+    Off { name: String },
+    Delete { name: String },
+    /// Attach an installer ISO (used at the next start); without --iso, eject.
+    Iso {
+        name: String,
+        #[arg(long)]
+        iso: Option<PathBuf>,
+    },
+    /// Save the disk as it is now.
+    Snapshot { name: String, label: String },
+    /// Go back to a snapshot (the VM must be off).
+    Restore { name: String, id: String },
+    /// Delete a snapshot.
+    Forget { name: String, id: String },
+}
+
+fn abs(p: Option<PathBuf>) -> Result<String> {
+    Ok(match p {
+        Some(p) => std::path::absolute(&p)?.to_string_lossy().into_owned(),
+        None => String::new(),
+    })
 }
 
 #[derive(Args)]
@@ -117,6 +168,12 @@ fn ago(t: i64) -> String {
     }
 }
 
+fn print_pin(p: &labproto::PinInfo) {
+    let left = (p.expires_at - SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)) / 60;
+    println!("Adding computers to {}: PIN {}  ({} added, {left} min left)", p.room, p.pin, p.added);
+    println!("On each computer: sudo labagent enroll --pin {}", p.pin);
+}
+
 async fn run() -> Result<()> {
     let cli = Cli::parse();
     let socket = cli.socket.map(PathBuf::from).unwrap_or_else(labclient::default_socket);
@@ -125,7 +182,7 @@ async fn run() -> Result<()> {
         Cmd::Nodes => {
             let nodes = c.nodes().await?;
             if nodes.is_empty() {
-                println!("No nodes yet. Create a token with `labctl token` and enroll one.");
+                println!("No nodes yet. Start adding computers with `labctl add --room <room>`.");
             }
             println!("{:<10} {:<8} {:<8} {:<14} {:<10} {:<10} USERS", "NAME", "ROOM", "STATE", "HOST", "ROOT", "PHASE");
             for n in nodes {
@@ -143,47 +200,24 @@ async fn run() -> Result<()> {
                 );
             }
         }
-        Cmd::Token { hours, ca_out } => {
-            let t = c.create_token(hours).await?;
-            println!("Token: {}  (valid {hours}h)", t.token);
-            match ca_out {
-                Some(path) => {
-                    std::fs::write(&path, &t.ca_pem)?;
-                    println!("CA certificate written to {path}");
-                }
-                None => println!("Write the CA certificate to a file with --ca-out, and copy it to the node."),
-            }
-            let mut master = t.master_addresses.first().cloned().unwrap_or_else(|| "<master-address>".into());
-            if t.master_port != 0 && t.master_port != u32::from(labproto::MASTER_PORT) {
-                master = format!("{master}:{}", t.master_port);
-            }
-            println!("On the node: sudo labagent enroll --master {master} --token {} --ca <ca file>", t.token);
+        Cmd::Add { room, minutes } => {
+            let p = c.start_pin(&room, minutes).await?;
+            print_pin(&p);
         }
-        Cmd::Pending => {
-            let list = c.enrollments().await?;
-            if list.is_empty() {
-                println!("No nodes waiting.");
-            }
-            for e in list {
-                let f = e.facts.clone().unwrap_or_default();
-                let macs: Vec<_> = f.links.iter().map(|l| l.mac.as_str()).collect();
-                println!(
-                    "{}  {:<14} {}  {}{}",
-                    e.code,
-                    f.hostname,
-                    macs.join(","),
-                    ago(e.created_at),
-                    if e.waiting { "" } else { "  (node not connected)" }
-                );
-            }
+        Cmd::Pin { stop: true } => {
+            c.stop_pin().await?;
+            println!("Stopped adding computers.");
         }
-        Cmd::Approve { code, name, room } => {
-            let n = c.approve(&code, &name, &room).await?;
-            println!("Approved {code} as {} in room {}.", n.name, n.room);
-        }
-        Cmd::Reject { code } => {
-            c.reject(&code).await?;
-            println!("Rejected {code}.");
+        Cmd::Pin { stop: false } => match c.pin().await? {
+            Some(p) => print_pin(&p),
+            None => println!("Not adding computers. Start with `labctl add --room <room>`."),
+        },
+        Cmd::Edit { name, new_name, room } => {
+            if new_name.is_none() && room.is_none() {
+                bail!("give --name and/or --room");
+            }
+            let n = c.update_node(&name, new_name.as_deref().unwrap_or(""), room.as_deref().unwrap_or("")).await?;
+            println!("{name} is now {} in {}.", n.name, n.room);
         }
         Cmd::Remove { name } => {
             c.remove_node(&name).await?;
@@ -194,6 +228,55 @@ async fn run() -> Result<()> {
         }
         Cmd::Reboot { target, wait } => submit(&c, target.into_target()?, Job::reboot(), wait).await?,
         Cmd::Poweroff { target } => submit(&c, target.into_target()?, Job::poweroff(), false).await?,
+        Cmd::Vms => {
+            let vms = c.vms().await?;
+            if vms.is_empty() {
+                println!("No virtual machines. Create one with `labctl vm create`.");
+            }
+            for v in vms {
+                println!(
+                    "{:<16} {:<9} {} MB, {} CPU, {} GB disk ({:.1} GB used){}",
+                    v.name,
+                    format!("{:?}", v.state()).to_lowercase(),
+                    v.memory_mb,
+                    v.cpus,
+                    v.disk_gb,
+                    v.disk_used_bytes as f64 / 1e9,
+                    if v.iso.is_empty() { String::new() } else { format!(", ISO {}", v.iso) }
+                );
+                for s in v.snapshots {
+                    println!("    {}  {}  ({})", s.id, s.label, ago(s.created));
+                }
+            }
+        }
+        Cmd::Vm { cmd } => {
+            use labproto::vm_action_request::Action;
+            match cmd {
+                VmCmd::Create { name, iso, import, memory, cpus, disk } => {
+                    let req = labproto::CreateVmRequest {
+                        name,
+                        memory_mb: memory * 1024,
+                        cpus,
+                        disk_gb: disk,
+                        iso: abs(iso)?,
+                        import_path: abs(import)?,
+                    };
+                    let v = c.create_vm(req).await?;
+                    println!("Created {} ({} GB disk).", v.name, v.disk_gb);
+                }
+                VmCmd::Start { name } => c.vm_action(&name, Action::Start).await?,
+                VmCmd::Shutdown { name } => c.vm_action(&name, Action::Shutdown).await?,
+                VmCmd::Off { name } => c.vm_action(&name, Action::ForceOff).await?,
+                VmCmd::Delete { name } => c.vm_action(&name, Action::Delete).await?,
+                VmCmd::Iso { name, iso } => c.set_vm_iso(&name, &abs(iso)?).await?,
+                VmCmd::Snapshot { name, label } => {
+                    let s = c.take_snapshot(&name, &label).await?;
+                    println!("Snapshot {} \"{}\" saved.", s.id, s.label);
+                }
+                VmCmd::Restore { name, id } => c.restore_snapshot(&name, &id).await?,
+                VmCmd::Forget { name, id } => c.delete_snapshot(&name, &id).await?,
+            }
+        }
         Cmd::Jobs => {
             println!("{:<5} {:<10} {:<26} {:<11} MESSAGE", "ID", "NODE", "JOB", "STATE");
             for j in c.jobs().await? {

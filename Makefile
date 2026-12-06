@@ -56,7 +56,7 @@ ifeq ($(DESTDIR),)
 	$(SBINDIR)/labmasterd setup $${SUDO_USER:+--user $$SUDO_USER}
 	@echo
 	@echo "Open \"BlankOn Labs\" from the app menu (or run labmaster)."
-	@echo "If a firewall is on, open TCP port 7443 to the lab network."
+	@echo "If a firewall is on, open TCP 7443 and TCP+UDP 7444 to the lab network."
 endif
 
 uninstall:

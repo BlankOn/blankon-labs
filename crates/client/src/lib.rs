@@ -5,8 +5,9 @@ use anyhow::{Context, Result};
 use hyper_util::rt::TokioIo;
 use labproto::admin_client::AdminClient;
 use labproto::{
-    ApproveRequest, EnrollCode, EnrollmentInfo, Event, Job, JobInfo, NodeInfo, NodeName, SubmitJobRequest, Token,
-    TokenRequest,
+    vm_action_request, CreateVmRequest, DisplayData, Event, Job, JobInfo, NodeInfo, NodeName, PinInfo, PinRequest,
+    SetVmIsoRequest, SnapshotInfo, SnapshotRef, SubmitJobRequest, TakeSnapshotRequest, UpdateNodeRequest,
+    VmActionRequest, VmInfo,
 };
 use std::path::PathBuf;
 use tonic::transport::{Channel, Endpoint};
@@ -58,22 +59,26 @@ impl Client {
         Ok(())
     }
 
-    pub async fn enrollments(&self) -> Result<Vec<EnrollmentInfo>> {
-        Ok(self.inner.clone().list_enrollments(labproto::Empty {}).await.map_err(status)?.into_inner().enrollments)
+    /// Renames a node and/or moves it; empty strings keep the current value.
+    pub async fn update_node(&self, name: &str, new_name: &str, room: &str) -> Result<NodeInfo> {
+        let req = UpdateNodeRequest { name: name.into(), new_name: new_name.into(), room: room.into() };
+        Ok(self.inner.clone().update_node(req).await.map_err(status)?.into_inner())
     }
 
-    pub async fn approve(&self, code: &str, name: &str, room: &str) -> Result<NodeInfo> {
-        let req = ApproveRequest { code: code.into(), name: name.into(), room: room.into() };
-        Ok(self.inner.clone().approve(req).await.map_err(status)?.into_inner())
+    /// Starts adding computers to `room` (replacing a running PIN).
+    pub async fn start_pin(&self, room: &str, minutes: u32) -> Result<PinInfo> {
+        Ok(self.inner.clone().start_pin(PinRequest { room: room.into(), minutes }).await.map_err(status)?.into_inner())
     }
 
-    pub async fn reject(&self, code: &str) -> Result<()> {
-        self.inner.clone().reject(EnrollCode { code: code.into() }).await.map_err(status)?;
+    /// The running PIN, if any.
+    pub async fn pin(&self) -> Result<Option<PinInfo>> {
+        let p = self.inner.clone().get_pin(labproto::Empty {}).await.map_err(status)?.into_inner();
+        Ok((!p.pin.is_empty()).then_some(p))
+    }
+
+    pub async fn stop_pin(&self) -> Result<()> {
+        self.inner.clone().stop_pin(labproto::Empty {}).await.map_err(status)?;
         Ok(())
-    }
-
-    pub async fn create_token(&self, hours: u32) -> Result<Token> {
-        Ok(self.inner.clone().create_token(TokenRequest { hours }).await.map_err(status)?.into_inner())
     }
 
     pub async fn jobs(&self) -> Result<Vec<JobInfo>> {
@@ -83,6 +88,82 @@ impl Client {
     pub async fn submit(&self, target: Target, job: Job) -> Result<Vec<JobInfo>> {
         let req = SubmitJobRequest { nodes: target.nodes, room: target.room.unwrap_or_default(), job: Some(job) };
         Ok(self.inner.clone().submit_job(req).await.map_err(status)?.into_inner().jobs)
+    }
+
+    // ------------------------------------------------------------------ VMs
+
+    pub async fn vms(&self) -> Result<Vec<VmInfo>> {
+        Ok(self.inner.clone().list_vms(labproto::Empty {}).await.map_err(status)?.into_inner().vms)
+    }
+
+    pub async fn create_vm(&self, req: CreateVmRequest) -> Result<VmInfo> {
+        Ok(self.inner.clone().create_vm(req).await.map_err(status)?.into_inner())
+    }
+
+    pub async fn vm_action(&self, name: &str, action: vm_action_request::Action) -> Result<()> {
+        let req = VmActionRequest { name: name.into(), action: action as i32 };
+        self.inner.clone().vm_action(req).await.map_err(status)?;
+        Ok(())
+    }
+
+    /// Attaches an install medium (empty path: ejects it); used at next start.
+    pub async fn set_vm_iso(&self, name: &str, iso: &str) -> Result<()> {
+        self.inner.clone().set_vm_iso(SetVmIsoRequest { name: name.into(), iso: iso.into() }).await.map_err(status)?;
+        Ok(())
+    }
+
+    pub async fn take_snapshot(&self, vm: &str, label: &str) -> Result<SnapshotInfo> {
+        let req = TakeSnapshotRequest { vm: vm.into(), label: label.into() };
+        Ok(self.inner.clone().take_snapshot(req).await.map_err(status)?.into_inner())
+    }
+
+    pub async fn restore_snapshot(&self, vm: &str, id: &str) -> Result<()> {
+        self.inner.clone().restore_snapshot(SnapshotRef { vm: vm.into(), id: id.into() }).await.map_err(status)?;
+        Ok(())
+    }
+
+    pub async fn delete_snapshot(&self, vm: &str, id: &str) -> Result<()> {
+        self.inner.clone().delete_snapshot(SnapshotRef { vm: vm.into(), id: id.into() }).await.map_err(status)?;
+        Ok(())
+    }
+
+    /// The VM's screen as a VNC byte stream: returns one end of an in-memory
+    /// pipe, pumped to and from the master by a background task.
+    pub async fn vm_display(&self, vm: &str) -> Result<tokio::io::DuplexStream> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (ours, theirs) = tokio::io::duplex(256 * 1024);
+        let (mut rd, mut wr) = tokio::io::split(ours);
+        let (tx, rx) = tokio::sync::mpsc::channel::<DisplayData>(64);
+        tx.send(DisplayData { vm: vm.into(), data: Vec::new() }).await.ok();
+        let mut inbound = self
+            .inner
+            .clone()
+            .vm_display(tokio_stream::wrappers::ReceiverStream::new(rx))
+            .await
+            .map_err(status)?
+            .into_inner();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                match rd.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if tx.send(DisplayData { vm: String::new(), data: buf[..n].to_vec() }).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        tokio::spawn(async move {
+            while let Ok(Some(m)) = inbound.message().await {
+                if wr.write_all(&m.data).await.is_err() {
+                    break;
+                }
+            }
+            let _ = wr.shutdown().await;
+        });
+        Ok(theirs)
     }
 
     /// Change notifications. The stream ends when the master goes away.

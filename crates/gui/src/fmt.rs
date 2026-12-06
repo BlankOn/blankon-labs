@@ -1,5 +1,6 @@
 //! Text shown in the app.
 
+use gtk::glib;
 use labproto::{job, Facts, Job, JobState, NodeInfo};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -90,18 +91,21 @@ pub fn node_details(n: &NodeInfo) -> String {
     lines.join("\n")
 }
 
-/// Suggests a name for a new computer: its host name if free, else the next
-/// free "pc-NN".
-pub fn suggest_name(hostname: &str, taken: &[String]) -> String {
-    let free = |n: &str| !taken.iter().any(|t| t.eq_ignore_ascii_case(n));
-    let host_ok = !hostname.is_empty()
-        && hostname.len() <= 32
-        && hostname.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-        && !matches!(hostname, "localhost" | "debian");
-    if host_ok && free(hostname) {
-        return hostname.to_string();
+/// "482 913": easier to read out loud.
+pub fn pin(p: &str) -> String {
+    if p.len() == 6 {
+        format!("{} {}", &p[..3], &p[3..])
+    } else {
+        p.to_string()
     }
-    (1..1000).map(|i| format!("pc-{i:02}")).find(|n| free(n)).unwrap_or_default()
+}
+
+/// "13:05" for a unix time today.
+pub fn clock(t: i64) -> String {
+    glib::DateTime::from_unix_local(t)
+        .and_then(|d| d.format("%H:%M"))
+        .map(|s| s.to_string())
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -109,12 +113,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn suggests_free_names() {
-        let taken = vec!["pc-01".to_string(), "PC-02".to_string()];
-        assert_eq!(suggest_name("debian", &taken), "pc-03");
-        assert_eq!(suggest_name("lab-a7", &taken), "lab-a7");
-        assert_eq!(suggest_name("pc-01", &taken), "pc-03");
-        assert_eq!(suggest_name("bad name", &[]), "pc-01");
+    fn pins_read_well() {
+        assert_eq!(pin("482913"), "482 913");
     }
 
     #[test]
