@@ -256,15 +256,6 @@ fn vm_group(v: &VmInfo, deploy: Option<DeployInfo>, versions: Vec<VersionInfo>) 
             .sensitive(v.busy.is_empty() && !saving)
             .build(),
     );
-    suffix.append(
-        &gtk::Button::builder()
-            .label("Deploy")
-            .tooltip_text("Install a saved version on a room’s computers")
-            .action_name("win.vm-deploy")
-            .action_target(&name.to_variant())
-            .sensitive(versions.iter().any(|x| x.state() == VersionState::Ready))
-            .build(),
-    );
     match v.state() {
         VmState::Off | VmState::Unspecified => suffix.append(
             &gtk::Button::builder()
