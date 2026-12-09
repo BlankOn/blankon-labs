@@ -18,7 +18,7 @@ public sealed class TestPki
         req.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.KeyCertSign | X509KeyUsageFlags.CrlSign, true));
         Ca = req.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddYears(10));
         CaPem = Ca.ExportCertificatePem();
-        (Server, ServerPem, ServerKeyPem) = Issue("BlankOn Labs master", ["labmaster", "localhost"], ServerAuth);
+        (Server, ServerPem, ServerKeyPem) = Issue("BlankOn Labs master", ["bblabsmaster", "localhost"], ServerAuth);
         (Client, ClientPem, ClientKeyPem) = Issue("teacher budi", [], ClientAuth);
     }
 

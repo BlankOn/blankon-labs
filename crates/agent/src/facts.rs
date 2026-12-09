@@ -3,7 +3,7 @@
 use crate::layout::is_node_root;
 use crate::run::{output, Runner};
 use crate::{reset, state, system};
-use labproto::{Facts, NetLink};
+use bblabsproto::{Facts, NetLink};
 
 fn read_trim(path: &str) -> String {
     std::fs::read_to_string(path).map(|s| s.trim().to_string()).unwrap_or_default()

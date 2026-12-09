@@ -6,7 +6,7 @@ use crate::app::{log, App};
 use crate::capture;
 use crate::db::{VersionRow, VersionState};
 use anyhow::{anyhow, Context, Result};
-use labproto::event;
+use bblabsproto::event;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -184,7 +184,7 @@ pub async fn delete(app: &Arc<App>, vm: &str, version: u32) -> Result<()> {
 
 /// A version as shown: whether the master can still send it, and which
 /// computers have and run it.
-pub fn info(app: &App, v: VersionRow, nodes: &[crate::db::Node]) -> labproto::VersionInfo {
+pub fn info(app: &App, v: VersionRow, nodes: &[crate::db::Node]) -> bblabsproto::VersionInfo {
     let available = v.state == VersionState::Ready
         && app.db().streams_of(&v.image).map(|s| s.iter().any(|s| s.parent.is_empty())).unwrap_or(false);
     let have = nodes.iter().filter(|n| n.facts.images.contains(&v.image)).count() as u32;
@@ -193,12 +193,12 @@ pub fn info(app: &App, v: VersionRow, nodes: &[crate::db::Node]) -> labproto::Ve
     rooms.sort();
     rooms.dedup();
     let state = match v.state {
-        VersionState::Saving => labproto::VersionState::Saving,
-        VersionState::Ready => labproto::VersionState::Ready,
-        VersionState::Failed => labproto::VersionState::Failed,
-        VersionState::Deleted => labproto::VersionState::Deleted,
+        VersionState::Saving => bblabsproto::VersionState::Saving,
+        VersionState::Ready => bblabsproto::VersionState::Ready,
+        VersionState::Failed => bblabsproto::VersionState::Failed,
+        VersionState::Deleted => bblabsproto::VersionState::Deleted,
     };
-    labproto::VersionInfo {
+    bblabsproto::VersionInfo {
         vm: v.vm,
         version: v.version,
         image: v.image,

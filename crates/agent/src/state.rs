@@ -1,4 +1,4 @@
-//! Agent state on the `@agent` subvolume (/var/lib/labagent/state.json).
+//! Agent state on the `@agent` subvolume (/var/lib/bblabsagent/state.json).
 
 use crate::layout::STATE_DIR;
 use anyhow::{Context, Result};

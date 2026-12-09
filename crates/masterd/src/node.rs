@@ -9,10 +9,10 @@
 
 use crate::app::{log, App, ToAgent};
 use crate::pki::{node_id_from_cert, Pki};
-use labproto::discovery;
+use bblabsproto::discovery;
 use anyhow::{Context, Result};
-use labproto::node_server::{Node, NodeServer};
-use labproto::{
+use bblabsproto::node_server::{Node, NodeServer};
+use bblabsproto::{
     agent_msg, event, master_msg, pair_msg, pair_reply, AgentMsg, JobState, MasterMsg, PairDone, PairMsg, PairReply,
     Welcome, PROTOCOL_VERSION,
 };
@@ -64,7 +64,7 @@ pub async fn serve_pairing(app: Arc<App>, addr: std::net::SocketAddr) -> Result<
 /// Answers agents looking for a master on the network.
 pub async fn serve_discovery(app: Arc<App>, addr: std::net::SocketAddr) -> Result<()> {
     let sock = tokio::net::UdpSocket::bind(addr).await.with_context(|| format!("binding UDP {addr}"))?;
-    let ca = labproto::pairing::ca_fingerprint(&app.pki.ca_pem);
+    let ca = bblabsproto::pairing::ca_fingerprint(&app.pki.ca_pem);
     let name = crate::access::hostname();
     let mut buf = [0u8; 512];
     loop {
@@ -128,7 +128,7 @@ async fn pair(app: Arc<App>, mut inbound: Streaming<PairMsg>, tx: mpsc::Unbounde
             "no computers are being added right now: start adding computers in the BlankOn Labs app",
         ));
     };
-    let (exchange, msg) = labproto::pairing::start(&pin.pin);
+    let (exchange, msg) = bblabsproto::pairing::start(&pin.pin);
     let key = exchange.finish(&start.spake).map_err(Status::invalid_argument)?;
     let _ = tx.send(Ok(PairReply { reply: Some(pair_reply::Reply::Spake(msg)) }));
 
@@ -165,13 +165,13 @@ async fn pair(app: Arc<App>, mut inbound: Streaming<PairMsg>, tx: mpsc::Unbounde
 impl Node for NodeService {
     type PairStream = Out<PairReply>;
     type SessionStream = Out<MasterMsg>;
-    type FetchImageStream = Out<labproto::ImageChunk>;
-    type FetchAgentStream = Out<labproto::ImageChunk>;
+    type FetchImageStream = Out<bblabsproto::ImageChunk>;
+    type FetchAgentStream = Out<bblabsproto::ImageChunk>;
 
     /// An image stream file, from an offset, for nodes with a certificate.
     async fn fetch_agent(
         &self,
-        req: Request<labproto::FetchAgentRequest>,
+        req: Request<bblabsproto::FetchAgentRequest>,
     ) -> Result<Response<Self::FetchAgentStream>, Status> {
         let node_id = req
             .peer_certs()
@@ -188,20 +188,20 @@ impl Node for NodeService {
         }
         let data = std::fs::read(&prog.path).map_err(|e| Status::internal(e.to_string()))?;
         // The file may have changed between hashing and reading.
-        let mut h = labproto::stream::Hasher::default();
+        let mut h = bblabsproto::stream::Hasher::default();
         h.update(&data);
         if h.finish() != prog.sha256 {
             return Err(Status::unavailable("the master's agent is being replaced; try again"));
         }
         log(format!("{name} fetches the agent ({} bytes)", data.len()));
-        let chunks: Vec<Result<labproto::ImageChunk, Status>> =
-            data.chunks(256 * 1024).map(|c| Ok(labproto::ImageChunk { data: c.to_vec() })).collect();
+        let chunks: Vec<Result<bblabsproto::ImageChunk, Status>> =
+            data.chunks(256 * 1024).map(|c| Ok(bblabsproto::ImageChunk { data: c.to_vec() })).collect();
         Ok(Response::new(Box::pin(tokio_stream::iter(chunks))))
     }
 
     async fn fetch_image(
         &self,
-        req: Request<labproto::FetchImageRequest>,
+        req: Request<bblabsproto::FetchImageRequest>,
     ) -> Result<Response<Self::FetchImageStream>, Status> {
         let node_id = req
             .peer_certs()
@@ -236,7 +236,7 @@ impl Node for NodeService {
                 match file.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
-                        let chunk = labproto::ImageChunk { data: buf[..n].to_vec() };
+                        let chunk = bblabsproto::ImageChunk { data: buf[..n].to_vec() };
                         if tx.blocking_send(Ok(chunk)).is_err() {
                             break; // the node went away
                         }

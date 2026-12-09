@@ -1,5 +1,5 @@
 [package]
-name = "labmaster"
+name = "bblabsmaster"
 description = "BlankOn Labs master desktop app (GTK4 + libadwaita)"
 edition.workspace = true
 license.workspace = true
@@ -9,8 +9,8 @@ version.workspace = true
 tonic.workspace = true
 anyhow.workspace = true
 tokio.workspace = true
-labproto.workspace = true
-labclient.workspace = true
+bblabsproto.workspace = true
+bblabsclient.workspace = true
 async-channel = "2"
 gtk = { package = "gtk4", version = "0.11", features = ["v4_18"] }
 adw = { package = "libadwaita", version = "0.9", features = ["v1_8"] }

@@ -4,7 +4,7 @@
 //! its config is static: it boots `/@/vmlinuz`, the symlink Debian keeps to the
 //! newest kernel, so it works for whatever system `@` currently holds.
 
-use crate::layout::{FS_LABEL, ROOT};
+use crate::layout::ROOT;
 
 pub struct Config<'a> {
     /// Kernel arguments besides root= and rootflags=, e.g. "quiet".
@@ -42,18 +42,24 @@ pub fn label_of(image_file: &str) -> String {
 }
 
 pub fn render(c: &Config) -> String {
+    render_for(c, crate::layout::fs_label())
+}
+
+/// The boot menu for a filesystem labelled `fs`.
+fn render_for(c: &Config, fs: &str) -> String {
     let mut s = format!(
-        "# Written by labagent. Do not edit: update-grub is disabled on this node.\n\
+        "# Written by bblabsagent. Do not edit: update-grub is disabled on this node.\n\
          insmod part_gpt\n\
          insmod part_msdos\n\
          insmod btrfs\n\
-         search --no-floppy --label {FS_LABEL} --set=root\n\
+         search --no-floppy --label {fs} --set=root\n\
          set default=0\n\
          set timeout=3\n\
          \n"
     );
-    s += &entry(&title("BlankOn Labs", c.label), ROOT, "vmlinuz", "initrd.img", c.cmdline);
+    s += &entry(fs, &title("BlankOn Labs", c.label), ROOT, "vmlinuz", "initrd.img", c.cmdline);
     s += &entry(
+            fs,
         &format!("{} (previous kernel)", title("BlankOn Labs", c.label)),
         ROOT,
         "vmlinuz.old",
@@ -61,10 +67,11 @@ pub fn render(c: &Config) -> String {
         c.cmdline,
     );
     if let Some(sv) = c.previous_subvol {
-        s += &entry(&title("Previous system", c.previous_label), sv, "vmlinuz", "initrd.img", c.cmdline);
+        s += &entry(fs, &title("Previous system", c.previous_label), sv, "vmlinuz", "initrd.img", c.cmdline);
     }
     if let Some(sv) = c.fallback_subvol {
         s += &entry(
+            fs,
             "Fallback: system before adoption",
             sv,
             "vmlinuz",
@@ -75,8 +82,8 @@ pub fn render(c: &Config) -> String {
     s
 }
 
-fn entry(title: &str, subvol: &str, kernel: &str, initrd: &str, cmdline: &str) -> String {
-    let args = format!("root=LABEL={FS_LABEL} rootflags=subvol={subvol} ro {cmdline}");
+fn entry(fs: &str, title: &str, subvol: &str, kernel: &str, initrd: &str, cmdline: &str) -> String {
+    let args = format!("root=LABEL={fs} rootflags=subvol={subvol} ro {cmdline}");
     format!(
         "menuentry \"{title}\" {{\n\
          \x20   linux  /{subvol}/{kernel} {}\n\
@@ -92,13 +99,13 @@ mod tests {
 
     #[test]
     fn renders_static_config() {
-        let cfg = render(&Config { cmdline: "quiet", fallback_subvol: Some("@rootfs"), previous_subvol: None, label: "", previous_label: "" });
-        assert!(cfg.contains("search --no-floppy --label labroot --set=root"));
-        assert!(cfg.contains("linux  /@/vmlinuz root=LABEL=labroot rootflags=subvol=@ ro quiet"));
+        let cfg = render_for(&Config { cmdline: "quiet", fallback_subvol: Some("@rootfs"), previous_subvol: None, label: "", previous_label: "" }, "bblabsroot");
+        assert!(cfg.contains("search --no-floppy --label bblabsroot --set=root"));
+        assert!(cfg.contains("linux  /@/vmlinuz root=LABEL=bblabsroot rootflags=subvol=@ ro quiet"));
         assert!(cfg.contains("initrd /@/initrd.img.old"));
-        assert!(cfg.contains("linux  /@rootfs/vmlinuz root=LABEL=labroot rootflags=subvol=@rootfs ro quiet"));
+        assert!(cfg.contains("linux  /@rootfs/vmlinuz root=LABEL=bblabsroot rootflags=subvol=@rootfs ro quiet"));
         assert!(!cfg.contains("Previous system"));
-        let no_fallback = render(&Config { cmdline: "", fallback_subvol: None, previous_subvol: None, label: "", previous_label: "" });
+        let no_fallback = render_for(&Config { cmdline: "", fallback_subvol: None, previous_subvol: None, label: "", previous_label: "" }, "bblabsroot");
         assert!(!no_fallback.contains("Fallback"));
         assert!(no_fallback.contains("rootflags=subvol=@ ro\n"));
     }
@@ -106,15 +113,15 @@ mod tests {
     #[test]
     fn renders_previous_system() {
         let p = "@snapshots/pre-reset/2026-12-06T101500";
-        let cfg = render(&Config { cmdline: "quiet", fallback_subvol: Some("@rootfs"), previous_subvol: Some(p), label: "", previous_label: "" });
+        let cfg = render_for(&Config { cmdline: "quiet", fallback_subvol: Some("@rootfs"), previous_subvol: Some(p), label: "", previous_label: "" }, "bblabsroot");
         assert!(cfg.contains("menuentry \"Previous system\""));
-        let named = render(&Config {
+        let named = render_for(&Config {
             cmdline: "quiet",
             fallback_subvol: None,
             previous_subvol: Some(p),
             label: "image-1 - Added GIMP",
             previous_label: "image-1 - Fresh \"install\" $x",
-        });
+        }, "bblabsroot");
         assert!(named.contains("menuentry \"BlankOn Labs - image-1 - Added GIMP\""));
         assert!(named.contains("menuentry \"BlankOn Labs - image-1 - Added GIMP (previous kernel)\""));
         assert!(named.contains("menuentry \"Previous system - image-1 - Fresh install x\""));
@@ -125,7 +132,7 @@ mod tests {
             "Lab Komputer 1 - Ujian"
         );
         assert_eq!(label_of(""), "");
-        assert!(cfg.contains(&format!("linux  /{p}/vmlinuz root=LABEL=labroot rootflags=subvol={p} ro quiet")));
+        assert!(cfg.contains(&format!("linux  /{p}/vmlinuz root=LABEL=bblabsroot rootflags=subvol={p} ro quiet")));
         assert!(cfg.contains(&format!("initrd /{p}/initrd.img\n")));
         // The new system stays the default, the pre-adoption fallback stays too.
         assert!(cfg.find("\"BlankOn Labs\"").unwrap() < cfg.find("Previous system").unwrap());

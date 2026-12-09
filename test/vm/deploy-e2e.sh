@@ -1,5 +1,5 @@
 #!/bin/bash
-# End-to-end test of Deploy: a real labmasterd (as root: it mounts VM disks),
+# End-to-end test of Deploy: a real bblabsmasterd (as root: it mounts VM disks),
 # a VM on the master to prepare images in, and two lab computers (the bios
 # and uefi test VMs) on a bridged "lab network" so multicast reaches both.
 #
@@ -16,16 +16,16 @@ set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/../.." && pwd)
 WORK=$HERE/work
-AGENT=$REPO/target/x86_64-unknown-linux-musl/release/labagent
-MASTERD=$REPO/target/release/labmasterd
-LABCTL=$REPO/target/release/labctl
+AGENT=$REPO/target/x86_64-unknown-linux-musl/release/bblabsagent
+MASTERD=$REPO/target/release/bblabsmasterd
+BBLABSCTL=$REPO/target/release/bblabsctl
 
 M=$WORK/master-deploy
 MPORT=7743
 PPORT=7744
 BR=br-lab
 NET=10.77.5
-export LABMASTER_SOCKET=$M/labmaster.sock
+export BBLABSMASTER_SOCKET=$M/bblabsmaster.sock
 MNT=/run/labdeploy-test
 
 say() { printf '\n\033[1m### %s\033[0m\n' "$*"; }
@@ -63,10 +63,10 @@ start_vm() {
 	fw=$(fw_of "$n")
 	LAB_TAP=$(tap_of "$n") setsid "$HERE/run.sh" "$fw" </dev/null >/dev/null 2>&1 &
 }
-online() { "$LABCTL" nodes | grep -qE "^$1 +lab1 +online"; }
-runs() { "$LABCTL" nodes | awk -v n="$1" '$1 == n' | grep -q " $2 "; }
-deploy_state() { "$LABCTL" deploys | awk -v id="$1" '$1 == id { print $4 }'; }
-last_deploy() { "$LABCTL" deploys | awk 'NR == 2 { print $1 }'; }
+online() { "$BBLABSCTL" nodes | grep -qE "^$1 +lab1 +online"; }
+runs() { "$BBLABSCTL" nodes | awk -v n="$1" '$1 == n' | grep -q " $2 "; }
+deploy_state() { "$BBLABSCTL" deploys | awk -v id="$1" '$1 == id { print $4 }'; }
+last_deploy() { "$BBLABSCTL" deploys | awk 'NR == 2 { print $1 }'; }
 
 # Runs shell commands as root inside image-1's system (its disk, VM off).
 in_image() {
@@ -94,8 +94,8 @@ cleanup() {
 trap cleanup EXIT
 
 say "build"
-(cd "$REPO" && cargo build -q --release --target x86_64-unknown-linux-musl -p labagent &&
-	cargo build -q --release -p labmasterd -p labctl)
+(cd "$REPO" && cargo build -q --release --target x86_64-unknown-linux-musl -p bblabsagent &&
+	cargo build -q --release -p bblabsmasterd -p bblabsctl)
 command -v udp-sender >/dev/null || fail "udpcast is installed on this machine"
 
 say "lab network $BR ($NET.1/24, two taps) and a master"
@@ -111,15 +111,15 @@ done
 sudo rm -rf "$M" && mkdir -p "$M"
 sudo "$MASTERD" --data-dir "$M" init >/dev/null
 sudo sh -c 'echo $$ >"$1/master.pid"; exec "$2" --data-dir "$1" serve --listen 0.0.0.0:'$MPORT' --pair-listen 0.0.0.0:'$PPORT' --socket "$3" >"$1/master.log" 2>&1' \
-	sh "$M" "$MASTERD" "$LABMASTER_SOCKET" &
-eventually "master answers on its admin socket" 15 "$LABCTL" nodes
+	sh "$M" "$MASTERD" "$BBLABSMASTER_SOCKET" &
+eventually "master answers on its admin socket" 15 "$BBLABSCTL" nodes
 
 say "image-1: a VM on the master, from a clean install"
 (cd "$M" && apt-get download -q udpcast >/dev/null 2>&1) || fail "download the udpcast package"
 DEB=$(ls "$M"/udpcast_*.deb)
-"$LABCTL" vm create image-1 --import "$WORK/bios-clean.qcow2" --memory 2 --disk 20 >/dev/null
-check "image-1 can be deployed" "$LABCTL" check-deploy image-1
-"$LABCTL" check-deploy image-1
+"$BBLABSCTL" vm create image-1 --import "$WORK/bios-clean.qcow2" --memory 2 --disk 20 >/dev/null
+check "image-1 can be deployed" "$BBLABSCTL" check-deploy image-1
+"$BBLABSCTL" check-deploy image-1
 sudo cp "$DEB" "$M/vms/image-1/udpcast.deb"
 # What a teacher would do in the VM: install software, change things.
 in_image "cp $M/vms/image-1/udpcast.deb tmp/ && chroot . dpkg -i /tmp/udpcast.deb >/dev/null && rm tmp/udpcast.deb &&
@@ -136,7 +136,7 @@ for n in pc-a pc-b; do
 	: >"$WORK/run-$fw.log"
 	start_vm $n
 done
-"$LABCTL" add --room lab1 --minutes 30 >"$M/pin.txt"
+"$BBLABSCTL" add --room lab1 --minutes 30 >"$M/pin.txt"
 PIN=$(awk '/PIN/ { for (i = 1; i <= NF; i++) if ($i == "PIN") print $(i + 1) }' "$M/pin.txt" | head -1)
 for n in pc-a pc-b; do
 	wait_up $n
@@ -145,22 +145,22 @@ for n in pc-a pc-b; do
 	on $n "IF=\$(ip -o link | awk -F': ' '/52:54:00:77/ { print \$2 }'); printf 'auto %s\niface %s inet static\n  address $(ip_of $n)/24\n' \$IF \$IF | sudo tee /etc/network/interfaces.d/lab >/dev/null; sudo ifup \$IF"
 	scp -q -i "$WORK/id_ed25519" -P "$PORT" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
 		"$AGENT" "$DEB" labadmin@127.0.0.1:/tmp/
-	on $n "sudo install -m 0755 /tmp/labagent /usr/local/sbin/labagent && sudo dpkg -i /tmp/udpcast_*.deb >/dev/null"
-	on $n sudo labagent adopt --yes --no-reboot >/dev/null
+	on $n "sudo install -m 0755 /tmp/bblabsagent /usr/local/sbin/bblabsagent && sudo dpkg -i /tmp/udpcast_*.deb >/dev/null"
+	on $n sudo bblabsagent adopt --yes --no-reboot >/dev/null
 	timeout 20 "$HERE/ssh.sh" "$(fw_of $n)" sudo systemctl reboot 2>/dev/null || true
 done
 for n in pc-a pc-b; do
 	wait_down $n
 	wait_up $n
-	for _ in $(seq 1 30); do on $n 'grep -q "\"adopted\"" /var/lib/labagent/state.json' 2>/dev/null && break; sleep 2; done
-	on $n "sudo LABAGENT_PAIR_PORT=$PPORT labagent enroll --pin $PIN --master $NET.1:$PPORT" | tail -1
+	for _ in $(seq 1 30); do on $n 'grep -q "\"adopted\"" /var/lib/bblabsagent/state.json' 2>/dev/null && break; sleep 2; done
+	on $n "sudo BBLABSAGENT_PAIR_PORT=$PPORT bblabsagent enroll --pin $PIN --master $NET.1:$PPORT" | tail -1
 	# Each joins under its host name; both clones are "pc-test".
-	NEW=$("$LABCTL" nodes | awk 'NR > 1 && $1 != "pc-a" && $1 != "pc-b" { print $1; exit }')
-	"$LABCTL" edit "$NEW" --name $n >/dev/null
+	NEW=$("$BBLABSCTL" nodes | awk 'NR > 1 && $1 != "pc-a" && $1 != "pc-b" { print $1; exit }')
+	"$BBLABSCTL" edit "$NEW" --name $n >/dev/null
 	eventually "$n is online" 60 online $n
 	on $n 'cat /etc/hostname /etc/machine-id; sudo cat /etc/ssh/ssh_host_ed25519_key.pub' >"$M/$n.identity"
 done
-"$LABCTL" pin --stop >/dev/null
+"$BBLABSCTL" pin --stop >/dev/null
 
 node_is_itself() {
 	local n=$1
@@ -172,14 +172,14 @@ node_ok() {
 	check "$n kept its host name, machine-id and SSH host key" node_is_itself $n
 	check "$n kept its lab network settings" on $n "test -f /etc/network/interfaces.d/lab && ip -4 addr | grep -q $(ip_of $n)/"
 	check "$n mounts its subvolumes" on $n "findmnt -no SOURCE /home | grep -q @home && findmnt -no SOURCE / | grep -q '\[/@\]'"
-	check "$n runs labagent" on $n "systemctl is-active -q labagent.service"
+	check "$n runs bblabsagent" on $n "systemctl is-active -q bblabsagent.service"
 }
 
 say "v1: the whole system, by multicast, switching now"
-"$LABCTL" deploy image-1 --room lab1 --now --wait
+"$BBLABSCTL" deploy image-1 --room lab1 --now --wait
 D=$(last_deploy)
 check "deploy $D is done" test "$(deploy_state "$D")" = done
-check "image-1 is no longer busy" sh -c "! $LABCTL vms | grep -q busy"
+check "image-1 is no longer busy" sh -c "! $BBLABSCTL vms | grep -q busy"
 check "it went by multicast" sudo grep -q "multicast session .*image-1-v1.full to 2 computers" "$M/master.log"
 check "no computer fetched it by unicast" sh -c "! sudo grep -q 'fetches image-1-v1' $M/master.log"
 for n in pc-a pc-b; do
@@ -189,20 +189,20 @@ done
 
 say "v2: only the changes, switching at the next restart"
 in_image "echo v2 > usr/local/share/lab-marker"
-"$LABCTL" deploy image-1 --room lab1 --wait
+"$BBLABSCTL" deploy image-1 --room lab1 --wait
 D=$(last_deploy)
-"$LABCTL" deploys | head -2
-check "v2 has a changes stream" sh -c "$LABCTL deploys | awk 'NR == 2' | grep -qv ' - '"
-check "both computers got only the changes" sh -c "[ \$($LABCTL jobs | grep -c 'install image-1-v2 (changes since image-1-v1)') = 2 ]"
+"$BBLABSCTL" deploys | head -2
+check "v2 has a changes stream" sh -c "$BBLABSCTL deploys | awk 'NR == 2' | grep -qv ' - '"
+check "both computers got only the changes" sh -c "[ \$($BBLABSCTL jobs | grep -c 'install image-1-v2 (changes since image-1-v1)') = 2 ]"
 check "by multicast" sudo grep -q "multicast session .*image-1-v2.from-image-1-v1 to 2 computers" "$M/master.log"
 check "pc-a still runs v1 until it restarts" runs pc-a image-1-v1
-"$LABCTL" reboot pc-a --wait >/dev/null
+"$BBLABSCTL" reboot pc-a --wait >/dev/null
 eventually "pc-a restarted into image-1-v2" 240 runs pc-a image-1-v2
 node_ok pc-a v2
 check "pc-b (not restarted) still runs v1" runs pc-b image-1-v1
 
 say "go back"
-"$LABCTL" go-back --room lab1
+"$BBLABSCTL" go-back --room lab1
 for n in pc-a pc-b; do
 	eventually "$n is back on image-1-v1" 300 runs $n image-1-v1
 	node_ok $n v1
@@ -210,7 +210,7 @@ done
 
 say "v3: one computer first"
 in_image "echo v3 > usr/local/share/lab-marker"
-"$LABCTL" deploy image-1 --room lab1 --now --test-first --wait
+"$BBLABSCTL" deploy image-1 --room lab1 --now --test-first --wait
 for n in pc-a pc-b; do
 	eventually "$n runs image-1-v3" 240 runs $n image-1-v3
 	node_ok $n v3
@@ -221,19 +221,19 @@ check "the first computer had it before the other was sent anything" sudo awk '
 	END { exit !(first && tested > first && second > tested) }' "$M/master.log"
 
 say "v4: one computer is off"
-"$LABCTL" poweroff pc-b >/dev/null
+"$BBLABSCTL" poweroff pc-b >/dev/null
 eventually "pc-b is off" 90 sh -c "! $HERE/ssh.sh uefi true"
 in_image "echo v4 > usr/local/share/lab-marker"
-"$LABCTL" deploy image-1 --room lab1 --now --wait
+"$BBLABSCTL" deploy image-1 --room lab1 --now --wait
 eventually "pc-a runs image-1-v4" 240 runs pc-a image-1-v4
-"$LABCTL" deploys | head -2
-check "the deploy waits for pc-b" sh -c "$LABCTL deploys | awk 'NR == 2' | grep -q '1 off'"
+"$BBLABSCTL" deploys | head -2
+check "the deploy waits for pc-b" sh -c "$BBLABSCTL deploys | awk 'NR == 2' | grep -q '1 off'"
 start_vm pc-b
 eventually "pc-b caught up: runs image-1-v4" 360 runs pc-b image-1-v4
 node_ok pc-b v4
 check "pc-b fetched it by unicast" sudo grep -qE "pc-b fetches image-1-v4" "$M/master.log"
-on pc-a sudo labagent status | grep -i image
+on pc-a sudo bblabsagent status | grep -i image
 check "old versions were pruned (v3 and v4 kept)" on pc-a \
-	'st=$(sudo labagent status | grep -i "^images"); echo "$st" | grep -q image-1-v4 && echo "$st" | grep -q image-1-v3 && ! echo "$st" | grep -q "image-1-v1\b"'
+	'st=$(sudo bblabsagent status | grep -i "^images"); echo "$st" | grep -q image-1-v4 && echo "$st" | grep -q image-1-v3 && ! echo "$st" | grep -q "image-1-v1\b"'
 
 say "ALL PASSED"

@@ -23,26 +23,26 @@ public class TlsCheckTests
     }
 
     [Fact]
-    public void RequiresTheNameLabmaster()
+    public void RequiresTheNameBblabsmaster()
     {
         var (cert, _, _) = Pki.Issue("some host", ["t14gen2.local"], TestPki.ServerAuth);
-        Assert.Contains("labmaster", MasterTls.CheckServerCertificate(cert, Pki.Ca));
-        var (noSan, _, _) = Pki.Issue("labmaster", [], TestPki.ServerAuth);
+        Assert.Contains("bblabsmaster", MasterTls.CheckServerCertificate(cert, Pki.Ca));
+        var (noSan, _, _) = Pki.Issue("bblabsmaster", [], TestPki.ServerAuth);
         Assert.NotNull(MasterTls.CheckServerCertificate(noSan, Pki.Ca)); // the CN doesn't count
     }
 
     [Fact]
     public void ANodeOrTeacherCertificateCantPoseAsTheMaster()
     {
-        var (node, _, _) = Pki.Issue("pc-01", ["labmaster"], TestPki.ClientAuth);
+        var (node, _, _) = Pki.Issue("pc-01", ["bblabsmaster"], TestPki.ClientAuth);
         Assert.Contains("server certificate", MasterTls.CheckServerCertificate(node, Pki.Ca));
     }
 
     [Fact]
     public void FindsDnsNames()
     {
-        Assert.True(MasterTls.HasDnsName(Pki.Server, "LABMASTER"));
-        Assert.False(MasterTls.HasDnsName(Pki.Client, "labmaster"));
+        Assert.True(MasterTls.HasDnsName(Pki.Server, "BBLABSMASTER"));
+        Assert.False(MasterTls.HasDnsName(Pki.Client, "bblabsmaster"));
     }
 }
 

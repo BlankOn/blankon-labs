@@ -6,8 +6,8 @@ use crate::ui::Ui;
 use crate::vnc::VncView;
 use adw::prelude::*;
 use gtk::{gio, glib};
-use labproto::vm_action_request::Action;
-use labproto::{CreateVmRequest, DeployInfo, VersionInfo, VersionState, VmInfo, VmState};
+use bblabsproto::vm_action_request::Action;
+use bblabsproto::{CreateVmRequest, DeployInfo, VersionInfo, VersionState, VmInfo, VmState};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -19,7 +19,7 @@ thread_local! {
 
 pub fn install(ui: &Rc<Ui>) {
     plain(ui, "vm-new", new_vm);
-    with_name(ui, "vm-start", |ui, n| action(ui, n, Action::Start, "Couldn’t start"));
+    with_name(ui, "vm-start", start);
     with_name(ui, "vm-shutdown", |ui, n| action(ui, n, Action::Shutdown, "Couldn’t shut down"));
     with_name(ui, "vm-force-off", force_off);
     with_name(ui, "vm-delete", delete_vm);
@@ -368,7 +368,7 @@ fn vm_group(v: &VmInfo, deploy: Option<DeployInfo>, versions: Vec<VersionInfo>, 
 
     // A finished deploy is on the Deployments page; here only one that is
     // going on or failed.
-    if let Some(d) = deploy.filter(|d| d.state() != labproto::DeployState::Done) {
+    if let Some(d) = deploy.filter(|d| d.state() != bblabsproto::DeployState::Done) {
         let row = adw::ActionRow::builder()
             .title(crate::deploy::state_title(&d))
             .subtitle(crate::deploy::summary(&d))
@@ -413,7 +413,7 @@ fn vm_group(v: &VmInfo, deploy: Option<DeployInfo>, versions: Vec<VersionInfo>, 
     let linked: Vec<&str> = versions.iter().map(|x| x.snapshot_id.as_str()).filter(|id| !id.is_empty()).collect();
     let mut items: Vec<(i64, gtk::Widget)> = Vec::new();
     for x in &versions {
-        let title = if x.name.is_empty() { format!("Version {}", x.version) } else { x.name.clone() };
+        let title = if x.name.is_empty() { format!("Snapshot {}", x.version) } else { x.name.clone() };
         let row = adw::ActionRow::builder()
             .title(title)
             .subtitle(crate::deploy::version_subtitle(x))
@@ -484,7 +484,7 @@ fn vm_group(v: &VmInfo, deploy: Option<DeployInfo>, versions: Vec<VersionInfo>, 
 
 fn call<F, Fut, T>(ui: &Rc<Ui>, what: &'static str, f: F, done: impl FnOnce(&Rc<Ui>, T) + 'static)
 where
-    F: FnOnce(labclient::Client) -> Fut + Send + 'static,
+    F: FnOnce(bblabsclient::Client) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = anyhow::Result<T>> + Send + 'static,
     T: Send + 'static,
 {
@@ -503,6 +503,14 @@ where
 
 fn action(ui: Rc<Ui>, name: String, a: Action, what: &'static str) {
     call(&ui, what, move |c| async move { c.vm_action(&name, a).await }, |_, _| {});
+}
+
+/// Starts the VM and shows its screen right away.
+fn start(ui: Rc<Ui>, name: String) {
+    let n = name.clone();
+    call(&ui, "Couldn’t start", move |c| async move { c.vm_action(&n, Action::Start).await }, move |ui, _| {
+        open_screen(ui.clone(), name)
+    });
 }
 
 fn vm(ui: &Ui, name: &str) -> Option<VmInfo> {
@@ -869,10 +877,13 @@ fn open_screen(ui: Rc<Ui>, name: String) {
     window.insert_action_group("win", Some(&ui.window.clone().upcast::<gio::ActionGroup>()));
     SCREENS.with(|s| s.borrow_mut().insert(name.clone(), window.clone()));
 
+    // Whether the VM's screen is showing, that is, the VM is on.
+    let live = Rc::new(std::cell::Cell::new(false));
     let connect: Rc<dyn Fn(bool)> = {
-        let (ui, name, view, stack, status, connect_btn) =
-            (ui.clone(), name.clone(), view.clone(), stack.clone(), status.clone(), connect_btn.clone());
+        let (ui, name, view, stack, status, connect_btn, live) =
+            (ui.clone(), name.clone(), view.clone(), stack.clone(), status.clone(), connect_btn.clone(), live.clone());
         Rc::new(move |start: bool| {
+            let live = live.clone();
             status.set_title("Connecting…");
             status.set_description(None);
             connect_btn.set_visible(false);
@@ -898,6 +909,7 @@ fn open_screen(ui: Rc<Ui>, name: String) {
                 match r {
                     Ok(stream) => {
                         view.connect(stream);
+                        live.set(true);
                         stack.set_visible_child_name("screen");
                         view.widget().grab_focus();
                     }
@@ -912,7 +924,9 @@ fn open_screen(ui: Rc<Ui>, name: String) {
     };
     {
         let (stack, status, connect_btn, name) = (stack.clone(), status.clone(), connect_btn.clone(), vm_title(&ui, &name));
+        let live = live.clone();
         view.connect_closed(move |err| {
+            live.set(false);
             status.set_title(&format!("{name} Is Off"));
             status.set_description(err.as_deref().map(|e| glib::markup_escape_text(e).to_string()).as_deref());
             connect_btn.set_visible(true);
@@ -928,8 +942,46 @@ fn open_screen(ui: Rc<Ui>, name: String) {
         cad.connect_clicked(move |_| view.send_ctrl_alt_del());
     }
     {
-        let (view, name) = (view.clone(), name.clone());
-        window.connect_close_request(move |_| {
+        let (view, name, ui) = (view.clone(), name.clone(), ui.clone());
+        // Set once the person has chosen what happens to the VM.
+        let decided = Rc::new(std::cell::Cell::new(false));
+        window.connect_close_request(move |window| {
+            // A VM that is on keeps running without its window, which is
+            // easy to forget: ask what should happen to it.
+            if !decided.get() && live.get() {
+                let d = adw::AlertDialog::builder()
+                    .heading(format!("{} Is Still Running", vm_title(&ui, &name)))
+                    .body(
+                        "Minimize keeps it running with this window out of the way. Shut Down asks its system to turn off. \
+                         Force Off is like pulling the plug: unsaved work in it is lost.",
+                    )
+                    .build();
+                d.add_response("cancel", "_Cancel");
+                d.add_response("force", "_Force Off");
+                d.add_response("shutdown", "_Shut Down");
+                d.add_response("minimize", "_Minimize");
+                d.set_response_appearance("force", adw::ResponseAppearance::Destructive);
+                d.set_response_appearance("minimize", adw::ResponseAppearance::Suggested);
+                d.set_default_response(Some("minimize"));
+                d.set_close_response("cancel");
+                let (ui, name, decided, win) = (ui.clone(), name.clone(), decided.clone(), window.clone());
+                d.connect_response(None, move |_, response| match response {
+                    "minimize" => win.minimize(),
+                    "shutdown" | "force" => {
+                        let (a, what) = if response == "force" {
+                            (Action::ForceOff, "Couldn’t force off")
+                        } else {
+                            (Action::Shutdown, "Couldn’t shut down")
+                        };
+                        action(ui.clone(), name.clone(), a, what);
+                        decided.set(true);
+                        win.close();
+                    }
+                    _ => {}
+                });
+                d.present(Some(window));
+                return glib::Propagation::Stop;
+            }
             view.disconnect();
             SCREENS.with(|s| s.borrow_mut().remove(&name));
             glib::Propagation::Proceed

@@ -1,5 +1,5 @@
 [package]
-name = "labmasterd"
+name = "bblabsmasterd"
 description = "BlankOn Labs master daemon"
 edition.workspace = true
 license.workspace = true
@@ -16,7 +16,7 @@ tokio.workspace = true
 tokio-stream = { workspace = true, features = ["net", "sync"] }
 tonic = { workspace = true, features = ["router"] }
 rcgen.workspace = true
-labproto.workspace = true
+bblabsproto.workspace = true
 rusqlite = { version = "0.32", features = ["bundled"] }
 uuid = { version = "1", features = ["v4"] }
 zstd = { version = "0.13", features = ["zstdmt"] }

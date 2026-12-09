@@ -31,7 +31,7 @@ So:
 
 ```
  ┌───────────────────────────────┐        ┌──────────────────────────────────┐
- │ labmaster (GTK4 + libadwaita) │        │ labmasterd (daemon, root)        │
+ │ bblabsmaster (GTK4 + libadwaita) │        │ bblabsmasterd (daemon, root)        │
  │ runs as the desktop user      │ ◀────▶ │ systemd service, always running  │
  │ room map, jobs, users         │  Unix  │ node connections (gRPC + mTLS)   │
  │ VM screen + snapshot UI       │ socket │ job queue, scheduler, SQLite     │
@@ -40,11 +40,11 @@ So:
                                           └──────────────────────────────────┘
 ```
 
-- **`labmasterd`** owns all state and does all privileged work. It is a
+- **`bblabsmasterd`** owns all state and does all privileged work. It is a
   systemd service and talks to the agents.
-- **`labmaster`** is a client over a Unix socket on the same PC. It holds no
+- **`bblabsmaster`** is a client over a Unix socket on the same PC. It holds no
   state of its own.
-- **`labctl`** (CLI) is another client of the same API. It's useful for
+- **`bblabsctl`** (CLI) is another client of the same API. It's useful for
   scripting and as a fallback.
 
 **Many teachers, one PC.** Teachers take turns at the master PC. The app has
@@ -144,6 +144,28 @@ confirmations.
 - **Admin:** teacher accounts and roles, node enrollment approvals, the audit
   log.
 
+### What it shows today
+
+The list above was the plan. The app as built has a header with **+** (add
+computers) and a dot for the master daemon (green: it answers; red: it
+doesn't, with the reason in the tooltip; grey: connecting), and three tabs:
+
+- **Labs:** one group per lab; its title row has **+** (a PIN for that lab)
+  and a menu (reset, reboot, power off, go back). Each computer row shows a
+  status dot, its address, who is logged in, short CPU and RAM bars
+  (five-minute average; green below 60 %, orange to 84 %, red above) and an
+  "Agent outdated" tag when its agent differs from the master's.
+- **Virtual Machines:** each VM in its own frame with its snapshots. A
+  snapshot is also the version that can be deployed: Restore, Deploy and
+  delete per row; one that is being deployed shows a moving bar and a
+  button to the deploy.
+- **Deployments:** deploys (progress, **Stop** while going on, click for
+  details), then recent jobs.
+
+Snapshots are shown by "VM title — snapshot name" everywhere
+(`gui/src/deploy.rs`, `image_label`); the ids (`<vm>-v<n>`) only appear in
+`bblabsctl` and in messages written by agents.
+
 ## 6. Why GTK4 + libadwaita instead of GPUI
 
 - **Mature and stable.** GTK4 and the `gtk4-rs` bindings have stable,
@@ -179,7 +201,7 @@ Costs to keep in mind:
 | QEMU control | a QMP client crate, or a small one of our own (QMP is JSON over a socket) |
 | D-Bus (systemd, logind, QEMU display) | `zbus` (pure Rust) |
 | gRPC (daemon ↔ agents) | `tonic` with `rustls` |
-| App ↔ daemon | `tonic` over a Unix socket, so it's the same API as `labctl` |
+| App ↔ daemon | `tonic` over a Unix socket, so it's the same API as `bblabsctl` |
 | SQLite | `rusqlite` or `sqlx` |
 | Async runtime | `tokio` in the daemon and agent; in the app, bridged to the GLib main loop |
 | btrfs | call `btrfs` from `btrfs-progs` as a subprocess at first |
@@ -191,10 +213,10 @@ crates/
   proto/        gRPC definitions shared by all
   jobs/         job types, validation, signing
   btrfs/        btrfs and layout helpers (used by agent and daemon)
-  agent/        labagent (node)
-  masterd/      labmasterd (daemon)
-  master-gui/   labmaster (GTK4 + libadwaita app)
-  ctl/          labctl (CLI)
+  agent/        bblabsagent (node)
+  masterd/      bblabsmasterd (daemon)
+  master-gui/   bblabsmaster (GTK4 + libadwaita app)
+  ctl/          bblabsctl (CLI)
 ```
 
 ## 8. Spike plan (before anything else)

@@ -20,8 +20,8 @@ tokio-stream = "0.1"
 tonic = { version = "0.14", default-features = false, features = ["transport", "codegen", "tls-ring"] }
 tonic-prost = "0.14"
 prost = "0.14"
-labproto = { path = "crates/proto" }
-labclient = { path = "crates/client" }
+bblabsproto = { path = "crates/proto" }
+bblabsclient = { path = "crates/client" }
 
 [profile.release]
 lto = true

@@ -1,7 +1,7 @@
-//! labmaster: the BlankOn Labs desktop app for teachers and admins.
+//! bblabsmaster: the BlankOn Labs desktop app for teachers and admins.
 //!
-//! Talks to labmasterd over its admin socket ($LABMASTER_SOCKET or
-//! /run/labmaster/labmaster.sock).
+//! Talks to bblabsmasterd over its admin socket ($BBLABSMASTER_SOCKET or
+//! /run/bblabsmaster/bblabsmaster.sock).
 
 mod actions;
 mod deploy;

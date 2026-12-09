@@ -1,0 +1,294 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BlankOn Labs: kelola lab komputer sekolah dari satu komputer</title>
+<meta name="description" content="Siapkan sistem sekali di mesin virtual, lalu kirim ke semua komputer di lab. Reset, nyalakan ulang, dan pantau lab dari meja guru. Perangkat lunak bebas dari proyek BlankOn.">
+<link rel="canonical" href="https://labs.blankon.id/">
+<link rel="icon" href="assets/favicon.ico">
+<meta property="og:title" content="BlankOn Labs">
+<meta property="og:description" content="Kelola lab komputer sekolah dari satu komputer: siapkan sistem sekali, kirim ke semua komputer, kembalikan seperti semula setelah pelajaran.">
+<meta property="og:url" content="https://labs.blankon.id/">
+<meta property="og:type" content="website">
+<meta property="og:locale" content="id_ID">
+<script>
+  // Terang secara bawaan; gelap hanya jika pengunjung memilihnya.
+  (function () {
+    try {
+      if (localStorage.getItem('theme') === 'dark') document.documentElement.classList.add('dark');
+    } catch (e) {}
+  })();
+</script>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<header class="topbar">
+  <div class="wrap">
+    <a class="brand" href="/">BlankOn Labs</a>
+    <nav aria-label="Di halaman ini">
+      <a href="#how">Cara kerja</a>
+      <a href="#what">Kemampuan</a>
+      <a href="#needs">Kebutuhan</a>
+      <a href="#status">Status</a>
+      <a href="#install">Pemasangan</a>
+    </nav>
+    <div class="right">
+      <a class="ext" href="https://github.com/blankon" rel="noopener">GitHub</a>
+      <button class="theme" type="button" aria-label="Ganti tampilan terang atau gelap">
+        <svg class="sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
+        <svg class="moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
+      </button>
+    </div>
+  </div>
+</header>
+
+<main>
+
+<div class="hero">
+  <div class="wrap">
+    <div>
+      <p class="status-line"><b>Masih tahap awal.</b> Sudah jalan di mesin uji kami; coba dulu di beberapa komputer Anda.</p>
+      <h1>Kelola lab komputer sekolah dari meja guru.</h1>
+      <p class="lead">Siapkan sistem sekali di mesin virtual, lalu kirim ke semua komputer di ruangan. Selesai pelajaran, kembalikan semuanya seperti semula. Satu komputer mengatur yang lain lewat jaringan yang sudah ada.</p>
+      <div class="actions">
+        <a class="button primary" href="#install">Pasang</a>
+        <a class="button" href="#how">Cara kerja</a>
+      </div>
+    </div>
+
+    <div>
+      <div class="lab" role="img" aria-label="Sebuah lab seperti yang ditampilkan aplikasi: empat komputer beserta keadaannya">
+        <div class="lab-title"><b>Lab 1</b><span>4 komputer · menjalankan Kelas X: Pemrograman</span></div>
+        <div class="pc">
+          <span class="dot on"></span>
+          <span><span class="name">pc-01</span><span class="sub">192.168.18.21 · siti</span></span>
+          <span class="use">CPU<span class="bar"><i style="width:22%"></i></span> RAM<span class="bar"><i style="width:41%"></i></span></span>
+        </div>
+        <div class="pc">
+          <span class="dot on"></span>
+          <span><span class="name">pc-02</span><span class="sub">192.168.18.22 · belum ada yang masuk</span></span>
+          <span class="use">CPU<span class="bar"><i style="width:4%"></i></span> RAM<span class="bar"><i style="width:18%"></i></span></span>
+        </div>
+        <div class="pc">
+          <span class="dot on"></span>
+          <span><span class="name">pc-03</span><span class="sub">192.168.18.23 · budi</span></span>
+          <span class="doing">Menerima sistem baru… 62%</span>
+        </div>
+        <div class="pc">
+          <span class="dot"></span>
+          <span><span class="name">pc-04</span><span class="sub">Mati · terakhir terlihat 2 jam lalu</span></span>
+          <span class="doing">Menerima saat dinyalakan</span>
+        </div>
+      </div>
+      <p class="caption">Yang ditampilkan halaman Labs untuk tiap komputer. Ini gambar ilustrasi, bukan tangkapan layar; aplikasinya sendiri saat ini berbahasa Inggris.</p>
+    </div>
+  </div>
+</div>
+
+<section id="how">
+  <div class="wrap">
+    <h2>Siapkan sekali, kirim ke seluruh ruangan</h2>
+    <p class="intro">Tidak perlu lagi berkeliling dari komputer ke komputer membawa flashdisk. Sistem yang dipakai siswa dibuat di komputer guru, lalu disalin ke lab.</p>
+
+    <ol class="steps">
+      <li>
+        <h3>Siapkan di mesin virtual</h3>
+        <p>Di komputer induk, pasang sistem di mesin virtual dan atur untuk kelas Anda: programnya, pengaturannya, berkasnya. Layarnya tampil dan bisa dipakai langsung di aplikasi.</p>
+      </li>
+      <li>
+        <h3>Ambil snapshot</h3>
+        <p>Beri nama, misalnya “Tambah GIMP”. Komputer induk menyimpan salinan disk mesin virtual itu dalam bentuk yang siap dikirim. Snapshot lama tetap ada, jadi Anda bisa kembali.</p>
+      </li>
+      <li>
+        <h3>Kirim ke lab</h3>
+        <p>Pilih labnya. Tiap komputer menerima sistem itu, beralih, lalu menyala ulang, sekarang juga atau saat dinyalakan berikutnya. Komputer yang sedang mati menerimanya begitu hidup kembali.</p>
+      </li>
+    </ol>
+
+    <div class="split">
+      <div>
+        <h3>Yang dikirim hanya yang belum dimiliki</h3>
+        <p>Komputer yang sudah punya snapshot itu tinggal beralih. Yang punya snapshot sebelumnya hanya menerima perubahannya. Sisanya menerima sistem utuh, lewat multicast bila beberapa komputer berada di jaringan yang sama, sehingga satu ruangan menerima bersamaan, bukan bergiliran.</p>
+      </div>
+      <div>
+        <h3>Tiap komputer tetap dirinya sendiri</h3>
+        <p>Nama, pengaturan jaringan, sandi Wi-Fi, dan kunci SSH-nya dipertahankan. Folder home terpisah dari sistem dan tidak pernah diganti, jadi berkas siswa selamat saat sistem diganti maupun direset.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="what">
+  <div class="wrap">
+    <h2>Yang sudah bisa dilakukan</h2>
+    <p class="intro">Aplikasi desktop di komputer induk (GTK, untuk Linux) dan perintah <code>bblabsctl</code> yang melakukan hal yang sama dari terminal.</p>
+
+    <div class="facts">
+      <div>
+        <h3>Memantau lab</h3>
+        <p>Komputer dikelompokkan per lab: mana yang menyala, alamatnya, siapa yang sedang masuk, serta pemakaian prosesor dan memori lima menit terakhir.</p>
+      </div>
+      <div>
+        <h3>Reset setelah pelajaran</h3>
+        <p>Satu komputer atau satu lab kembali ke sistem bersihnya lalu menyala ulang. Apa pun yang dipasang atau diubah siswa di sistem hilang; folder home mereka tetap.</p>
+      </div>
+      <div>
+        <h3>Nyalakan ulang dan matikan</h3>
+        <p>Untuk satu komputer atau satu lab. Komputer yang sedang mati menjalankannya saat tersambung lagi.</p>
+      </div>
+      <div>
+        <h3>Menambah komputer dengan PIN</h3>
+        <p>Aplikasi menampilkan PIN enam angka; Anda mengetik satu perintah di komputer baru. Komputer itu menemukan induknya sendiri di jaringan. Tidak ada alamat atau kunci yang perlu disalin.</p>
+      </div>
+      <div>
+        <h3>Kembali ke sebelumnya</h3>
+        <p>Kalau sistem baru ternyata bermasalah, lab bisa dikembalikan ke sistem sebelumnya. Kalau komputer sama sekali tidak mau menyala, menu boot-nya menawarkan sistem yang lama.</p>
+      </div>
+      <div>
+        <h3>Lebih dari satu sistem</h3>
+        <p>Sistem yang dikirim bisa Debian, BlankOn, Fedora, atau openSUSE. Komputer lab sendiri berawal dari Debian atau BlankOn.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="under">
+  <div class="wrap">
+    <h2>Cara kerjanya di balik layar</h2>
+    <p class="intro">Untuk orang yang nanti ditanya kenapa sebuah komputer tidak mau menyala.</p>
+
+    <div class="split">
+      <div>
+        <p><b>Disknya btrfs.</b> Sistem, folder home, log, dan boot loader masing-masing berada di subvolume sendiri. Satu sistem adalah satu subvolume, sehingga menggantinya cukup dengan mengganti nama, dan yang lama disimpan sampai yang baru terbukti menyala.</p>
+        <p><b>Boot loader dipegang agen.</b> Berkas GRUB berada di subvolume yang tidak pernah diganti, dan menunya selalu menawarkan sistem saat ini, sistem sebelumnya, serta sistem dari sebelum komputer bergabung.</p>
+        <p><b>Komputer lab yang menghubungi induk.</b> Tiap komputer menjalankan agen kecil sebagai layanan systemd. Agen itu menjaga satu sambungan terenkripsi dengan sertifikatnya sendiri, dan induk mengirim tugas lewat sambungan itu. Menghapus komputer di aplikasi berarti mencabut sertifikatnya.</p>
+        <p><b>PIN tidak pernah dikirim.</b> Proses bergabung memakai SPAKE2: kedua pihak membuktikan bahwa mereka tahu PIN-nya tanpa menaruhnya di jaringan, jadi menyadap sambungan tidak membocorkannya.</p>
+      </div>
+      <div>
+<pre><span class="c"># di komputer lab, setelah bergabung</span>
+$ sudo btrfs subvolume list /
+@             <span class="c">sistem yang berjalan</span>
+@home         <span class="c">berkas pengguna, tidak pernah diganti</span>
+@log
+@agent        <span class="c">identitas dan keadaan agen</span>
+@grub         <span class="c">boot loader, tidak pernah diganti</span>
+@snapshots/images/kelas-x-v3
+@snapshots/images/kelas-x-v2
+@snapshots/pre-reset/2026-12-06T190539</pre>
+        <p class="caption">Reset membuat salinan baru dari sebuah image lalu menukarnya dengan <code>@</code>. Sistem yang digantikan diparkir di bawah <code>pre-reset</code>.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="needs">
+  <div class="wrap">
+    <h2>Yang dibutuhkan</h2>
+    <div class="table-scroll">
+    <table>
+      <thead>
+        <tr><th>Bagian</th><th>Syarat</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>Komputer induk</td><td>Linux dengan desktop, <code>qemu-system-x86</code> untuk mesin virtual, dan ruang disk yang cukup untuk snapshot (masing-masing kira-kira sebesar sistem yang sudah dimampatkan).</td></tr>
+        <tr><td>Komputer lab</td><td>PC 64-bit, BIOS atau UEFI, menjalankan Debian 13 atau BlankOn, dipasang dengan <strong>btrfs</strong> sebagai filesystem root di partisi biasa. Tanpa enkripsi disk dan tanpa LVM.</td></tr>
+        <tr><td>Sistem yang dikirim</td><td>Debian, BlankOn, Fedora, atau openSUSE, dipasang di btrfs di dalam mesin virtual. Tata letak bawaan Fedora dan openSUSE bisa dipakai.</td></tr>
+        <tr><td>Jaringan</td><td>Komputer induk dan lab berada di jaringan lokal yang sama. Kabel lebih cepat; Wi-Fi juga bisa. Jika berbeda jaringan, komputer lab perlu diberi alamat induknya.</td></tr>
+        <tr><td>Ruang kosong di tiap komputer</td><td>Minimal 30% kosong saat bergabung, untuk menampung sistem-sistem yang dipakainya bergantian.</td></tr>
+      </tbody>
+    </table>
+    </div>
+    <div class="note">
+      <p><strong>Filesystem adalah satu-satunya hal yang tidak bisa diubah belakangan.</strong> Komputer yang dipasang dengan ext4, pilihan bawaan pada umumnya, harus dipasang ulang dengan btrfs sebelum bisa bergabung.</p>
+    </div>
+  </div>
+</section>
+
+<section id="status">
+  <div class="wrap">
+    <h2>Sudah sampai mana</h2>
+    <p class="intro">Ini perangkat lunak yang masih muda dan mengambil alih disk setiap komputer yang dikelolanya. Cobalah dulu di beberapa mesin yang tidak masalah jika harus dipasang ulang, sebelum satu lab penuh.</p>
+
+    <ul class="checks">
+      <li class="yes">Bergabung dan reset pada Debian 13 standar, BIOS dan UEFI, di mesin virtual uji.</li>
+      <li class="yes">Menggabungkan laptop BlankOn lewat Wi-Fi, lalu mengirim sistem openSUSE Tumbleweed ke laptop itu.</li>
+      <li class="yes">Mesin virtual yang tetap berjalan saat layanan di komputer induk dimulai ulang.</li>
+      <li class="part">Sistem Fedora: sudah dibuat dan diperiksa dengan data uji, belum pernah dijalankan di komputer sungguhan.</li>
+      <li class="part">Satu ruangan penuh menerima lewat multicast secara bersamaan.</li>
+      <li class="no">Mengelola akun siswa dan memasang paket satu per satu dari komputer induk.</li>
+      <li class="no">Pemasang yang menyiapkan komputer baru untuk lab dalam sekali jalan.</li>
+      <li class="no">Aplikasi Windows untuk guru di komputer lain: sudah ada, tetapi tertinggal dari aplikasi Linux.</li>
+    </ul>
+  </div>
+</section>
+
+<section id="install">
+  <div class="wrap">
+    <h2>Pemasangan</h2>
+    <p class="intro">Belum ada paket siap unduh: dibangun dari kode sumber, yang memerlukan Rust serta berkas pengembangan GTK 4 dan libadwaita.</p>
+
+    <div class="split">
+      <div>
+        <h3>Di komputer induk</h3>
+<pre>$ make
+$ sudo make install</pre>
+        <p>Ini memasang layanan, aplikasi, dan <code>bblabsctl</code>, membuat otoritas sertifikat milik lab, dan mengizinkan akun Anda mengelola lab. Setelah itu buka <strong>BlankOn Labs</strong> dari menu aplikasi.</p>
+      </div>
+      <div>
+        <h3>Di tiap komputer lab</h3>
+<pre><span class="c"># di komputer induk: buat paket agen lalu salin</span>
+$ make deb
+$ scp target/bblabsagent_*.deb user@pc-01:/tmp/
+
+<span class="c"># di komputer lab: pasang, lalu bergabung dengan PIN dari aplikasi</span>
+$ sudo dpkg -i /tmp/bblabsagent_*.deb
+$ sudo bblabsagent enroll --pin 482913</pre>
+        <p>Komputer diperiksa lebih dulu dan tidak ada yang berubah sebelum Anda menyetujuinya. Setelah itu disknya ditata ulang, komputer menyala ulang sekali, lalu muncul di aplikasi. Selanjutnya komputer induk yang menjaga agennya tetap mutakhir.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+</main>
+
+<footer>
+  <div class="wrap">
+    <div>
+      <h3>BlankOn Labs</h3>
+      <ul>
+        <li><a href="#how">Cara kerja</a></li>
+        <li><a href="#needs">Kebutuhan</a></li>
+        <li><a href="#status">Status</a></li>
+        <li><a href="#install">Pemasangan</a></li>
+      </ul>
+    </div>
+    <div>
+      <h3>Proyek</h3>
+      <ul>
+        <li><a class="ext" href="https://github.com/blankon" rel="noopener">Kode sumber</a></li>
+        <li><a class="ext" href="https://t.me/BlankOnLinux" rel="noopener">Grup Telegram</a></li>
+        <li><a class="ext" href="https://blankonlinux.id/id/wiki/HowToContribute" rel="noopener">Cara berkontribusi</a></li>
+      </ul>
+    </div>
+    <div>
+      <h3>BlankOn</h3>
+      <ul>
+        <li><a class="ext" href="https://blankonlinux.id/id" rel="noopener">BlankOn Linux</a></li>
+        <li><a class="ext" href="https://blankon.id/en/donate" rel="noopener">Donasi</a></li>
+        <li><a class="ext" href="https://blankon.id/en/sponsorship" rel="noopener">Sponsorship</a></li>
+      </ul>
+    </div>
+    <p class="legal">Perangkat lunak bebas berlisensi GNU GPL versi 3 atau yang lebih baru. Dibuat oleh proyek BlankOn.</p>
+  </div>
+</footer>
+
+<script>
+  document.querySelector('.theme').addEventListener('click', function () {
+    var dark = document.documentElement.classList.toggle('dark');
+    try { localStorage.setItem('theme', dark ? 'dark' : 'light'); } catch (e) {}
+  });
+</script>
+</body>
+</html>

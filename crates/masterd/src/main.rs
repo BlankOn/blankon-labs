@@ -1,8 +1,8 @@
-//! labmasterd: the BlankOn Labs master daemon.
+//! bblabsmasterd: the BlankOn Labs master daemon.
 //!
 //! Holds all state (SQLite), the lab CA, and the connections to every node.
 //! Agents connect over gRPC + TLS on port 7443 and join (PIN pairing) and
-//! find the master (UDP discovery) on port 7444; `labctl` and the desktop app
+//! find the master (UDP discovery) on port 7444; `bblabsctl` and the desktop app
 //! use gRPC on a Unix socket, and teachers' apps on other computers use the
 //! same service over TLS on port 7445. Images go by multicast, not over gRPC.
 
@@ -25,10 +25,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 #[derive(Parser)]
-#[command(name = "labmasterd", version, about = "BlankOn Labs master daemon")]
+#[command(name = "bblabsmasterd", version, about = "BlankOn Labs master daemon")]
 struct Cli {
     /// Where the database and the CA live.
-    #[arg(long, global = true, default_value = "/var/lib/labmaster")]
+    #[arg(long, global = true, default_value = "/var/lib/bblabsmaster")]
     data_dir: PathBuf,
     #[command(subcommand)]
     cmd: Cmd,
@@ -39,7 +39,7 @@ enum Cmd {
     /// Create the lab CA and the master's certificate.
     Init {
         /// Extra DNS names or IP addresses for the master's certificate
-        /// (agents use the name "labmaster", which is always included).
+        /// (agents use the name "bblabsmaster", which is always included).
         #[arg(long = "name")]
         names: Vec<String>,
     },
@@ -47,7 +47,7 @@ enum Cmd {
     /// unless --name is given), the running service, and access for --user.
     /// Safe to run again.
     Setup {
-        /// Account that may manage the labs (added to the labmaster group).
+        /// Account that may manage the labs (added to the bblabsmaster group).
         #[arg(long)]
         user: Option<String>,
         /// Addresses for the CA, if it doesn't exist yet. Default: detected.
@@ -62,15 +62,15 @@ enum Cmd {
         /// Address for pairing (TCP) and discovery (UDP).
         #[arg(long, default_value = "0.0.0.0:7444")]
         pair_listen: std::net::SocketAddr,
-        /// Admin socket for labctl and the desktop app.
-        #[arg(long, default_value = labproto::DEFAULT_SOCKET)]
+        /// Admin socket for bblabsctl and the desktop app.
+        #[arg(long, default_value = bblabsproto::DEFAULT_SOCKET)]
         socket: PathBuf,
         /// Address of the Admin service over TLS for teachers' apps on other
-        /// computers (`labctl teacher add`). "off" to disable.
+        /// computers (`bblabsctl teacher add`). "off" to disable.
         #[arg(long, default_value = "0.0.0.0:7445")]
         admin_listen: String,
-        /// The agent program to keep nodes updated to. Default: labagent
-        /// next to labmasterd.
+        /// The agent program to keep nodes updated to. Default: bblabsagent
+        /// next to bblabsmasterd.
         #[arg(long)]
         agent_binary: Option<PathBuf>,
     },
@@ -79,7 +79,7 @@ enum Cmd {
 #[tokio::main]
 async fn main() {
     if let Err(e) = real_main().await {
-        eprintln!("labmasterd: {e:#}");
+        eprintln!("bblabsmasterd: {e:#}");
         std::process::exit(1);
     }
 }
@@ -131,7 +131,7 @@ async fn serve(
         tokio::spawn(async move {
             use tokio::sync::broadcast::error::RecvError;
             while !matches!(changes.recv().await, Err(RecvError::Closed)) {
-                app.emit(labproto::event::Kind::Vms);
+                app.emit(bblabsproto::event::Kind::Vms);
             }
         });
     }
@@ -145,7 +145,7 @@ async fn serve(
     let admin = tokio::net::UnixListener::bind(&socket)
         .with_context(|| format!("binding {}", socket.display()))?;
     // Any local user may connect; admin.rs refuses those not in the
-    // labmaster group (checked per connection, so no re-login is needed).
+    // bblabsmaster group (checked per connection, so no re-login is needed).
     std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o666))?;
 
     if let Some(a) = admin_listen {

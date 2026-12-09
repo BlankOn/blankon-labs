@@ -1,5 +1,5 @@
 #!/bin/bash
-# End-to-end test of the master and agent: a real labmasterd on this machine,
+# End-to-end test of the master and agent: a real bblabsmasterd on this machine,
 # a fresh VM adopted, joined with a PIN (finding the master by broadcast on a
 # tap "lab network"), then reset, rebooted and revoked through the master.
 # Usage: test/vm/master-e2e.sh bios|uefi
@@ -9,9 +9,9 @@ FW=${1:?usage: master-e2e.sh bios|uefi}
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/../.." && pwd)
 WORK=$HERE/work
-AGENT=$REPO/target/x86_64-unknown-linux-musl/release/labagent
-MASTERD=$REPO/target/release/labmasterd
-LABCTL=$REPO/target/release/labctl
+AGENT=$REPO/target/x86_64-unknown-linux-musl/release/bblabsagent
+MASTERD=$REPO/target/release/bblabsmasterd
+BBLABSCTL=$REPO/target/release/bblabsctl
 PORT=2222
 [ "$FW" = uefi ] && PORT=2223
 
@@ -24,7 +24,7 @@ NET=1
 [ "$FW" = uefi ] && NET=2
 TAP=tap-lab$NET
 export LAB_TAP=$TAP
-export LABMASTER_SOCKET=$M/labmaster.sock
+export BBLABSMASTER_SOCKET=$M/bblabsmaster.sock
 
 say() { printf '\n\033[1m### %s\033[0m\n' "$*"; }
 vm() { "$HERE/ssh.sh" "$FW" "$@"; }
@@ -63,11 +63,11 @@ reboot_vm() {
 	wait_down
 	wait_up
 }
-node_online() { "$LABCTL" nodes | grep -qE '^pc-01 +lab1 +online'; }
-node_offline() { "$LABCTL" nodes | grep -qE '^pc-01 +lab1 +off'; }
+node_online() { "$BBLABSCTL" nodes | grep -qE '^pc-01 +lab1 +online'; }
+node_offline() { "$BBLABSCTL" nodes | grep -qE '^pc-01 +lab1 +off'; }
 connects() { grep -c '^pc-01 connected' "$M/master.log"; }
-refused() { vm 'sudo journalctl -u labagent.service --no-pager -o cat' | grep -q 'PermissionDenied'; }
-job_state() { "$LABCTL" jobs | awk -v id="$1" '$1 == id { print }' | grep -q " $2 "; }
+refused() { vm 'sudo journalctl -u bblabsagent.service --no-pager -o cat' | grep -q 'PermissionDenied'; }
+job_state() { "$BBLABSCTL" jobs | awk -v id="$1" '$1 == id { print }' | grep -q " $2 "; }
 
 cleanup() {
 	[ -n "${MASTER_PID:-}" ] && kill "$MASTER_PID" 2>/dev/null || true
@@ -76,8 +76,8 @@ cleanup() {
 trap cleanup EXIT
 
 say "build"
-(cd "$REPO" && cargo build -q --release --target x86_64-unknown-linux-musl -p labagent &&
-	cargo build -q --release -p labmasterd -p labctl)
+(cd "$REPO" && cargo build -q --release --target x86_64-unknown-linux-musl -p bblabsagent &&
+	cargo build -q --release -p bblabsmasterd -p bblabsctl)
 
 say "lab network $TAP (10.77.$NET.1/24) and a master"
 sudo ip link del "$TAP" 2>/dev/null || true
@@ -88,9 +88,9 @@ rm -rf "$M" && mkdir -p "$M"
 "$MASTERD" --data-dir "$M" init
 # 0.0.0.0: broadcasts only reach sockets bound to the wildcard address.
 "$MASTERD" --data-dir "$M" serve --listen 0.0.0.0:$MPORT --pair-listen 0.0.0.0:$PPORT \
-	--socket "$LABMASTER_SOCKET" >"$M/master.log" 2>&1 &
+	--socket "$BBLABSMASTER_SOCKET" >"$M/master.log" 2>&1 &
 MASTER_PID=$!
-eventually "master answers on its admin socket" 10 "$LABCTL" nodes
+eventually "master answers on its admin socket" 10 "$BBLABSCTL" nodes
 
 say "start $FW VM from the clean install and adopt it"
 pkill -f "^qemu-system-x86_64.*file=$FW.qcow2" || true
@@ -104,26 +104,26 @@ wait_up
 vm "IF=\$(ip -o link | awk -F': ' '/52:54:00:77/ { print \$2 }'); printf 'auto %s\niface %s inet static\n  address 10.77.$NET.2/24\n' \$IF \$IF | sudo tee /etc/network/interfaces.d/lab >/dev/null; sudo ifup \$IF"
 expect "the VM is on the lab network" "ping -c1 -W2 10.77.$NET.1 >/dev/null"
 scp -q -i "$WORK/id_ed25519" -P "$PORT" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-	"$AGENT" labadmin@127.0.0.1:/tmp/labagent
-vm 'sudo install -m 0755 /tmp/labagent /usr/local/sbin/labagent'
-vm sudo labagent adopt --yes --no-reboot >/dev/null
+	"$AGENT" labadmin@127.0.0.1:/tmp/bblabsagent
+vm 'sudo install -m 0755 /tmp/bblabsagent /usr/local/sbin/bblabsagent'
+vm sudo bblabsagent adopt --yes --no-reboot >/dev/null
 reboot_vm
 for _ in $(seq 1 20); do
-	vm 'grep -q "\"adopted\"" /var/lib/labagent/state.json' 2>/dev/null && break
+	vm 'grep -q "\"adopted\"" /var/lib/bblabsagent/state.json' 2>/dev/null && break
 	sleep 2
 done
-expect "adopted" 'grep -q "\"adopted\"" /var/lib/labagent/state.json'
-expect "labagent.service is running, waiting to be enrolled" 'systemctl is-active -q labagent.service'
+expect "adopted" 'grep -q "\"adopted\"" /var/lib/bblabsagent/state.json'
+expect "bblabsagent.service is running, waiting to be enrolled" 'systemctl is-active -q bblabsagent.service'
 expect "the service is part of the baseline image" \
-	'sudo test -e /run/labagent/top/@snapshots/images/local-baseline/etc/systemd/system/multi-user.target.wants/labagent.service'
+	'sudo test -e /run/bblabsagent/top/@snapshots/images/local-baseline/etc/systemd/system/multi-user.target.wants/bblabsagent.service'
 
 say "join with a PIN"
-ENROLL="sudo LABAGENT_PAIR_PORT=$PPORT labagent enroll"
+ENROLL="sudo BBLABSAGENT_PAIR_PORT=$PPORT bblabsagent enroll"
 OUT=$(vm "$ENROLL --pin 123456" 2>&1 || true)
 echo "$OUT" | tail -1
 grep -q "isn't adding computers right now" <<<"$OUT" && pass "found the master by broadcast; no PIN running yet" ||
 	fail "found the master by broadcast; no PIN running yet"
-"$LABCTL" add --room lab1 --minutes 10 | tee "$M/pin.txt"
+"$BBLABSCTL" add --room lab1 --minutes 10 | tee "$M/pin.txt"
 PIN=$(awk '/PIN/ { for (i = 1; i <= NF; i++) if ($i == "PIN") print $(i + 1) }' "$M/pin.txt" | head -1)
 BAD=$(printf '%06d' $(((10#$PIN + 1) % 1000000)))
 OUT=$(vm "$ENROLL --pin $BAD" 2>&1 || true)
@@ -134,29 +134,29 @@ echo "$OUT" | tail -1
 grep -q "joined lab1 as pc-test" <<<"$OUT" && pass "joined with the PIN, no address or files" || fail "joined with the PIN, no address or files"
 # (QEMU's user network passes broadcasts too, so the answer may come from
 # 10.0.2.2 or from the tap address; both reach this master.)
-expect "the agent stored the master it found" "sudo grep -qE '\"(10.77.$NET.1|10.0.2.2):$MPORT\"' /var/lib/labagent/identity/node.json"
+expect "the agent stored the master it found" "sudo grep -qE '\"(10.77.$NET.1|10.0.2.2):$MPORT\"' /var/lib/bblabsagent/identity/node.json"
 [ "$(grep -c 'wrong PIN from' "$M/master.log")" = 1 ] && pass "the master counted one wrong PIN" || fail "the master counted one wrong PIN"
-expect "identity key is private" 'test "$(sudo stat -c %a /var/lib/labagent/identity/key.pem)" = 600'
-"$LABCTL" pin | head -1 | grep -q "1 added" && pass "the PIN counts the computer" || fail "the PIN counts the computer"
-"$LABCTL" edit pc-test --name pc-01
-eventually "labagent.service connects with its certificate, under its new name" 30 node_online
-"$LABCTL" nodes
-"$LABCTL" pin --stop
+expect "identity key is private" 'test "$(sudo stat -c %a /var/lib/bblabsagent/identity/key.pem)" = 600'
+"$BBLABSCTL" pin | head -1 | grep -q "1 added" && pass "the PIN counts the computer" || fail "the PIN counts the computer"
+"$BBLABSCTL" edit pc-test --name pc-01
+eventually "bblabsagent.service connects with its certificate, under its new name" 30 node_online
+"$BBLABSCTL" nodes
+"$BBLABSCTL" pin --stop
 
 say "reset through the master"
 vm 'sudo sh -c "echo junk > /etc/reset-test"'
-"$LABCTL" reset pc-01 --wait | tee "$M/reset.txt"
+"$BBLABSCTL" reset pc-01 --wait | tee "$M/reset.txt"
 grep -q 'succeeded reset to local-baseline; rebooting' "$M/reset.txt" && pass "reset job succeeded" || fail "reset job succeeded"
 wait_down
 wait_up
 expect "system changes are gone" '! test -e /etc/reset-test'
-expect "identity survived the reset (on @agent)" 'sudo test -e /var/lib/labagent/identity/node.json'
+expect "identity survived the reset (on @agent)" 'sudo test -e /var/lib/bblabsagent/identity/node.json'
 eventually "the node comes back online by itself" 60 node_online
 
 say "jobs queue while a node is offline"
-"$LABCTL" reboot pc-01 --wait | tail -1
+"$BBLABSCTL" reboot pc-01 --wait | tail -1
 wait_down
-JOB=$("$LABCTL" reboot pc-01 | awk '{ print $2 }')
+JOB=$("$BBLABSCTL" reboot pc-01 | awk '{ print $2 }')
 BEFORE=$(connects)
 if job_state "$JOB" queued || job_state "$JOB" dispatched; then
 	pass "job $JOB waits"
@@ -167,12 +167,12 @@ wait_up
 eventually "the queued reboot runs once the node is back" 90 job_state "$JOB" succeeded
 eventually "the node reconnects after that reboot" 120 sh -c "test \$(grep -c '^pc-01 connected' '$M/master.log') -ge $((BEFORE + 2))"
 wait_up
-"$LABCTL" jobs
+"$BBLABSCTL" jobs
 
 say "revoke"
-"$LABCTL" remove pc-01
+"$BBLABSCTL" remove pc-01
 eventually "the master refuses the removed node" 60 refused
-if "$LABCTL" nodes | grep -q pc-01; then fail "node is gone from the list"; else pass "node is gone from the list"; fi
+if "$BBLABSCTL" nodes | grep -q pc-01; then fail "node is gone from the list"; else pass "node is gone from the list"; fi
 
 say "ALL PASSED ($FW)"
 vm sudo systemctl poweroff 2>/dev/null || true

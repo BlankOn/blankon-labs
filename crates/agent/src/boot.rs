@@ -11,7 +11,7 @@
 
 use crate::run::Runner;
 use anyhow::{anyhow, bail, Result};
-use labproto::sysroot::{self, plain_dir, resolve_in, Boot};
+use bblabsproto::sysroot::{self, plain_dir, resolve_in, Boot};
 use std::path::Path;
 
 /// The initrd built here, in the system's /boot.

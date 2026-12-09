@@ -5,28 +5,34 @@ nodes. It installs and removes packages, manages users, resets machines, and
 switches environments. It uses btrfs snapshots for rollback and systemd for
 everything on the node.
 
-- `labmasterd`: master daemon (root, systemd); `labmaster`: native desktop
-  app (Rust + GTK4 + libadwaita); `labctl`: CLI
-- `labagent`: root agent on each node (systemd service)
+- `bblabsmasterd`: master daemon (root, systemd); `bblabsmaster`: native desktop
+  app (Rust + GTK4 + libadwaita); `bblabsctl`: CLI
+- `bblabsagent`: root agent on each node (systemd service)
 
-Status: early. Working and tested on BIOS and UEFI VMs:
+Status: early. What works (see [Where things stand](#where-things-stand)
+for what was tried on real machines and what is still open):
 
-- `labagent` adopts a stock Debian install into the node layout and resets it.
-- `labmasterd` + `labctl`: a computer joins with `labagent enroll --pin
+- `bblabsagent` adopts a stock Debian or Debian-derived install (BlankOn,
+  including the Calamares layout with `@`, `@home`, ...) into the node
+  layout and resets it. `enroll` joins the lab and adopts in one go.
+- `bblabsmasterd` + `bblabsctl`: a computer joins with `bblabsagent enroll --pin
   482913`: no address, token or certificate to copy. It finds the master by
   broadcast, the PIN (SPAKE2) proves both sides, and it gets a per-node
   certificate. Nodes stay connected and run jobs from the master: reset
-  system, reboot, power off. Jobs for an offline node wait until it
-  reconnects. Removing a node revokes it.
-- `labmaster`, the desktop app (GTK4 + libadwaita): computers grouped by
-  room with live status and who's logged in; adding computers with a PIN;
-  rename / move, reset / reboot / power off for one computer or a whole room;
-  removing a computer; a jobs list; and **virtual machines** on the master
-  (create from an installer ISO or a disk image, start, shut down, see and
-  use the screen, disk snapshots and restore).
+  system, reboot, power off, install an image, update the agent. Jobs for an
+  offline node wait until it reconnects. Removing a node revokes it.
+- `bblabsmaster`, the desktop app (GTK4 + libadwaita), three tabs:
+  **Labs** (computers per lab with live status, address, CPU and memory
+  use, who's logged in; add, rename, move, reset, reboot, power off,
+  remove), **Virtual Machines** (create from an installer ISO or a disk
+  image, start, shut down, use the screen, take snapshots, restore, deploy)
+  and **Deployments** (deploys with progress and Stop, and the jobs list).
+- A **snapshot** of a VM is also the version that can be deployed: it is
+  saved as an image and sent to labs (whole, or only the changes, by
+  multicast when possible). Images can be Debian, Fedora or openSUSE.
 
-Not yet: capturing a VM as an image and deploying it to a room (image
-transfer), users and packages jobs, the installer, teacher accounts.
+Not yet: users and packages jobs, the installer, and the Windows app is
+behind the protocol (see below).
 
 ## Master (what works today)
 
@@ -37,84 +43,99 @@ make                      # as your user
 sudo make install         # programs, unit and menu entry into /usr/local, then setup
 ```
 
-`make install` ends with `labmasterd setup --user <you>`, which creates the
-lab CA, starts the master, and adds you to the `labmaster` group. It is safe
-to run again, e.g. to allow another teacher: `sudo labmasterd setup --user
+`make install` ends with `bblabsmasterd setup --user <you>`, which creates the
+lab CA, starts the master, and adds you to the `bblabsmaster` group. It is safe
+to run again, e.g. to allow another teacher: `sudo bblabsmasterd setup --user
 <name>`. The app can do the same: if the master isn't set up or your account
 isn't allowed yet, it offers to and asks for an administrator password
 (pkexec). No logging out is needed: the master checks the group each time a
 user connects (the admin socket is open to everyone; the daemon serves only
 root and the group).
 
-Then open **BlankOn Labs** from the app menu, or run `labmaster`.
-`$LABMASTER_SOCKET` overrides the socket path; `LABMASTER_DEBUG=1 labmaster`
+Then open **BlankOn Labs** from the app menu, or run `bblabsmaster`.
+`$BBLABSMASTER_SOCKET` overrides the socket path; `BBLABSMASTER_DEBUG=1 bblabsmaster`
 logs updates to the terminal.
 
 Ports on the master, if a firewall is on: TCP 7443 (agents), TCP and UDP 7444
 (joining and discovery), TCP 7445 (teachers' apps on other computers; off
-with `labmasterd serve --admin-listen off`), UDP 9100 and up (multicast
+with `bblabsmasterd serve --admin-listen off`), UDP 9100 and up (multicast
 deploys). VMs need `qemu-system-x86` (and `ovmf` for UEFI) on
-the master; their disks are in `/var/lib/labmaster/vms`. Restarting
-`labmasterd` (e.g. `make install`) stops running VMs.
+the master; their disks are in `/var/lib/bblabsmaster/vms`. Running VMs keep
+running when `bblabsmasterd` stops or restarts (e.g. `make install`); the new
+daemon takes them up again. The daemon also restarts itself when it is stuck
+(a watchdog thread; `WatchdogSec=` in the unit). The dot next to the + button
+in the app shows whether the daemon answers.
 
 `sudo make uninstall` removes the programs, the unit and the app's menu entry but keeps
-`/var/lib/labmaster` (the CA and database).
+`/var/lib/bblabsmaster` (the CA and database).
 
 
 ### Adding computers
 
-In the app: **Add Computers** (the + button), choose the room, and you get a
-6-digit PIN. On each computer (Debian with `labagent`, adopted):
+In the app: **Add Computers** (the + button in the header, or the + on a
+lab's title row), and you get a 6-digit PIN. Put the agent on each computer
+once:
 
 ```
-sudo labagent enroll --pin 482913
+make deb                                  # target/bblabsagent_<version>_amd64.deb
+scp target/bblabsagent_*.deb user@pc:/tmp/   # then on the computer:
+sudo dpkg -i /tmp/bblabsagent_*.deb
+sudo bblabsagent enroll --pin 482913
 ```
+
+If the computer isn't in the node layout yet, `enroll` checks it, asks, joins
+and adopts it (it restarts once). Run again after a failed attempt, it cleans
+up what that attempt left and starts over; no PIN is needed if it joined
+already. After that the master keeps the agent up to date by itself.
 
 It finds the master on the network by itself and joins the room, named after
 its host name (generic names like `debian` become `pc-01`, `pc-02`, …; rename
 it in the app). The PIN works for an hour, for any number of computers, and
 stops after 10 wrong guesses. `--force` joins again after the computer was
 removed. If the master is on another network (broadcasts don't cross
-routers), add `--master <address>`. `labagent discover` lists the masters
+routers), add `--master <address>`. `bblabsagent discover` lists the masters
 that answer.
 
-### labctl
+### bblabsctl
 
 ```
-labctl add --room "Lab 1"              # start adding computers: prints the PIN
-labctl pin [--stop]                    # the running PIN, or stop it
-labctl nodes                           # online state, root, phase, logged-in users
-labctl edit pc-test --name pc-01 --room "Lab 2"
-labctl reset --room "Lab 1" --wait     # every PC in the room back to its baseline
-labctl reboot pc-01
-labctl poweroff --room "Lab 1"
-labctl jobs                            # recent jobs and their results
-labctl watch                           # print changes as they happen
-labctl remove pc-01                    # revoke the node
+bblabsctl add --room "Lab 1"              # start adding computers: prints the PIN
+bblabsctl pin [--stop]                    # the running PIN, or stop it
+bblabsctl nodes                           # online state, root, phase, logged-in users
+bblabsctl edit pc-test --name pc-01 --room "Lab 2"
+bblabsctl reset --room "Lab 1" --wait     # every PC in the room back to its baseline
+bblabsctl reboot pc-01
+bblabsctl poweroff --room "Lab 1"
+bblabsctl jobs                            # recent jobs and their results
+bblabsctl watch                           # print changes as they happen
+bblabsctl remove pc-01                    # revoke the node
 
-labctl vms                             # virtual machines and their snapshots
-labctl vm create image-1 --iso debian-13.iso --memory 4 --disk 40
-labctl vm start|shutdown|off|delete image-1
-labctl vm snapshot image-1 "before installing the IDE"
-labctl vm restore image-1 <snapshot id>
+bblabsctl vms                             # virtual machines and their snapshots
+bblabsctl vm create image-1 --iso debian-13.iso --memory 4 --disk 40
+bblabsctl vm start|shutdown|off|delete image-1
+bblabsctl vm rename image-1 "Lab Komputer 1"   # the name people see; the id stays
+bblabsctl vm snapshot image-1 "before installing the IDE"
+bblabsctl vm restore image-1 <snapshot id>
 
-labctl check-deploy image-1            # can this VM be saved as a version?
-labctl save image-1 "added GIMP" --wait   # VM must be off
-labctl versions                        # saved versions, who has and runs them
-labctl deploy image-1 --room "Lab 1" [--version 2] [--now] [--test-first] [--wait]
-labctl deploys                         # deploys and their progress
-labctl go-back --room "Lab 1"          # back to the version the room ran before
+bblabsctl check-deploy image-1            # can this VM be saved as a version?
+bblabsctl save image-1 "added GIMP" --wait   # VM must be off
+bblabsctl versions                        # saved versions, who has and runs them
+bblabsctl deploy image-1 --room "Lab 1" [--version 2] [--now] [--test-first] [--wait]
+bblabsctl deploys                         # deploys and their progress
+bblabsctl stop-deploy 12                  # stop one that is still going on
+bblabsctl go-back --room "Lab 1"          # back to the version the room ran before
 
-labctl teacher add budi --out budi.blankonlabs   # connection file for the app
-labctl teacher list
-labctl teacher remove budi             # their connection file stops working
+bblabsctl teacher add budi --out budi.blankonlabs   # connection file for the app
+bblabsctl teacher list
+bblabsctl teacher remove budi             # their connection file stops working
 ```
 
 ### Deploying a VM to rooms
 
-Prepare the system in a VM (install software, settings), then **Save
-Version…** on the VM page: the master shuts the VM down and saves its disk as
-the next version (`<vm>-v1`, `-v2`, …). The master keeps the versions the VM's
+Prepare the system in a VM (install software, settings), then **Take
+Snapshot…** on the VM page and give it a name: the master copies the VM's
+disk (so it can be restored) and saves it as the next version (image
+`<vm>-v1`, `-v2`, …; the app shows the snapshot's name, `bblabsctl` the ids). The master keeps the versions the VM's
 disk keeps (the last three), each about the size of the compressed system.
 
 **Deploy…** sends a saved version (the newest, or one you pick) to rooms; choose
@@ -130,12 +151,19 @@ Computers that are off get it when they come back.
 
 - The VM's system must be on **btrfs**: Debian (choose btrfs for `/`, all
   files in one partition), Fedora or openSUSE (their default layouts work).
-  `labctl check-deploy` tells what's wrong if not. Fedora and openSUSE
+  `bblabsctl check-deploy` tells what's wrong if not. Fedora and openSUSE
   computers build their start-up image (initrd) when they switch, about a
   minute each; see
   [docs/vm-golden-image.md §10](docs/vm-golden-image.md#10-other-distributions-debian-fedora-opensuse).
-- Each computer keeps its own name, network settings, machine id and SSH
-  keys; home folders and logs are its own subvolumes and aren't touched.
+- Each computer keeps its own name, network settings (NetworkManager,
+  ifupdown, netplan, systemd-networkd, wpa_supplicant, iwd), machine id and
+  SSH keys; home folders and logs are its own subvolumes and aren't touched.
+  People of the new system who have no home folder on the computer get one.
+  Firmware the computer's devices use is copied into the new system when it
+  lacks it (an image made in a VM has none for real Wi-Fi cards).
+- A deploy that is still going on can be stopped (Deployments tab, or
+  `bblabsctl stop-deploy`): computers that haven't started receiving are
+  dropped, those in the middle finish.
 - **Try on one computer first** sends it to one computer, waits until that
   computer runs the new version, then does the rest.
 - **Go Back** (room menu) returns a room to the version before. If a computer
@@ -147,14 +175,14 @@ The Windows app (in [windows/](windows/)) manages the labs from another
 computer over the network. For each teacher, on the master:
 
 ```
-labctl teacher add budi --out budi.blankonlabs
+bblabsctl teacher add budi --out budi.blankonlabs
 ```
 
 Give them the file (it holds their key: treat it like a password); they
 import it in the app. It connects over TLS on port 7445, trusts only this
 lab's CA, and finds the master by broadcast if its address changed.
 `--account` chooses the local account whose file permissions the teacher
-gets for ISO and disk paths on the master (default: yours). `labctl teacher
+gets for ISO and disk paths on the master (default: yours). `bblabsctl teacher
 remove budi` makes the file stop working at once.
 
 ### How it connects
@@ -165,9 +193,9 @@ remove budi` makes the file stop working at once.
   the agent can trust the lab CA it receives.
 - After that, the `Node` service runs gRPC over TLS on port 7443 with a
   per-node client certificate. Agents check the master's certificate under
-  the fixed name `labmaster`, so its IP address can change; when it does,
+  the fixed name `bblabsmaster`, so its IP address can change; when it does,
   agents find it again by broadcast.
-- `labctl` and the desktop app use gRPC on the admin socket (`Admin`
+- `bblabsctl` and the desktop app use gRPC on the admin socket (`Admin`
   service), and the VM screen is VNC carried over that. Teachers' apps on
   other computers use the same service over TLS on port 7445 with a
   per-teacher client certificate.
@@ -175,23 +203,25 @@ remove budi` makes the file stop working at once.
   compiled with protox, so `protoc` isn't needed. Images don't go over gRPC:
   they go by multicast ([docs/image-transfer.md](docs/image-transfer.md)).
 
-## labagent
+## bblabsagent
 
 ```
-labagent adopt --check        # does this Debian install meet the requirements?
-labagent adopt --dry-run      # print every step without changing anything
-labagent adopt                # restructure into the node layout, then reboot
+bblabsagent enroll --pin 482913  # join the lab; adopts first if needed
+bblabsagent adopt --check        # does this install meet the requirements?
+bblabsagent adopt --dry-run      # print every step without changing anything
+bblabsagent adopt                # restructure into the node layout, then reboot
                               # (finalize runs by itself on the next boot)
-labagent adopt confirm        # retire the original system once all is well
-labagent status               # layout, phase, images, parked systems
-labagent reset system         # back to the local-baseline image, then reboot
+bblabsagent adopt confirm        # retire the original system once all is well
+bblabsagent status               # layout, phase, images, parked systems
+bblabsagent reset system         # back to the local-baseline image, then reboot
 ```
 
-Build (the agent is a static binary so it runs on any node image):
+Build (the agent is a static binary so it runs on any node image; it lives
+in `/usr/bin/bblabsagent`):
 
 ```
-cargo build --release --target x86_64-unknown-linux-musl -p labagent
-cargo build --release -p labmasterd -p labctl
+make          # everything, release
+make deb      # the agent as a .deb for lab computers
 ```
 
 Test on real Debian installs in VMs (see [test/vm/README.md](test/vm/README.md)):
@@ -204,6 +234,74 @@ test/vm/master-e2e.sh bios       # real master: join with a PIN, reset/reboot jo
 ```
 
 Same with `uefi` (also copy `uefi-vars.fd` to `uefi-vars-clean.fd`).
+
+## Where things stand
+
+For whoever continues (state of December 2026).
+
+Tried on real machines:
+
+- Adopting BlankOn "sinambung" (Calamares layout, BIOS, swap file in its own
+  `@swap` subvolume) on a ThinkPad X270 over Wi-Fi, through `enroll`.
+- Capturing an openSUSE Tumbleweed (Xfce) VM and deploying it to that
+  BlankOn laptop: it starts, logs in and stays connected.
+- VMs surviving a daemon restart (test `blank_vm_lifecycle`, ignored by
+  default: it needs QEMU).
+
+Renamed in December 2026: the programs were `labagent`, `labctl`,
+`labmaster`, `labmasterd`; they are `bblabsagent`, `bblabsctl`,
+`bblabsmaster`, `bblabsmasterd` now ("bblabs" = BlankOn Labs), and so are
+their directories, service names, group and environment variables. Installs
+under the old names move over by themselves:
+
+- Master: `sudo make install` stops `labmasterd.service`, removes the old
+  programs and moves `/var/lib/labmaster` to `/var/lib/bblabsmaster` (CA,
+  database, VMs). Shut the VMs down first.
+- Lab computers: the first time the new agent runs as root (pushed by the
+  master, or from the `bblabsagent` package) it remounts its state at
+  `/var/lib/bblabsagent`, installs `bblabsagent.service` and removes
+  `labagent.service` (`crates/agent/src/legacy.rs`). No restart, no
+  re-enrolling. Their filesystem keeps the label `labroot`; computers
+  adopted from now on get `bblabsroot` (`layout::fs_label`).
+- The app id (`org.blankonlabs.Master`), the image file
+  `/etc/blankonlabs-image` and the protocol package `blankonlabs.v1` are
+  unchanged.
+
+None of this moving was run on a real install yet.
+
+Only unit-tested (fake directory trees), never run for real:
+
+- Fedora images (layout detection, dracut initrd, SELinux relabel marker).
+- The watchdog actually restarting a stuck daemon.
+- Stopping a deploy while computers are receiving by multicast.
+
+Open work:
+
+- **Windows app** (`windows/`): only the tab names were changed. It doesn't
+  know `RenameVm`, `StopDeploy`, `VersionInfo.name`/`snapshot_id`, or the
+  new `Facts` fields (`usage`, `cpu_percent`, `mem_percent`, `address`).
+- Messages written by agents and `bblabsctl` still use image ids
+  (`<vm>-v<n>`); only the GTK app maps them to snapshot names
+  (`deploy::image_label`).
+- Network settings are carried over as files, not translated between tools
+  (ifupdown → NetworkManager doesn't work).
+- `bblabsagent adopt confirm` on an install whose swap subvolume was kept:
+  check that it leaves that subvolume alone.
+- No end-to-end test covers derivatives or the Calamares layout
+  (`test/vm/` only installs stock Debian).
+
+Things that bit us, worth knowing before changing the code:
+
+- `App::db()` in `masterd` returns a lock guard. The lock is re-entrant now,
+  but hold it briefly: a guard kept across an `.await` or a long call blocks
+  every request.
+- A daemon started by systemd must not kill its VMs: QEMU runs in its own
+  process group and the unit has `KillMode=process`.
+- On a node, `/boot/grub` is the `@grub` subvolume and is never rolled back;
+  after a failed adoption attempt it may already be mounted there.
+- A swap file pins its btrfs subvolume: it can't be snapshotted or copied.
+- Images made in a VM lack firmware and home folders for the real computer;
+  the agent adds both when switching (`agent/src/reset.rs`).
 
 ## Docs
 

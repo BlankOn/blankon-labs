@@ -1,7 +1,7 @@
 //! Text shown in the app.
 
 use gtk::glib;
-use labproto::{job, Facts, Job, JobState, NodeInfo};
+use bblabsproto::{job, Facts, Job, JobState, NodeInfo};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn now() -> i64 {
@@ -25,10 +25,10 @@ pub fn ago(t: i64) -> String {
 /// "Reset to local-baseline", "Reboot", "Power off".
 pub fn job_title(job: Option<&Job>) -> String {
     match job.and_then(|j| j.kind.as_ref()) {
-        Some(job::Kind::ResetSystem(r)) => format!("Reset to {}", r.image),
+        Some(job::Kind::ResetSystem(r)) => format!("Reset to {}", crate::deploy::image_label(&r.image)),
         Some(job::Kind::Reboot(_)) => "Reboot".into(),
         Some(job::Kind::Poweroff(_)) => "Power off".into(),
-        Some(job::Kind::InstallImage(i)) => format!("Install {}", i.image),
+        Some(job::Kind::InstallImage(i)) => format!("Install {}", crate::deploy::image_label(&i.image)),
         Some(job::Kind::UpdateAgent(_)) => "Update the agent".into(),
         None => "Unknown job".into(),
     }
@@ -75,8 +75,8 @@ pub fn node_subtitle(n: &NodeInfo) -> String {
         s = format!("{} · {s}", f.address);
     }
     match n.agent() {
-        labproto::AgentStatus::Updating => s += " · updating its agent",
-        labproto::AgentStatus::TooOld => s += " · agent too old to update itself: copy labagent to it once",
+        bblabsproto::AgentStatus::Updating => s += " · updating its agent",
+        bblabsproto::AgentStatus::TooOld => s += " · agent too old to update itself: copy bblabsagent to it once",
         _ => {}
     }
     s

@@ -116,7 +116,7 @@ public class DiscoveryTests
     [Fact]
     public void FingerprintIsSha256OfTrimmedPem()
     {
-        // sha256("abc"), as labproto::pairing::ca_fingerprint computes over the trimmed text.
+        // sha256("abc"), as bblabsproto::pairing::ca_fingerprint computes over the trimmed text.
         Assert.Equal("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", Discovery.CaFingerprint("  abc\n"));
         Assert.Equal(Discovery.CaFingerprint(Pki.CaPem), Discovery.CaFingerprint(Pki.CaPem.Trim() + "\r\n"));
         var mine = new DiscoveryAnswer(1, 2, false, Discovery.CaFingerprint(Pki.CaPem), "m", 7445);

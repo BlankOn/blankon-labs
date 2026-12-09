@@ -10,8 +10,8 @@ use crate::rt::run;
 use crate::ui::Ui;
 use adw::prelude::*;
 use gtk::{gio, glib};
-use labproto::vm_action_request::Action;
-use labproto::{DeployInfo, DeployRequest, DeployState, JobState, NodeInfo, VersionInfo, VersionState, VmState};
+use bblabsproto::vm_action_request::Action;
+use bblabsproto::{DeployInfo, DeployRequest, DeployState, JobState, NodeInfo, VersionInfo, VersionState, VmState};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -157,12 +157,43 @@ fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
+thread_local! {
+    /// What people call each image: "image-1-v3" → "Lab Komputer — Added GIMP".
+    static NAMES: std::cell::RefCell<std::collections::HashMap<String, String>> = Default::default();
+}
+
+/// Remembers the names of the snapshots, for `image_label`.
+pub fn set_names(versions: &[VersionInfo], vms: &[bblabsproto::VmInfo]) {
+    let names = versions.iter().map(|v| (v.image.clone(), version_label(v, vms))).collect();
+    NAMES.with(|n| *n.borrow_mut() = names);
+}
+
+/// "Lab Komputer — Added GIMP": the VM's title and the snapshot's name.
+/// Snapshots from before they had names: "Lab Komputer — snapshot 3".
+fn version_label(v: &VersionInfo, vms: &[bblabsproto::VmInfo]) -> String {
+    let vm = vms.iter().find(|x| x.name == v.vm).map(|x| x.title.as_str()).filter(|t| !t.is_empty()).unwrap_or(&v.vm);
+    if v.name.is_empty() {
+        format!("{vm} — snapshot {}", v.version)
+    } else {
+        format!("{vm} — {}", v.name)
+    }
+}
+
+/// The name people know an image by; the image's own name if it has none
+/// (the computers' own system, an image the master forgot).
+pub fn image_label(image: &str) -> String {
+    match image {
+        "local-baseline" => "the computer’s own system".into(),
+        _ => NAMES.with(|n| n.borrow().get(image).cloned()).unwrap_or_else(|| image.to_string()),
+    }
+}
+
 pub fn state_title(d: &DeployInfo) -> String {
     match d.state() {
-        DeployState::Saving => format!("Saving {} as version {}", d.vm, d.version),
+        DeployState::Saving => "Securing the snapshot".into(),
         DeployState::Testing => "Trying it on one computer".into(),
         DeployState::Sending => "Sending to the computers".into(),
-        DeployState::Done => format!("Version {} is deployed", d.version),
+        DeployState::Done => "Deployed".into(),
         DeployState::Failed if d.message.starts_with("Stopped") => "Deploy stopped".into(),
         DeployState::Failed => "Deploy failed".into(),
         DeployState::Unspecified => "Deploy".into(),
@@ -178,13 +209,13 @@ pub fn latest(deploys: &[DeployInfo], vm: &str) -> Option<DeployInfo> {
     deploys.iter().find(|d| d.vm == vm).cloned()
 }
 
-/// One line for the VM page: "Version 3 to Lab 1 · 6 Dec, 14:20 · 6 of 6 computers have it".
+/// One line: "Lab Komputer — Added GIMP to Lab 1 · 6 Dec, 14:20 · 6 of 6 computers have it".
 pub fn summary(d: &DeployInfo) -> String {
     let when = glib::DateTime::from_unix_local(d.created_at)
         .and_then(|t| t.format("%e %b, %H:%M"))
         .map(|s| s.trim().to_string())
         .unwrap_or_default();
-    let mut s = format!("Version {} to {} · {when}", d.version, d.rooms.join(", "));
+    let mut s = format!("{} to {} · {when}", image_label(&d.image), d.rooms.join(", "));
     if !d.message.is_empty() {
         s += &format!(" · {}", d.message);
     }
@@ -344,7 +375,7 @@ async fn prepare_and_save(ui: &Rc<Ui>, vm: &str, note: &str, status: &gtk::Label
     // An older master can't save versions: find out before shutting anything down.
     let c0 = c.clone();
     run(async move { c0.versions().await }).await?;
-    let state = |c: labclient::Client, vm: String| async move {
+    let state = |c: bblabsclient::Client, vm: String| async move {
         let vms = c.vms().await?;
         Ok::<_, anyhow::Error>(vms.into_iter().find(|v| v.name == vm).map(|v| v.state()).unwrap_or(VmState::Off))
     };
@@ -406,7 +437,7 @@ fn deploy_dialog(ui: Rc<Ui>, target: String) {
     let page = vbox(18);
     page.append(&label(
         &format!(
-            "Installs a saved version of {vm} on every computer in the rooms you choose. Files in home folders \
+            "Installs a snapshot of {vm} on every computer in the rooms you choose. Files in home folders \
              stay. Computers that are off get it when they start."
         ),
         &[],
@@ -415,7 +446,7 @@ fn deploy_dialog(ui: Rc<Ui>, target: String) {
     // The version was chosen already (its row, or the newest).
     let Some(v) = versions.iter().find(|v| v.version == want).or(versions.first()).cloned() else { return };
     let version_group = adw::PreferencesGroup::new();
-    let title = if v.name.is_empty() { format!("Version {}", v.version) } else { v.name.clone() };
+    let title = if v.name.is_empty() { format!("Snapshot {}", v.version) } else { v.name.clone() };
     let version_row = adw::ActionRow::builder()
         .title(title)
         .subtitle(version_subtitle(&v))
@@ -463,14 +494,14 @@ fn deploy_dialog(ui: Rc<Ui>, target: String) {
     });
     let test_first = adw::SwitchRow::builder()
         .title("Try on one computer first")
-        .subtitle("It restarts with the new version; the others get it once it is back")
+        .subtitle("It restarts with the new system; the others get it once it is back")
         .build();
     let remove_old = adw::SwitchRow::builder()
-        .title("Remove old versions on the computers first")
+        .title("Remove old snapshots on the computers first")
         .active(true)
         .subtitle(
-            "Makes room on small disks before receiving. Going back to an older version then means \
-             sending it again. Frees only what changed since those versions.",
+            "Makes room on small disks before receiving. Going back to an older snapshot then means \
+             sending it again. Frees only what changed since those snapshots.",
         )
         .build();
     when_group.add(&when_row);
@@ -512,8 +543,8 @@ fn deploy_dialog(ui: Rc<Ui>, target: String) {
             if blocked {
                 plan.set_css_classes(&["error"]);
                 plan.set_label(&format!(
-                    "The master no longer keeps version {}, and {} don’t have it. Choose a newer version.",
-                    v.version,
+                    "The master no longer keeps “{}”, and {} don’t have it. Choose a newer snapshot.",
+                    image_label(&v.image),
                     plural(r.changes + r.whole, "computer", "computers")
                 ));
             } else {
@@ -590,7 +621,7 @@ fn explain(vm: &str, e: &anyhow::Error) -> (String, String) {
     } else if msg.contains("There are no computers") {
         "No computers to deploy to".to_string()
     } else if msg.contains("no longer keeps") {
-        "This version can’t be sent any more".to_string()
+        "This snapshot can’t be sent any more".to_string()
     } else {
         "Something went wrong".to_string()
     };
@@ -690,9 +721,9 @@ fn delete_version(ui: Rc<Ui>, target: String) {
     let title = ui
         .data(|d| d.versions.iter().find(|x| x.vm == vm && x.version == version).map(|x| x.name.clone()))
         .filter(|n| !n.is_empty())
-        .unwrap_or_else(|| format!("Version {version}"));
+        .unwrap_or_else(|| format!("Snapshot {version}"));
     let mut body = format!(
-        "Deletes the copy of {vm}’s disk and the version made from it, so it can’t be restored or deployed any more."
+        "Deletes the copy of {vm}’s disk, so it can’t be restored or deployed any more."
     );
     if have > 0 {
         body += &format!(
@@ -711,7 +742,7 @@ fn delete_version(ui: Rc<Ui>, target: String) {
                     ui.toast(format!("Deleted the snapshot of {vm}"));
                     let _ = ui.reload().await;
                 }
-                Err(e) => ui.error("Couldn’t delete the version", &e),
+                Err(e) => ui.error("Couldn’t delete the snapshot", &e),
             }
         });
     });
@@ -719,7 +750,7 @@ fn delete_version(ui: Rc<Ui>, target: String) {
 
 fn go_back(ui: Rc<Ui>, room: String) {
     let body = format!(
-        "Every computer in {room} goes back to the version it ran before the last deploy, and restarts. \
+        "Every computer in {room} goes back to the system it ran before the last deploy, and restarts. \
          Files in home folders stay; other changes on the computers are lost."
     );
     let ui2 = ui.clone();
@@ -752,7 +783,7 @@ fn go_back(ui: Rc<Ui>, room: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use labproto::Facts;
+    use bblabsproto::Facts;
 
     fn node(images: &[&str]) -> NodeInfo {
         NodeInfo {

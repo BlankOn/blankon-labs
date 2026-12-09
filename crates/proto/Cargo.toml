@@ -1,5 +1,5 @@
 [package]
-name = "labproto"
+name = "bblabsproto"
 description = "gRPC protocol shared by the BlankOn Labs master, agent and tools"
 edition.workspace = true
 license.workspace = true

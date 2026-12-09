@@ -1,15 +1,15 @@
-//! The `Admin` gRPC service for `labctl` and the desktop app.
+//! The `Admin` gRPC service for `bblabsctl` and the desktop app.
 //!
 //! On a Unix socket: anyone may open it; each call is checked against the
-//! caller's uid (root and the `labmaster` group). Over TCP + TLS (for the app
+//! caller's uid (root and the `bblabsmaster` group). Over TCP + TLS (for the app
 //! on other computers, e.g. Windows): only teachers' client certificates
 //! from the lab CA that the master still knows (`AddTeacher`).
 
 use crate::app::{ev, log, App};
 use crate::db::{JobRow, Node};
 use anyhow::Context;
-use labproto::admin_server::{Admin, AdminServer};
-use labproto::{
+use bblabsproto::admin_server::{Admin, AdminServer};
+use bblabsproto::{
     event, Event, JobInfo, JobList, NodeInfo, NodeList, NodeName, PinInfo, PinRequest, SubmitJobRequest,
     UpdateNodeRequest,
 };
@@ -19,7 +19,7 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio_stream::Stream;
 use tonic::{Request, Response, Status};
 
-type Empty = labproto::Empty;
+type Empty = bblabsproto::Empty;
 type Res<T> = Result<Response<T>, Status>;
 
 pub struct AdminService {
@@ -44,7 +44,7 @@ pub enum Caller {
     Teacher { name: String, uid: Option<u32> },
 }
 
-/// Only root and the labmaster group, by the caller's uid.
+/// Only root and the bblabsmaster group, by the caller's uid.
 fn check_access(mut req: tonic::Request<()>) -> Result<tonic::Request<()>, Status> {
     let uid = req
         .extensions()
@@ -123,7 +123,7 @@ fn connection_file(app: &App, teacher: &str, cert_pem: &str, key_pem: &str) -> S
         .pki
         .server_names()
         .into_iter()
-        .filter(|n| n != labproto::MASTER_TLS_NAME && n != "localhost" && n != "127.0.0.1" && n != "::1")
+        .filter(|n| n != bblabsproto::MASTER_TLS_NAME && n != "localhost" && n != "127.0.0.1" && n != "::1")
         .map(|n| if n.contains(':') { format!("[{n}]:{port}") } else { format!("{n}:{port}") })
         .collect();
     addresses.push(format!("{host}.local:{port}"));
@@ -153,7 +153,7 @@ fn retire_versions(app: &App, vm: &str) {
         }
     }
     let _ = app.db().prune_streams();
-    app.emit(labproto::event::Kind::Versions);
+    app.emit(bblabsproto::event::Kind::Versions);
 }
 
 fn internal(e: anyhow::Error) -> Status {
@@ -221,8 +221,8 @@ fn vm_err(e: anyhow::Error) -> Status {
     }
 }
 
-fn snapshot_info(s: crate::vm::SnapshotInfo) -> labproto::SnapshotInfo {
-    labproto::SnapshotInfo {
+fn snapshot_info(s: crate::vm::SnapshotInfo) -> bblabsproto::SnapshotInfo {
+    bblabsproto::SnapshotInfo {
         id: s.id,
         label: s.label,
         created: s.created,
@@ -231,16 +231,16 @@ fn snapshot_info(s: crate::vm::SnapshotInfo) -> labproto::SnapshotInfo {
     }
 }
 
-fn vm_info(v: crate::vm::VmInfo) -> labproto::VmInfo {
+fn vm_info(v: crate::vm::VmInfo) -> bblabsproto::VmInfo {
     use crate::vm::VmState as S;
     let state = match v.state {
-        S::Off => labproto::VmState::Off,
-        S::Starting => labproto::VmState::Starting,
-        S::Running => labproto::VmState::Running,
-        S::Paused => labproto::VmState::Paused,
-        S::Stopping => labproto::VmState::Stopping,
+        S::Off => bblabsproto::VmState::Off,
+        S::Starting => bblabsproto::VmState::Starting,
+        S::Running => bblabsproto::VmState::Running,
+        S::Paused => bblabsproto::VmState::Paused,
+        S::Stopping => bblabsproto::VmState::Stopping,
     };
-    labproto::VmInfo {
+    bblabsproto::VmInfo {
         name: v.name,
         title: v.title,
         state: state as i32,
@@ -276,16 +276,16 @@ fn node_info(app: &App, n: Node) -> NodeInfo {
     }
 }
 
-fn deploy_info(d: crate::db::DeployRow) -> labproto::DeployInfo {
+fn deploy_info(d: crate::db::DeployRow) -> bblabsproto::DeployInfo {
     use crate::db::DeployState as S;
     let state = match d.state {
-        S::Saving => labproto::DeployState::Saving,
-        S::Testing => labproto::DeployState::Testing,
-        S::Sending => labproto::DeployState::Sending,
-        S::Done => labproto::DeployState::Done,
-        S::Failed => labproto::DeployState::Failed,
+        S::Saving => bblabsproto::DeployState::Saving,
+        S::Testing => bblabsproto::DeployState::Testing,
+        S::Sending => bblabsproto::DeployState::Sending,
+        S::Done => bblabsproto::DeployState::Done,
+        S::Failed => bblabsproto::DeployState::Failed,
     };
-    labproto::DeployInfo {
+    bblabsproto::DeployInfo {
         id: d.id,
         vm: d.vm,
         version: d.version,
@@ -312,7 +312,7 @@ fn job_info(j: JobRow) -> JobInfo {
         node_name: j.node_name,
         job: Some(j.job),
         state: j.state as i32,
-        message: labproto::settled_message(j.state, &j.message),
+        message: bblabsproto::settled_message(j.state, &j.message),
         created_at: j.created_at,
         updated_at: j.updated_at,
         percent: j.percent,
@@ -444,7 +444,7 @@ impl Admin for AdminService {
 
     type WatchStream = Pin<Box<dyn Stream<Item = Result<Event, Status>> + Send>>;
 
-    async fn deploy(&self, req: Request<labproto::DeployRequest>) -> Res<labproto::DeployInfo> {
+    async fn deploy(&self, req: Request<bblabsproto::DeployRequest>) -> Res<bblabsproto::DeployInfo> {
         let r = req.into_inner();
         let d = crate::deploy::start(
             &self.app,
@@ -461,22 +461,22 @@ impl Admin for AdminService {
         Ok(Response::new(deploy_info(d)))
     }
 
-    async fn list_deploys(&self, _req: Request<labproto::Empty>) -> Res<labproto::DeployList> {
+    async fn list_deploys(&self, _req: Request<bblabsproto::Empty>) -> Res<bblabsproto::DeployList> {
         let rows = self.app.db().recent_deploys(50).map_err(internal)?;
         let mut deploys = Vec::new();
         for d in rows {
             deploys.push(deploy_info(crate::deploy::view(&self.app, d).map_err(internal)?));
         }
-        Ok(Response::new(labproto::DeployList { deploys }))
+        Ok(Response::new(bblabsproto::DeployList { deploys }))
     }
 
-    async fn stop_deploy(&self, req: Request<labproto::DeployRef>) -> Res<labproto::DeployInfo> {
+    async fn stop_deploy(&self, req: Request<bblabsproto::DeployRef>) -> Res<bblabsproto::DeployInfo> {
         let id = req.into_inner().id;
         let d = crate::deploy::stop(&self.app, id).map_err(|e| Status::failed_precondition(format!("{e:#}")))?;
         Ok(Response::new(deploy_info(d)))
     }
 
-    async fn check_deploy(&self, req: Request<labproto::VmName>) -> Res<labproto::DeployCheck> {
+    async fn check_deploy(&self, req: Request<bblabsproto::VmName>) -> Res<bblabsproto::DeployCheck> {
         let name = req.into_inner().name;
         let hold = self
             .app
@@ -487,19 +487,19 @@ impl Admin for AdminService {
             .await
             .map_err(|e| Status::internal(e.to_string()))?;
         Ok(Response::new(match r {
-            Ok(c) => labproto::DeployCheck { ok: true, problem: String::new(), subvolume: c.subvolume, os: c.os },
-            Err(e) => labproto::DeployCheck { ok: false, problem: format!("{e:#}"), ..Default::default() },
+            Ok(c) => bblabsproto::DeployCheck { ok: true, problem: String::new(), subvolume: c.subvolume, os: c.os },
+            Err(e) => bblabsproto::DeployCheck { ok: false, problem: format!("{e:#}"), ..Default::default() },
         }))
     }
 
-    async fn save_version(&self, req: Request<labproto::SaveVersionRequest>) -> Res<labproto::VersionInfo> {
+    async fn save_version(&self, req: Request<bblabsproto::SaveVersionRequest>) -> Res<bblabsproto::VersionInfo> {
         let r = req.into_inner();
         let v = crate::version::start(&self.app, &r.vm, &r.name).map_err(|e| Status::failed_precondition(format!("{e:#}")))?;
         let nodes = self.app.db().nodes().map_err(internal)?;
         Ok(Response::new(crate::version::info(&self.app, v, &nodes)))
     }
 
-    async fn delete_version(&self, req: Request<labproto::VersionRef>) -> Res<Empty> {
+    async fn delete_version(&self, req: Request<bblabsproto::VersionRef>) -> Res<Empty> {
         let r = req.into_inner();
         crate::version::delete(&self.app, &r.vm, r.version)
             .await
@@ -507,16 +507,16 @@ impl Admin for AdminService {
         Ok(Response::new(Empty {}))
     }
 
-    async fn list_versions(&self, _req: Request<Empty>) -> Res<labproto::VersionList> {
+    async fn list_versions(&self, _req: Request<Empty>) -> Res<bblabsproto::VersionList> {
         let (rows, nodes) = {
             let db = self.app.db();
             (db.versions().map_err(internal)?, db.nodes().map_err(internal)?)
         };
         let versions = rows.into_iter().map(|v| crate::version::info(&self.app, v, &nodes)).collect();
-        Ok(Response::new(labproto::VersionList { versions }))
+        Ok(Response::new(bblabsproto::VersionList { versions }))
     }
 
-    async fn go_back(&self, req: Request<labproto::GoBackRequest>) -> Res<JobList> {
+    async fn go_back(&self, req: Request<bblabsproto::GoBackRequest>) -> Res<JobList> {
         let room = req.into_inner().room;
         let app = &self.app;
         let image = crate::deploy::previous_image(app, &room).map_err(|e| Status::failed_precondition(format!("{e:#}")))?;
@@ -538,7 +538,7 @@ impl Admin for AdminService {
             log(format!("{room}: going back to {image} (deploy {})", d.id));
             return Ok(Response::new(JobList { jobs: Vec::new() }));
         }
-        let job = labproto::Job::reset_system(&image);
+        let job = bblabsproto::Job::reset_system(&image);
         let nodes: Vec<Node> = app
             .db()
             .nodes()
@@ -554,7 +554,7 @@ impl Admin for AdminService {
         for n in &nodes {
             app.dispatch(&n.id).map_err(internal)?;
         }
-        app.emit(labproto::event::Kind::Jobs);
+        app.emit(bblabsproto::event::Kind::Jobs);
         let db = app.db();
         let jobs = ids
             .into_iter()
@@ -564,7 +564,7 @@ impl Admin for AdminService {
         Ok(Response::new(JobList { jobs }))
     }
 
-    async fn add_teacher(&self, req: Request<labproto::AddTeacherRequest>) -> Res<labproto::TeacherFile> {
+    async fn add_teacher(&self, req: Request<bblabsproto::AddTeacherRequest>) -> Res<bblabsproto::TeacherFile> {
         let uid = local_only(&req)?;
         let r = req.into_inner();
         check_name(&r.name)?;
@@ -587,10 +587,10 @@ impl Admin for AdminService {
             .map_err(|e| Status::already_exists(e.to_string()))?;
         let json = connection_file(&self.app, &r.name, &cert_pem, &key_pem);
         log(format!("teacher {} added (acts as {account})", r.name));
-        Ok(Response::new(labproto::TeacherFile { name: r.name, json }))
+        Ok(Response::new(bblabsproto::TeacherFile { name: r.name, json }))
     }
 
-    async fn list_teachers(&self, req: Request<Empty>) -> Res<labproto::TeacherList> {
+    async fn list_teachers(&self, req: Request<Empty>) -> Res<bblabsproto::TeacherList> {
         local_only(&req)?;
         let teachers = self
             .app
@@ -598,12 +598,12 @@ impl Admin for AdminService {
             .teachers()
             .map_err(internal)?
             .into_iter()
-            .map(|t| labproto::TeacherInfo { name: t.name, account: t.account, created_at: t.created_at, last_seen: t.last_seen })
+            .map(|t| bblabsproto::TeacherInfo { name: t.name, account: t.account, created_at: t.created_at, last_seen: t.last_seen })
             .collect();
-        Ok(Response::new(labproto::TeacherList { teachers }))
+        Ok(Response::new(bblabsproto::TeacherList { teachers }))
     }
 
-    async fn remove_teacher(&self, req: Request<labproto::TeacherName>) -> Res<Empty> {
+    async fn remove_teacher(&self, req: Request<bblabsproto::TeacherName>) -> Res<Empty> {
         local_only(&req)?;
         let name = req.into_inner().name;
         if !self.app.db().remove_teacher(&name).map_err(internal)? {
@@ -613,23 +613,23 @@ impl Admin for AdminService {
         Ok(Response::new(Empty {}))
     }
 
-    async fn who_am_i(&self, req: Request<Empty>) -> Res<labproto::WhoAmIReply> {
+    async fn who_am_i(&self, req: Request<Empty>) -> Res<bblabsproto::WhoAmIReply> {
         let who = match req.extensions().get::<Caller>() {
             Some(Caller::Local(uid)) => format!("local user {}", crate::access::name_of(*uid).unwrap_or_else(|| uid.to_string())),
             Some(Caller::Teacher { name, .. }) => format!("teacher {name}"),
             None => "unknown".into(),
         };
-        Ok(Response::new(labproto::WhoAmIReply { who, master_name: crate::access::hostname() }))
+        Ok(Response::new(bblabsproto::WhoAmIReply { who, master_name: crate::access::hostname() }))
     }
 
-    type VmDisplayStream = Pin<Box<dyn Stream<Item = Result<labproto::DisplayData, Status>> + Send>>;
+    type VmDisplayStream = Pin<Box<dyn Stream<Item = Result<bblabsproto::DisplayData, Status>> + Send>>;
 
-    async fn list_vms(&self, _: Request<Empty>) -> Res<labproto::VmList> {
+    async fn list_vms(&self, _: Request<Empty>) -> Res<bblabsproto::VmList> {
         let vms = self.app.vms.list().map_err(vm_err)?;
-        Ok(Response::new(labproto::VmList { vms: vms.into_iter().map(vm_info).collect() }))
+        Ok(Response::new(bblabsproto::VmList { vms: vms.into_iter().map(vm_info).collect() }))
     }
 
-    async fn create_vm(&self, req: Request<labproto::CreateVmRequest>) -> Res<labproto::VmInfo> {
+    async fn create_vm(&self, req: Request<bblabsproto::CreateVmRequest>) -> Res<bblabsproto::VmInfo> {
         let uid = caller(&req);
         let r = req.into_inner();
         let iso = user_file(uid, &r.iso)?;
@@ -648,8 +648,8 @@ impl Admin for AdminService {
         Ok(Response::new(vm_info(v)))
     }
 
-    async fn vm_action(&self, req: Request<labproto::VmActionRequest>) -> Res<Empty> {
-        use labproto::vm_action_request::Action;
+    async fn vm_action(&self, req: Request<bblabsproto::VmActionRequest>) -> Res<Empty> {
+        use bblabsproto::vm_action_request::Action;
         let r = req.into_inner();
         let vms = &self.app.vms;
         match r.action() {
@@ -667,7 +667,7 @@ impl Admin for AdminService {
         Ok(Response::new(Empty {}))
     }
 
-    async fn set_vm_iso(&self, req: Request<labproto::SetVmIsoRequest>) -> Res<Empty> {
+    async fn set_vm_iso(&self, req: Request<bblabsproto::SetVmIsoRequest>) -> Res<Empty> {
         let uid = caller(&req);
         let r = req.into_inner();
         let iso = user_file(uid, &r.iso)?;
@@ -675,34 +675,34 @@ impl Admin for AdminService {
         Ok(Response::new(Empty {}))
     }
 
-    async fn rename_vm(&self, req: Request<labproto::RenameVmRequest>) -> Res<Empty> {
+    async fn rename_vm(&self, req: Request<bblabsproto::RenameVmRequest>) -> Res<Empty> {
         let r = req.into_inner();
         self.app.vms.rename(&r.name, &r.title).await.map_err(vm_err)?;
         log(format!("VM {} renamed to “{}”", r.name, r.title.trim()));
         Ok(Response::new(Empty {}))
     }
 
-    async fn take_snapshot(&self, req: Request<labproto::TakeSnapshotRequest>) -> Res<labproto::SnapshotInfo> {
+    async fn take_snapshot(&self, req: Request<bblabsproto::TakeSnapshotRequest>) -> Res<bblabsproto::SnapshotInfo> {
         let r = req.into_inner();
         let s = self.app.vms.snapshot(&r.vm, &r.label).await.map_err(vm_err)?;
         log(format!("VM {}: snapshot \"{}\"", r.vm, s.label));
         Ok(Response::new(snapshot_info(s)))
     }
 
-    async fn restore_snapshot(&self, req: Request<labproto::SnapshotRef>) -> Res<Empty> {
+    async fn restore_snapshot(&self, req: Request<bblabsproto::SnapshotRef>) -> Res<Empty> {
         let r = req.into_inner();
         self.app.vms.restore(&r.vm, &r.id).await.map_err(vm_err)?;
         log(format!("VM {}: restored snapshot {}", r.vm, r.id));
         Ok(Response::new(Empty {}))
     }
 
-    async fn delete_snapshot(&self, req: Request<labproto::SnapshotRef>) -> Res<Empty> {
+    async fn delete_snapshot(&self, req: Request<bblabsproto::SnapshotRef>) -> Res<Empty> {
         let r = req.into_inner();
         self.app.vms.delete_snapshot(&r.vm, &r.id).await.map_err(vm_err)?;
         Ok(Response::new(Empty {}))
     }
 
-    async fn vm_display(&self, req: Request<tonic::Streaming<labproto::DisplayData>>) -> Res<Self::VmDisplayStream> {
+    async fn vm_display(&self, req: Request<tonic::Streaming<bblabsproto::DisplayData>>) -> Res<Self::VmDisplayStream> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut inbound = req.into_inner();
         let first = inbound.message().await?.ok_or_else(|| Status::invalid_argument("name the VM first"))?;
@@ -711,7 +711,7 @@ impl Admin for AdminService {
         if !first.data.is_empty() {
             wr.write_all(&first.data).await.map_err(|e| Status::unavailable(e.to_string()))?;
         }
-        let (tx, rx) = tokio::sync::mpsc::channel::<Result<labproto::DisplayData, Status>>(64);
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<bblabsproto::DisplayData, Status>>(64);
         // App -> VNC server.
         tokio::spawn(async move {
             while let Ok(Some(m)) = inbound.message().await {
@@ -728,7 +728,7 @@ impl Admin for AdminService {
                 match rd.read(&mut buf).await {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        let m = labproto::DisplayData { vm: String::new(), data: buf[..n].to_vec() };
+                        let m = bblabsproto::DisplayData { vm: String::new(), data: buf[..n].to_vec() };
                         if tx.send(Ok(m)).await.is_err() {
                             break;
                         }

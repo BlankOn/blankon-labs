@@ -1,6 +1,6 @@
 //! The main window.
 //!
-//! The app connects to labmasterd's admin socket, loads nodes, the PIN
+//! The app connects to bblabsmasterd's admin socket, loads nodes, the PIN
 //! and jobs, and reloads whenever the master says something changed. Rows are
 //! updated in place when the set of computers stays the same, so open menus
 //! aren't closed by every update.
@@ -10,8 +10,8 @@ use crate::rt::{run, spawn};
 use adw::prelude::*;
 use anyhow::{anyhow, Result};
 use gtk::{gio, glib};
-use labclient::Client;
-use labproto::{JobInfo, JobState, NodeInfo, PinInfo, VmInfo};
+use bblabsclient::Client;
+use bblabsproto::{JobInfo, JobState, NodeInfo, PinInfo, VmInfo};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -25,8 +25,8 @@ pub struct Data {
     pub jobs: Vec<JobInfo>,
     pub vms: Vec<VmInfo>,
     /// Newest first.
-    pub deploys: Vec<labproto::DeployInfo>,
-    pub versions: Vec<labproto::VersionInfo>,
+    pub deploys: Vec<bblabsproto::DeployInfo>,
+    pub versions: Vec<bblabsproto::VersionInfo>,
 }
 
 impl Data {
@@ -52,13 +52,15 @@ struct NodeRow {
     row: adw::ActionRow,
     dot: gtk::Box,
     activity: gtk::Label,
-    /// "Agent outdated", shown when the computer's labagent isn't the master's.
+    /// "Agent outdated", shown when the computer's bblabsagent isn't the master's.
     agent: gtk::Label,
     /// CPU and memory use over the last five minutes; hidden while the
     /// computer is off or its agent doesn't measure.
     usage: gtk::Box,
     cpu: gtk::ProgressBar,
     mem: gtk::ProgressBar,
+    /// Reset, Reboot and Power Off in its menu: greyed out while it is off.
+    needs_online: Vec<gio::SimpleAction>,
 }
 
 /// A short bar for a percentage: green when low, orange in between, red
@@ -95,6 +97,8 @@ struct State {
     vm_shape: Option<String>,
     rows: HashMap<String, NodeRow>,
     groups: HashMap<String, adw::PreferencesGroup>,
+    /// Per lab: the menu actions that need at least one computer on.
+    room_actions: HashMap<String, Vec<gio::SimpleAction>>,
     /// Room used last time computers were added, offered again.
     pub last_room: String,
 }
@@ -104,7 +108,7 @@ pub struct Ui {
     toasts: adw::ToastOverlay,
     main: gtk::Stack,
     offline: adw::StatusPage,
-    /// On the offline page: runs `labmasterd setup` through pkexec.
+    /// On the offline page: runs `bblabsmasterd setup` through pkexec.
     setup_button: gtk::Button,
     setting_up: std::cell::Cell<bool>,
     computers: gtk::Box,
@@ -123,10 +127,10 @@ pub struct Ui {
     state: RefCell<State>,
 }
 
-/// `LABMASTER_DEBUG=1` logs connection events and reloads to stderr.
+/// `BBLABSMASTER_DEBUG=1` logs connection events and reloads to stderr.
 pub fn debug(msg: impl AsRef<str>) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *ON.get_or_init(|| std::env::var_os("LABMASTER_DEBUG").is_some()) {
+    if *ON.get_or_init(|| std::env::var_os("BBLABSMASTER_DEBUG").is_some()) {
         let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
         eprintln!("[{}.{:03}] {}", t.as_secs() % 100_000, t.subsec_millis(), msg.as_ref());
     }
@@ -330,21 +334,21 @@ fn problem(e: &anyhow::Error) -> Problem {
     Problem::Other
 }
 
-/// pkexec and labmasterd, if both are installed.
+/// pkexec and bblabsmasterd, if both are installed.
 fn setup_command() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
     let pkexec = ["/usr/bin/pkexec", "/bin/pkexec"].iter().map(std::path::PathBuf::from).find(|p| p.exists())?;
     let mut candidates = Vec::new();
     if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())) {
-        candidates.push(dir.join("../sbin/labmasterd"));
-        candidates.push(dir.join("labmasterd"));
+        candidates.push(dir.join("../sbin/bblabsmasterd"));
+        candidates.push(dir.join("bblabsmasterd"));
     }
-    candidates.push("/usr/local/sbin/labmasterd".into());
-    candidates.push("/usr/sbin/labmasterd".into());
+    candidates.push("/usr/local/sbin/bblabsmasterd".into());
+    candidates.push("/usr/sbin/bblabsmasterd".into());
     let masterd = candidates.into_iter().find(|p| p.exists())?;
     Some((pkexec, masterd.canonicalize().ok()?))
 }
 
-/// Runs `labmasterd setup --user <me>` as root, asking for a password.
+/// Runs `bblabsmasterd setup --user <me>` as root, asking for a password.
 fn run_setup(ui: Rc<Ui>) {
     let Some((pkexec, masterd)) = setup_command() else { return };
     let user = glib::user_name().to_string_lossy().into_owned();
@@ -420,7 +424,7 @@ fn check_daemon(ui: Rc<Ui>) {
 fn connect_loop(ui: Rc<Ui>) {
     glib::spawn_future_local(async move {
         loop {
-            let socket = labclient::default_socket();
+            let socket = bblabsclient::default_socket();
             let shown = socket.display().to_string();
             match run(async move { Client::connect(socket).await }).await {
                 Ok(client) => {
@@ -531,6 +535,7 @@ impl Ui {
         })
         .await?;
         debug(format!("reloaded: {} nodes, {} jobs, {} VMs, pin {}", nodes.len(), jobs.len(), vms.len(), pin.is_some()));
+        crate::deploy::set_names(&versions, &vms);
         self.state.borrow_mut().data = Data { nodes, pin, jobs, vms, deploys, versions };
         self.render();
         Ok(())
@@ -556,7 +561,7 @@ impl Ui {
             ),
             Problem::NoAccess | Problem::NotRunning => (
                 "Can’t Reach the Master",
-                "Set up the master and allow your account with\n<tt>sudo labmasterd setup --user $USER</tt>".to_string(),
+                "Set up the master and allow your account with\n<tt>sudo bblabsmasterd setup --user $USER</tt>".to_string(),
                 None,
             ),
             Problem::Other => ("Can’t Reach the Master", glib::markup_escape_text(&format!("{e:#}")).to_string(), None),
@@ -611,6 +616,7 @@ impl Ui {
         let mut st = self.state.borrow_mut();
         st.rows.clear();
         st.groups.clear();
+        st.room_actions.clear();
 
         if st.data.nodes.is_empty() {
             let add = gtk::Button::builder()
@@ -644,7 +650,9 @@ impl Ui {
                     .action_target(&room.to_variant())
                     .build(),
             );
-            suffix.append(&room_menu(&room));
+            let (menu, needs_online) = room_menu(&room);
+            suffix.append(&menu);
+            st.room_actions.insert(room.clone(), needs_online);
             group.set_header_suffix(Some(&suffix));
             let names: Vec<String> = st.data.room(&room).iter().map(|n| n.name.clone()).collect();
             for name in names {
@@ -666,10 +674,13 @@ impl Ui {
             w.row.set_tooltip_text(Some(&fmt::node_details(n)));
             w.dot.set_css_classes(if n.online { &["status-dot", "online"] } else { &["status-dot"] });
             w.dot.set_tooltip_text(Some(if n.online { "Online" } else { "Offline" }));
+            for a in &w.needs_online {
+                a.set_enabled(n.online);
+            }
             let tip = match n.agent() {
-                labproto::AgentStatus::Outdated => Some("Its labagent differs from this master’s. It is updated when the computer connects."),
-                labproto::AgentStatus::TooOld => Some(
-                    "Its labagent is too old to update itself. Install the labagent package on it once (make deb, then dpkg -i on the computer).",
+                bblabsproto::AgentStatus::Outdated => Some("Its bblabsagent differs from this master’s. It is updated when the computer connects."),
+                bblabsproto::AgentStatus::TooOld => Some(
+                    "Its bblabsagent is too old to update itself. Install the bblabsagent package on it once (make deb, then dpkg -i on the computer).",
                 ),
                 _ => None,
             };
@@ -694,6 +705,9 @@ impl Ui {
         for (room, group) in &st.groups {
             let nodes = st.data.room(room);
             let online = nodes.iter().filter(|n| n.online).count();
+            for a in st.room_actions.get(room).into_iter().flatten() {
+                a.set_enabled(online > 0);
+            }
             let in_use = nodes.iter().filter(|n| n.online && n.facts.as_ref().is_some_and(|f| !f.users.is_empty())).count();
             let mut d = format!("{online} of {} online", nodes.len());
             if in_use > 0 {
@@ -707,6 +721,7 @@ impl Ui {
                 }
             }
             if let Some((img, k)) = counts.iter().max_by_key(|(_, k)| **k) {
+                let img = crate::deploy::image_label(img);
                 d += &if *k == nodes.len() { format!(" · runs {img}") } else { format!(" · {k} run {img}") };
             }
             group.set_description(Some(&d));
@@ -750,12 +765,12 @@ impl Ui {
         if !st.data.deploys.is_empty() {
             let group = adw::PreferencesGroup::builder()
                 .title("Deployments")
-                .description("A version sent to rooms. One that is still going on can be stopped.")
+                .description("A snapshot sent to rooms. One that is still going on can be stopped.")
                 .build();
             for d in st.data.deploys.iter().take(20) {
                 let active = crate::deploy::is_active(d);
                 let row = adw::ActionRow::builder()
-                    .title(format!("{} — {}", crate::deploy::state_title(d), d.image))
+                    .title(format!("{}: {}", crate::deploy::state_title(d), crate::deploy::image_label(&d.image)))
                     .subtitle(crate::deploy::summary(d))
                     .subtitle_lines(3)
                     .activatable(true)
@@ -765,7 +780,7 @@ impl Ui {
                     .build();
                 let icon: gtk::Widget = match d.state() {
                     _ if active => adw::Spinner::new().upcast(),
-                    labproto::DeployState::Done => {
+                    bblabsproto::DeployState::Done => {
                         gtk::Image::builder().icon_name("object-select-symbolic").css_classes(["success"]).build().upcast()
                     }
                     _ => gtk::Image::builder().icon_name("dialog-error-symbolic").css_classes(["error"]).build().upcast(),
@@ -846,29 +861,58 @@ pub fn state_icon(state: JobState) -> gtk::Widget {
     gtk::Image::builder().icon_name(icon).css_classes([class]).tooltip_text(tip).build().upcast()
 }
 
+/// Menu actions of one row (or one lab) that only make sense while a
+/// computer is on. They live in a group of their own on the menu button
+/// ("own.<name>"), so each row can grey out its items by itself; chosen, they
+/// pass on to the window's action `win.<prefix><name>` with `target`.
+fn own_actions(button: &gtk::MenuButton, prefix: &str, names: &[&str], target: &str) -> Vec<gio::SimpleAction> {
+    let group = gio::SimpleActionGroup::new();
+    let mut actions = Vec::new();
+    for name in names {
+        let a = gio::SimpleAction::new(name, None);
+        let (weak, win_action, target) = (button.downgrade(), format!("win.{prefix}{name}"), target.to_variant());
+        a.connect_activate(move |_, _| {
+            if let Some(b) = weak.upgrade() {
+                let _ = b.activate_action(&win_action, Some(&target));
+            }
+        });
+        a.set_enabled(false);
+        group.add_action(&a);
+        actions.push(a);
+    }
+    button.insert_action_group("own", Some(&group));
+    actions
+}
+
+fn own_item(label: &str, name: &str) -> gio::MenuItem {
+    gio::MenuItem::new(Some(label), Some(&format!("own.{name}")))
+}
+
 fn item(label: &str, action: &str, target: &str) -> gio::MenuItem {
     let i = gio::MenuItem::new(Some(label), None);
     i.set_action_and_target_value(Some(action), Some(&target.to_variant()));
     i
 }
 
-fn room_menu(room: &str) -> gtk::MenuButton {
+fn room_menu(room: &str) -> (gtk::MenuButton, Vec<gio::SimpleAction>) {
     let menu = gio::Menu::new();
     let main = gio::Menu::new();
-    main.append_item(&item("_Reset All…", "win.room-reset", room));
-    main.append_item(&item("Re_boot All…", "win.room-reboot", room));
-    main.append_item(&item("_Power Off All…", "win.room-poweroff", room));
+    main.append_item(&own_item("_Reset All…", "reset"));
+    main.append_item(&own_item("Re_boot All…", "reboot"));
+    main.append_item(&own_item("_Power Off All…", "poweroff"));
     menu.append_section(None, &main);
     let back = gio::Menu::new();
-    back.append_item(&item("_Go Back to the Previous Version…", "win.room-go-back", room));
+    back.append_item(&own_item("_Go Back to the Previous System…", "go-back"));
     menu.append_section(None, &back);
-    gtk::MenuButton::builder()
+    let button = gtk::MenuButton::builder()
         .icon_name("view-more-symbolic")
         .menu_model(&menu)
         .valign(gtk::Align::Center)
         .css_classes(["flat"])
         .tooltip_text(format!("Actions for all computers in {room}"))
-        .build()
+        .build();
+    let actions = own_actions(&button, "room-", &["reset", "reboot", "poweroff", "go-back"], room);
+    (button, actions)
 }
 
 fn node_row(name: &str) -> (adw::ActionRow, NodeRow) {
@@ -889,21 +933,21 @@ fn node_row(name: &str) -> (adw::ActionRow, NodeRow) {
     let menu = gio::Menu::new();
     let main = gio::Menu::new();
     main.append_item(&item("_Edit…", "win.node-edit", name));
-    main.append_item(&item("_Reset…", "win.node-reset", name));
-    main.append_item(&item("Re_boot", "win.node-reboot", name));
-    main.append_item(&item("_Power Off…", "win.node-poweroff", name));
+    main.append_item(&own_item("_Reset…", "reset"));
+    main.append_item(&own_item("Re_boot", "reboot"));
+    main.append_item(&own_item("_Power Off…", "poweroff"));
     menu.append_section(None, &main);
     let danger = gio::Menu::new();
     danger.append_item(&item("Re_move…", "win.node-remove", name));
     menu.append_section(None, &danger);
-    row.add_suffix(
-        &gtk::MenuButton::builder()
-            .icon_name("view-more-symbolic")
-            .menu_model(&menu)
-            .valign(gtk::Align::Center)
-            .css_classes(["flat"])
-            .tooltip_text(format!("Actions for {name}"))
-            .build(),
-    );
-    (row.clone(), NodeRow { row, dot, activity, agent, usage, cpu, mem })
+    let button = gtk::MenuButton::builder()
+        .icon_name("view-more-symbolic")
+        .menu_model(&menu)
+        .valign(gtk::Align::Center)
+        .css_classes(["flat"])
+        .tooltip_text(format!("Actions for {name}"))
+        .build();
+    let needs_online = own_actions(&button, "node-", &["reset", "reboot", "poweroff"], name);
+    row.add_suffix(&button);
+    (row.clone(), NodeRow { row, dot, activity, agent, usage, cpu, mem, needs_online })
 }

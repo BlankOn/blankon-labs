@@ -1,15 +1,15 @@
 //! Finding masters on the local network by UDP broadcast
-//! (labproto::discovery). Answers are only hints: the PIN or the lab CA
+//! (bblabsproto::discovery). Answers are only hints: the PIN or the lab CA
 //! decides whether the agent trusts a master.
 
-use labproto::discovery::{Answer, QUESTION};
+use bblabsproto::discovery::{Answer, QUESTION};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
-/// The discovery port; LABAGENT_PAIR_PORT overrides it (for tests).
+/// The discovery port; BBLABSAGENT_PAIR_PORT overrides it (for tests).
 pub fn port() -> u16 {
-    std::env::var("LABAGENT_PAIR_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(labproto::PAIR_PORT)
+    std::env::var("BBLABSAGENT_PAIR_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(bblabsproto::PAIR_PORT)
 }
 
 /// Broadcast addresses of this computer's IPv4 interfaces, and the global one.

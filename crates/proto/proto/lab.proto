@@ -3,10 +3,10 @@
 // Two services:
 //   Node  - agents -> master. Session runs over TLS on port 7443 and requires
 //           the node's certificate. Pair runs over plain TCP on port 7444:
-//           SPAKE2 with the PIN protects it (labproto::pairing).
-//   Admin - labctl and the desktop app -> master, on a local Unix socket.
+//           SPAKE2 with the PIN protects it (bblabsproto::pairing).
+//   Admin - bblabsctl and the desktop app -> master, on a local Unix socket.
 //
-// Agents find the master by UDP broadcast on port 7444 (labproto::discovery).
+// Agents find the master by UDP broadcast on port 7444 (bblabsproto::discovery).
 //
 // Images do NOT travel over gRPC: they go by multicast (udpcast) or a unicast
 // fallback, started by jobs on this channel (docs/image-transfer.md).
@@ -81,7 +81,7 @@ message Poweroff {}
 //
 // The stream is a file on the master: a `btrfs send` stream, compressed
 // with zstd, then encrypted with ChaCha20 (IETF: 32-byte key, 12-byte
-// nonce, counter from 0; labproto::stream::Cipher). The key travels only in
+// nonce, counter from 0; bblabsproto::stream::Cipher). The key travels only in
 // this job, over TLS; the multicast copy is useless without it. sha256 is
 // over the file as stored (encrypted), checked once it has all arrived.
 message InstallImage {
@@ -432,7 +432,7 @@ enum AgentStatus {
   AGENT_STATUS_CURRENT = 1;
   AGENT_STATUS_UPDATING = 2;     // an UpdateAgent job is queued or running
   AGENT_STATUS_OUTDATED = 3;     // differs; updates when it connects
-  AGENT_STATUS_TOO_OLD = 4;      // can't update itself: copy labagent once by hand
+  AGENT_STATUS_TOO_OLD = 4;      // can't update itself: copy bblabsagent once by hand
 }
 message NodeList { repeated NodeInfo nodes = 1; }
 

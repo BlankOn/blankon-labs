@@ -1,5 +1,5 @@
 //! The BlankOn Labs gRPC protocol (proto/lab.proto), shared by the master
-//! (`labmasterd`), the node agent (`labagent`), and the tools (`labctl`, the
+//! (`bblabsmasterd`), the node agent (`bblabsagent`), and the tools (`bblabsctl`, the
 //! desktop app).
 //!
 //! - `Node` service: agents -> master: `Session` over TLS on [`MASTER_PORT`],
@@ -32,10 +32,10 @@ pub const PAIR_PORT: u16 = 7444;
 
 /// Name agents check in the master's TLS certificate, whatever address they
 /// reach it at (the lab CA is private, so the name only has to be agreed on).
-pub const MASTER_TLS_NAME: &str = "labmaster";
+pub const MASTER_TLS_NAME: &str = "bblabsmaster";
 
 /// Default path of the master's admin socket.
-pub const DEFAULT_SOCKET: &str = "/run/labmaster/labmaster.sock";
+pub const DEFAULT_SOCKET: &str = "/run/bblabsmaster/bblabsmaster.sock";
 
 impl Job {
     pub fn reset_system(image: impl Into<String>) -> Job {

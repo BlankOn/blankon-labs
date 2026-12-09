@@ -1,6 +1,6 @@
 # Running the master on Windows
 
-Status: brainstorming. Could the master (labmasterd and the desktop app) run
+Status: brainstorming. Could the master (bblabsmasterd and the desktop app) run
 on a Windows PC, still managing Linux VMs and talking to Linux nodes? Yes,
 mostly; three parts are Linux-specific and need a different design rather
 than a port.
@@ -22,12 +22,12 @@ care what it runs on.
 
 | Part | Linux today | Windows |
 |---|---|---|
-| App ↔ daemon | Unix socket, access by the `labmaster` group (`SO_PEERCRED`, `access.rs`) | A named pipe or localhost TCP with Windows accounts; or one process (app + master) with the master as a Windows service |
+| App ↔ daemon | Unix socket, access by the `bblabsmaster` group (`SO_PEERCRED`, `access.rs`) | A named pipe or localhost TCP with Windows accounts; or one process (app + master) with the master as a Windows service |
 | VMs (`vm.rs`) | QEMU + KVM, QMP and VNC on Unix sockets | QEMU with WHPX (Windows Hypervisor Platform): works, somewhat slower than KVM; QMP and VNC over localhost TCP. Hyper-V is the alternative, with a completely different API |
 | Capture (`capture.rs`) | `losetup` + mounting the VM's btrfs on the master, as root | No native btrfs on Windows. WinBtrfs is third-party; not trusted with images. See §3 |
 | Multicast | `udp-sender` (udpcast) | An old Windows build of udpcast exists; better: our own sender in Rust (§4) |
 | Desktop app | GTK4 + libadwaita, native | Runs on Windows (MSYS2 / gvsbuild), but looks GNOME-like and the installer is large (GTK runtime) |
-| Setup (`labmasterd setup`, pkexec) | systemd unit, group, pkexec | A Windows service and an installer (MSI/NSIS) that asks for elevation once |
+| Setup (`bblabsmasterd setup`, pkexec) | systemd unit, group, pkexec | A Windows service and an installer (MSI/NSIS) that asks for elevation once |
 
 ## 3. Capture in a helper VM (worth doing on Linux too)
 
@@ -86,7 +86,7 @@ Fine for trying the app, not for running a lab.
 
 ### Option 3: native Windows master (most work)
 
-- labmasterd as a Windows service; admin over a named pipe or localhost TCP
+- bblabsmasterd as a Windows service; admin over a named pipe or localhost TCP
   with Windows account checks;
 - QEMU + WHPX bundled, QMP/VNC over localhost TCP;
 - capture in the helper VM (§3);

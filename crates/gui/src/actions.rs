@@ -5,8 +5,8 @@ use crate::rt::run;
 use crate::ui::Ui;
 use adw::prelude::*;
 use gtk::{gio, glib};
-use labclient::Target;
-use labproto::{Job, JobState, NodeInfo};
+use bblabsclient::Target;
+use bblabsproto::{Job, JobState, NodeInfo};
 use std::rc::Rc;
 
 pub fn install(ui: &Rc<Ui>) {
@@ -106,7 +106,7 @@ fn add_computer(ui: Rc<Ui>, into: Option<String>) {
     let intro = gtk::Label::builder()
         .label(
             "You get a PIN to type on each computer. They find this computer on the network by themselves \
-             and join the room right away. The computers need Debian with labagent, adopted into the lab layout.",
+             and join the room right away. The computers need Debian with bblabsagent, adopted into the lab layout.",
         )
         .wrap(true)
         .xalign(0.0)
@@ -163,7 +163,7 @@ fn add_computer(ui: Rc<Ui>, into: Option<String>) {
             Some(p) => {
                 lead.set_label(&format!("To add a computer to {}, run this on it:", p.room));
                 pin.set_label(&fmt::pin(&p.pin));
-                command.set_label(&format!("sudo labagent enroll --pin {}", p.pin));
+                command.set_label(&format!("sudo bblabsagent enroll --pin {}", p.pin));
                 let added = match p.added {
                     0 => "No computers added yet".to_string(),
                     1 => "1 computer added".to_string(),
@@ -393,7 +393,9 @@ fn reset(ui: Rc<Ui>, scope: Scope) {
         images.push("local-baseline".into());
     }
     let default = images.iter().position(|i| i == "local-baseline").unwrap_or(0);
-    let picker = gtk::DropDown::from_strings(&images.iter().map(String::as_str).collect::<Vec<_>>());
+    // Shown by the names people gave them; `images` keeps the real ones.
+    let shown: Vec<String> = images.iter().map(|i| crate::deploy::image_label(i)).collect();
+    let picker = gtk::DropDown::from_strings(&shown.iter().map(String::as_str).collect::<Vec<_>>());
     picker.set_selected(default as u32);
     let row = adw::ActionRow::builder().title("Image").build();
     row.add_suffix(&picker);

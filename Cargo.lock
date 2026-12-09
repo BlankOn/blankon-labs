@@ -204,6 +204,104 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
+name = "bblabsagent"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bblabsproto",
+ "clap",
+ "libc",
+ "rcgen",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "zstd",
+]
+
+[[package]]
+name = "bblabsclient"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bblabsproto",
+ "hyper-util",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tower",
+]
+
+[[package]]
+name = "bblabsctl"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bblabsclient",
+ "bblabsproto",
+ "clap",
+ "libc",
+ "tokio",
+]
+
+[[package]]
+name = "bblabsmaster"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-channel",
+ "bblabsclient",
+ "bblabsproto",
+ "gtk4",
+ "libadwaita",
+ "tokio",
+ "tonic",
+]
+
+[[package]]
+name = "bblabsmasterd"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bblabsproto",
+ "clap",
+ "libc",
+ "parking_lot",
+ "rcgen",
+ "rusqlite",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "uuid",
+ "x509-parser",
+ "zstd",
+]
+
+[[package]]
+name = "bblabsproto"
+version = "0.1.0"
+dependencies = [
+ "chacha20",
+ "getrandom 0.2.17",
+ "hmac",
+ "prost",
+ "protox",
+ "sha2",
+ "spake2",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
+]
+
+[[package]]
 name = "bitflags"
 version = "2.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1139,104 +1237,6 @@ dependencies = [
  "cfg-if",
  "futures-util",
  "wasm-bindgen",
-]
-
-[[package]]
-name = "labagent"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "labproto",
- "libc",
- "rcgen",
- "rustls",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tokio-stream",
- "tonic",
- "zstd",
-]
-
-[[package]]
-name = "labclient"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "hyper-util",
- "labproto",
- "tokio",
- "tokio-stream",
- "tonic",
- "tower",
-]
-
-[[package]]
-name = "labctl"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "labclient",
- "labproto",
- "libc",
- "tokio",
-]
-
-[[package]]
-name = "labmaster"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-channel",
- "gtk4",
- "labclient",
- "labproto",
- "libadwaita",
- "tokio",
- "tonic",
-]
-
-[[package]]
-name = "labmasterd"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "labproto",
- "libc",
- "parking_lot",
- "rcgen",
- "rusqlite",
- "rustls-pki-types",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "tokio",
- "tokio-stream",
- "tonic",
- "uuid",
- "x509-parser",
- "zstd",
-]
-
-[[package]]
-name = "labproto"
-version = "0.1.0"
-dependencies = [
- "chacha20",
- "getrandom 0.2.17",
- "hmac",
- "prost",
- "protox",
- "sha2",
- "spake2",
- "tonic",
- "tonic-prost",
- "tonic-prost-build",
 ]
 
 [[package]]

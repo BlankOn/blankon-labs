@@ -58,7 +58,7 @@
                 Margin="0,12,0,0"
                 FontSize="12"
                 Style="{StaticResource Dim}"
-                Text="Connection files are kept for your Windows account only. The lab admin makes them on the master with labctl teacher add." />
+                Text="Connection files are kept for your Windows account only. The lab admin makes them on the master with bblabsctl teacher add." />
         </StackPanel>
     </ScrollViewer>
 </Page>
