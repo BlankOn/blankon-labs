@@ -364,6 +364,34 @@ impl Admin for AdminService {
         Ok(Response::new(node_info(app, n)))
     }
 
+    async fn rename_room(&self, req: Request<blankonlabs_proto::RenameRoomRequest>) -> Res<Empty> {
+        let app = &self.app;
+        let req = req.into_inner();
+        let (room, new_name) = (req.room.trim().to_string(), req.new_name.trim().to_string());
+        check_room(&new_name)?;
+        let nodes = app.db().nodes().map_err(internal)?;
+        if !nodes.iter().any(|n| n.room.eq_ignore_ascii_case(&room)) {
+            return Err(Status::not_found(format!("there is no room named {room}")));
+        }
+        // Another room's name: refused, not merged (move computers one by one).
+        if !new_name.eq_ignore_ascii_case(&room) && nodes.iter().any(|n| n.room.eq_ignore_ascii_case(&new_name)) {
+            return Err(Status::already_exists(format!(
+                "there is already a room named {new_name}; to put computers together, move them with Edit"
+            )));
+        }
+        app.db().rename_room(&room, &new_name).map_err(internal)?;
+        app.rename_pin_room(&room, &new_name);
+        log(format!("room {room} is now {new_name}"));
+        // The agents learn their new room when they reconnect.
+        for n in nodes.iter().filter(|n| n.room.eq_ignore_ascii_case(&room)) {
+            app.kick_quietly(&n.id);
+        }
+        app.emit(event::Kind::Nodes);
+        app.emit(event::Kind::Pin);
+        app.emit(event::Kind::Deploys);
+        Ok(Response::new(Empty {}))
+    }
+
     async fn start_pin(&self, req: Request<PinRequest>) -> Res<PinInfo> {
         let req = req.into_inner();
         let room = req.room.trim();

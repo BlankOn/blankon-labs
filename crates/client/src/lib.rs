@@ -73,6 +73,13 @@ impl Client {
         Ok(())
     }
 
+    /// Renames a room (lab) and everything that names it.
+    pub async fn rename_room(&self, room: &str, new_name: &str) -> Result<()> {
+        let req = blankonlabs_proto::RenameRoomRequest { room: room.into(), new_name: new_name.into() };
+        self.inner.clone().rename_room(req).await.map_err(status)?;
+        Ok(())
+    }
+
     /// Renames a node and/or moves it; empty strings keep the current value.
     pub async fn update_node(&self, name: &str, new_name: &str, room: &str) -> Result<NodeInfo> {
         let req = UpdateNodeRequest { name: name.into(), new_name: new_name.into(), room: room.into() };

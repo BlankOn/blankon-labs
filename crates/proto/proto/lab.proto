@@ -234,6 +234,9 @@ service Admin {
   rpc RemoveNode(NodeName) returns (Empty);
   // Rename a node and/or move it to another room.
   rpc UpdateNode(UpdateNodeRequest) returns (NodeInfo);
+  // Rename a room (lab): its computers, its deploy history and a PIN
+  // running for it follow.
+  rpc RenameRoom(RenameRoomRequest) returns (Empty);
   // Adding computers: one PIN at a time, for one room.
   rpc StartPin(PinRequest) returns (PinInfo);
   rpc GetPin(Empty) returns (PinInfo);  // empty pin when none is running
@@ -444,6 +447,11 @@ message UpdateNodeRequest {
   string name = 1;
   string new_name = 2;  // empty: keep
   string room = 3;      // empty: keep
+}
+
+message RenameRoomRequest {
+  string room = 1;
+  string new_name = 2;
 }
 
 message PinRequest {

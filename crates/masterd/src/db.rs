@@ -447,6 +447,28 @@ impl Db {
         Ok(())
     }
 
+    /// Renames a room: on its computers and in the deploy history (so going
+    /// back still finds its deploys). Returns how many computers it has.
+    pub fn rename_room(&self, room: &str, new_name: &str) -> Result<usize> {
+        let tx = self.conn.unchecked_transaction()?;
+        let n = tx.execute("UPDATE nodes SET room = ?2 WHERE room = ?1 COLLATE NOCASE", params![room, new_name])?;
+        let deploys: Vec<(i64, String)> = {
+            let mut st = tx.prepare("SELECT id, rooms FROM deploys")?;
+            let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect::<Result<_, _>>()?
+        };
+        for (id, rooms) in deploys {
+            if !rooms.lines().any(|r| r.eq_ignore_ascii_case(room)) {
+                continue;
+            }
+            let renamed: Vec<&str> =
+                rooms.lines().map(|r| if r.eq_ignore_ascii_case(room) { new_name } else { r }).collect();
+            tx.execute("UPDATE deploys SET rooms = ?2 WHERE id = ?1", params![id, renamed.join("\n")])?;
+        }
+        tx.commit()?;
+        Ok(n)
+    }
+
     /// Renames a node and/or moves it to another room.
     pub fn update_node(&self, id: &str, name: &str, room: &str) -> Result<()> {
         if let Some(other) = self.node_by_name(name)? {
@@ -919,6 +941,21 @@ mod tests {
         assert_eq!(Path::new(&kept.path), dir.path().join("image-1-v1.full"));
         assert_eq!(kept.key, vec![2; 32]);
         assert!(db.stream("image-1-v0.full").unwrap().is_none(), "its file is gone everywhere");
+    }
+
+    #[test]
+    fn renames_rooms() {
+        let db = Db::memory();
+        db.add_node("n1", "pc-01", "Lab 1", "pem", &Facts::default()).unwrap();
+        db.add_node("n2", "pc-02", "lab 1", "pem", &Facts::default()).unwrap();
+        db.add_node("n3", "pc-03", "Lab 2", "pem", &Facts::default()).unwrap();
+        let rooms = vec!["Lab 1".to_string(), "Lab 2".to_string()];
+        let id = db.add_deploy("image-1", 1, "image-1-v1", &rooms, true, false).unwrap();
+        assert_eq!(db.rename_room("LAB 1", "Ruang Komputer").unwrap(), 2);
+        let mut got: Vec<String> = db.nodes().unwrap().into_iter().map(|n| format!("{}:{}", n.name, n.room)).collect();
+        got.sort();
+        assert_eq!(got, vec!["pc-01:Ruang Komputer", "pc-02:Ruang Komputer", "pc-03:Lab 2"]);
+        assert_eq!(db.deploy(id).unwrap().unwrap().rooms, vec!["Ruang Komputer".to_string(), "Lab 2".to_string()]);
     }
 
     #[test]

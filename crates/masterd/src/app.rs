@@ -177,6 +177,13 @@ impl App {
         p.clone()
     }
 
+    /// A PIN running for `room` adds computers to `new_name` from now on.
+    pub fn rename_pin_room(&self, room: &str, new_name: &str) {
+        if let Some(p) = self.pin.lock().expect("pin").as_mut().filter(|p| p.room.eq_ignore_ascii_case(room)) {
+            p.room = new_name.to_string();
+        }
+    }
+
     pub fn stop_pin(&self) {
         if self.pin.lock().expect("pin").take().is_some() {
             log("stopped adding computers");

@@ -98,7 +98,10 @@ fn main() -> glib::ExitCode {
                 .version(env!("CARGO_PKG_VERSION"))
                 .comments("Manage the computers in your school’s labs.")
                 .license_type(gtk::License::Gpl30)
+                .developer_name("Herpiko Dwi Aguno")
+                .website("https://github.com/BlankOn/blankon-labs")
                 .build();
+            d.add_credit_section(Some("Authors"), &["Herpiko Dwi Aguno <herpiko@gmail.com>"]);
             d.present(app.active_window().as_ref());
         }
     ));

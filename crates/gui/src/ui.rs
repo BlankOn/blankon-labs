@@ -896,6 +896,9 @@ fn item(label: &str, action: &str, target: &str) -> gio::MenuItem {
 
 fn room_menu(room: &str) -> (gtk::MenuButton, Vec<gio::SimpleAction>) {
     let menu = gio::Menu::new();
+    let name = gio::Menu::new();
+    name.append_item(&own_item("Re_name Lab…", "rename"));
+    menu.append_section(None, &name);
     let main = gio::Menu::new();
     main.append_item(&own_item("_Reset All…", "reset"));
     main.append_item(&own_item("Re_boot All…", "reboot"));
@@ -911,7 +914,7 @@ fn room_menu(room: &str) -> (gtk::MenuButton, Vec<gio::SimpleAction>) {
         .css_classes(["flat"])
         .tooltip_text(format!("Actions for all computers in {room}"))
         .build();
-    let actions = own_actions(&button, "room-", &["reset", "reboot", "poweroff", "go-back"], room);
+    let actions = own_actions(&button, "room-", &["rename", "reset", "reboot", "poweroff", "go-back"], room);
     (button, actions)
 }
 

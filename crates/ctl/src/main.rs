@@ -42,6 +42,8 @@ enum Cmd {
         #[arg(long)]
         room: Option<String>,
     },
+    /// Rename a room (lab); its computers and deploy history follow.
+    RenameRoom { room: String, new_name: String },
     /// Remove a node; its certificate stops working.
     Remove { name: String },
     /// Reset nodes' systems to an image (they reboot).
@@ -310,6 +312,10 @@ async fn run() -> Result<()> {
             Some(p) => print_pin(&p),
             None => println!("Not adding computers. Start with `blankonlabs-ctl add --room <room>`."),
         },
+        Cmd::RenameRoom { room, new_name } => {
+            c.rename_room(&room, &new_name).await?;
+            println!("{room} is now {new_name}.");
+        }
         Cmd::Edit { name, new_name, room } => {
             if new_name.is_none() && room.is_none() {
                 bail!("give --name and/or --room");

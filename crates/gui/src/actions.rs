@@ -25,6 +25,7 @@ pub fn install(ui: &Rc<Ui>) {
     with_name(ui, "node-reboot", |ui, n| power(ui, Scope::Node(n), Power::Reboot));
     with_name(ui, "node-poweroff", |ui, n| power(ui, Scope::Node(n), Power::Off));
     with_name(ui, "node-remove", remove);
+    with_name(ui, "room-rename", rename_room);
     with_name(ui, "room-reset", |ui, r| reset(ui, Scope::Room(r)));
     with_name(ui, "room-reboot", |ui, r| power(ui, Scope::Room(r), Power::Reboot));
     with_name(ui, "room-poweroff", |ui, r| power(ui, Scope::Room(r), Power::Off));
@@ -291,6 +292,30 @@ fn edit_node(ui: Rc<Ui>, name: String) {
     let c2 = check.clone();
     new_name.connect_changed(move |_| c2());
     room.connect_changed(move |_| check());
+}
+
+fn rename_room(ui: Rc<Ui>, room: String) {
+    let entry = adw::EntryRow::builder().title("Name").text(&room).build();
+    let list = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).css_classes(["boxed-list"]).build();
+    list.append(&entry);
+    let ui2 = ui.clone();
+    let e2 = entry.clone();
+    let d = confirm(&ui, &format!("Rename {room}"), "", ("rename", "_Rename"), false, Some(list.upcast_ref()), move || {
+        let (ui, old, new) = (ui2.clone(), room.clone(), e2.text().trim().to_string());
+        glib::spawn_future_local(async move {
+            let Ok(c) = ui.client() else { return };
+            let (o, n) = (old.clone(), new.clone());
+            match run(async move { c.rename_room(&o, &n).await }).await {
+                Ok(()) => ui.toast(format!("{old} is now {new}")),
+                Err(e) => ui.error("Couldn’t rename the lab", &e),
+            }
+        });
+    });
+    entry.connect_changed(glib::clone!(
+        #[weak]
+        d,
+        move |e| d.set_response_enabled("rename", !e.text().trim().is_empty())
+    ));
 }
 
 // --------------------------------------------------------------- jobs
