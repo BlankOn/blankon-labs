@@ -87,23 +87,7 @@ pub fn load(dir: &Path) -> Result<Pki> {
     let ca_cert = CertificateParams::from_ca_cert_pem(&ca_pem)?.self_signed(&ca_key)?;
     let server_pem = read(dir, SERVER_CERT)?;
     let server_key_pem = read(dir, SERVER_KEY)?;
-    let mut pki = Pki { ca_cert, ca_key, ca_pem, server_pem, server_key_pem };
-
-    // Agents check the name "blankonlabs-master", whatever address they use. A CA
-    // made before that gets a new server certificate (same key) once.
-    let mut names = pki.server_names();
-    if !names.iter().any(|n| n == blankonlabs_proto::MASTER_TLS_NAME) {
-        names.insert(0, blankonlabs_proto::MASTER_TLS_NAME.to_string());
-        let key = KeyPair::from_pem(&pki.server_key_pem)?;
-        let mut server = CertificateParams::new(names)?;
-        server.distinguished_name = dn("BlankOn Labs master");
-        server.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-        pki.server_pem = server.signed_by(&key, &pki.ca_cert, &pki.ca_key)?.pem();
-        let tmp = dir.join(".server.pem.tmp");
-        std::fs::write(&tmp, &pki.server_pem)?;
-        std::fs::rename(&tmp, dir.join(SERVER_CERT))?;
-    }
-    Ok(pki)
+    Ok(Pki { ca_cert, ca_key, ca_pem, server_pem, server_key_pem })
 }
 
 impl Pki {

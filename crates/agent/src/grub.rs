@@ -42,7 +42,7 @@ pub fn label_of(image_file: &str) -> String {
 }
 
 pub fn render(c: &Config) -> String {
-    render_for(c, crate::layout::fs_label())
+    render_for(c, crate::layout::FS_LABEL)
 }
 
 /// The boot menu for a filesystem labelled `fs`.

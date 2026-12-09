@@ -3,12 +3,7 @@
 set -e
 if [ "$1" = configure ]; then
 	if [ -d /run/systemd/system ]; then
-		if [ -e /etc/systemd/system/labagent.service ] || [ -e /etc/systemd/system/bblabsagent.service ]; then
-			# Adopted under an earlier name (labagent, bblabsagent): any run of
-			# the new program as root moves the computer to the new names
-			# and starts blankonlabs-agent.service.
-			blankonlabs-agent status >/dev/null 2>&1 || true
-		elif systemctl cat blankonlabs-agent.service >/dev/null 2>&1; then
+		if systemctl cat blankonlabs-agent.service >/dev/null 2>&1; then
 			systemctl try-restart blankonlabs-agent.service || true
 		else
 			echo "blankonlabs-agent: this computer isn't a BlankOn Labs node yet."

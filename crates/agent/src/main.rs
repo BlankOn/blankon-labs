@@ -10,7 +10,6 @@ mod facts;
 mod grub;
 mod image;
 mod layout;
-mod legacy;
 mod net;
 mod reset;
 mod run;
@@ -173,18 +172,6 @@ fn main() {
 
 fn real_main() -> Result<()> {
     let cmd = Cli::parse().cmd;
-    // A computer adopted under earlier names (labagent, bblabsagent) moves to the present ones.
-    if system::is_root_user() {
-        match legacy::migrate() {
-            Ok(true) => {
-                // This is the old service; the new one has been started.
-                std::thread::sleep(std::time::Duration::from_secs(30));
-                return Ok(());
-            }
-            Ok(false) => {}
-            Err(e) => eprintln!("blankonlabs-agent: moving from the old names failed: {e:#}"),
-        }
-    }
     match cmd {
         Cmd::Adopt { action: Some(AdoptCmd::Finalize), .. } => {
             require_root()?;

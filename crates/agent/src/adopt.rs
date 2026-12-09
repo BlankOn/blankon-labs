@@ -167,7 +167,7 @@ fn probe(r: &mut Report) -> Option<Facts> {
     }
 
     // An earlier attempt labels the filesystem before anything else.
-    let attempted = output("btrfs", &["filesystem", "label", "/"]).is_ok_and(|l| l.trim() == FS_LABEL || layout::OLD_FS_LABELS.contains(&l.trim()));
+    let attempted = output("btrfs", &["filesystem", "label", "/"]).is_ok_and(|l| l.trim() == FS_LABEL);
     // Other subvolumes of this install, mounted in the running system.
     let others: Vec<(String, String)> = system::mounts()
         .unwrap_or_default()

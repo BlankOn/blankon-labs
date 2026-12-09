@@ -316,13 +316,6 @@ impl Db {
         conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;")?;
         conn.execute_batch(SCHEMA)?;
         migrate(&conn)?;
-        // The data directory was /var/lib/labmaster before the programs were
-        // renamed; `make install` moves it, and the files recorded here with it.
-        conn.execute(
-            "UPDATE streams SET path = '/var/lib/blankonlabs-master/' || substr(path, length('/var/lib/labmaster/') + 1)
-             WHERE path LIKE '/var/lib/labmaster/%'",
-            [],
-        )?;
         Ok(Db { conn })
     }
 

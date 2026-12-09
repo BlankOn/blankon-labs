@@ -254,24 +254,11 @@ Renamed in December 2026: the programs were `labagent`, `labctl`,
 `blankonlabs-ctl`, `blankonlabs` (the desktop app) and `blankonlabs-masterd`
 now, and so are the directories, service names, group
 (`blankonlabs-master`) and environment variables
-(`BLANKONLABS_MASTER_SOCKET`, ...).
-
-- Master: `sudo make install` doesn't move an install under the old names
-  (the one master that had them was moved once, by hand). The server
-  certificate gains the name `blankonlabs-master` and keeps the old ones, so
-  agents not yet updated still connect.
-- Lab computers: the first time the new agent runs as root (pushed by the
-  master, or from the `blankonlabs-agent` package) it remounts its state at
-  `/var/lib/blankonlabs-agent`, installs `blankonlabs-agent.service` and removes
-  `labagent.service` or `bblabsagent.service` (`crates/agent/src/legacy.rs`).
-  No restart, no re-enrolling. Their filesystem keeps its label (`labroot` or
-  `bblabsroot`); computers adopted from now on get `blankonlabs-root`
-  (`layout::fs_label`).
-- The app id (`org.blankonlabs.Master`), the image file
-  `/etc/blankonlabs-image` and the protocol package `blankonlabs.v1` are
-  unchanged.
-
-None of this moving was run on a real install yet.
+(`BLANKONLABS_MASTER_SOCKET`, ...), and the computers' filesystem label
+(`blankonlabs-root`). The app id (`org.blankonlabs.Master`), the image file
+`/etc/blankonlabs-image` and the protocol package `blankonlabs.v1` are
+unchanged. Installs under the old names aren't moved over: the only ones
+were moved once, by hand.
 
 Only unit-tested (fake directory trees), never run for real:
 

@@ -6,8 +6,6 @@ Architecture: amd64
 Maintainer: BlankOn Labs developers
 Depends: btrfs-progs
 Recommends: udpcast
-Conflicts: labagent
-Replaces: labagent
 Description: BlankOn Labs agent for lab computers
  Turns a computer into a BlankOn Labs node (blankonlabs-agent adopt), joins it to the
  master (blankonlabs-agent enroll --pin ...), and then resets it, installs system

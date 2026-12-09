@@ -6,17 +6,6 @@ use std::path::{Path, PathBuf};
 /// UUID, because an image is built on a different filesystem than the node's.
 pub const FS_LABEL: &str = "blankonlabs-root";
 
-/// What it was under earlier program names (lab*, then bblabs*). A computer
-/// adopted back then keeps it: every system on it mounts by this label.
-pub const OLD_FS_LABELS: &[&str] = &["labroot", "bblabsroot"];
-
-/// The label of this computer's filesystem as the boot menu must name it:
-/// an old one where it is still in use.
-pub fn fs_label() -> &'static str {
-    let now = crate::run::output("btrfs", &["filesystem", "label", "/"]).unwrap_or_default();
-    OLD_FS_LABELS.iter().copied().find(|l| *l == now.trim()).unwrap_or(FS_LABEL)
-}
-
 /// Root subvolume name.
 pub const ROOT: &str = "@";
 
