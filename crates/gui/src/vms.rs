@@ -138,7 +138,7 @@ pub fn shape(vms: &[VmInfo], deploys: &[DeployInfo], versions: &[VersionInfo]) -
             let d = crate::deploy::latest(deploys, &v.name).map(|d| format!("{}:{:?}", d.id, d.state()));
             let d = format!("{d:?}{:?}", deploying(deploys, &v.name));
             // Saving progress is updated in place; the rest rebuilds.
-            let vs: Vec<String> = crate::deploy::shown_versions(versions, &v.name)
+            let vs: Vec<String> = listed_versions(versions, v)
                 .iter()
                 .map(|x| format!("{}:{}:{}:{}:{}:{}", x.version, x.state, x.available, x.computers_have, x.computers_running, x.rooms_running.join("+")))
                 .collect();
@@ -234,10 +234,25 @@ pub fn render(container: &gtk::Box, vms: &[VmInfo], deploys: &[DeployInfo], vers
         container.append(&vm_group(
             v,
             crate::deploy::latest(deploys, &v.name),
-            crate::deploy::shown_versions(versions, &v.name),
+            listed_versions(versions, v),
             deploying(deploys, &v.name),
         ));
     }
+}
+
+/// The versions a VM's frame lists: those worth deploying, and every saved
+/// one whose snapshot is still there. A snapshot is listed as its version
+/// either way, so it never looks like a plain snapshot because its version
+/// can no longer be deployed.
+fn listed_versions(versions: &[VersionInfo], v: &VmInfo) -> Vec<VersionInfo> {
+    let mut out = crate::deploy::shown_versions(versions, &v.name);
+    for x in versions.iter().filter(|x| x.vm == v.name && x.state() == VersionState::Ready) {
+        let has_snapshot = v.snapshots.iter().any(|s| s.id == x.snapshot_id);
+        if has_snapshot && !out.iter().any(|o| o.version == x.version) {
+            out.push(x.clone());
+        }
+    }
+    out
 }
 
 /// Versions of a VM that a deploy is sending right now: (version, deploy id).
@@ -414,9 +429,16 @@ fn vm_group(v: &VmInfo, deploy: Option<DeployInfo>, versions: Vec<VersionInfo>, 
     let mut items: Vec<(i64, gtk::Widget)> = Vec::new();
     for x in &versions {
         let title = if x.name.is_empty() { format!("Snapshot {}", x.version) } else { x.name.clone() };
+        // The size of the snapshot when there is one, as on the other
+        // snapshot rows; else of what computers download.
+        let snapshot = v.snapshots.iter().find(|s| s.id == x.snapshot_id);
+        let subtitle = match snapshot {
+            Some(s) if x.state() == VersionState::Ready => crate::deploy::version_subtitle_sized(x, gb(s.size_bytes)),
+            _ => crate::deploy::version_subtitle(x),
+        };
         let row = adw::ActionRow::builder()
             .title(title)
-            .subtitle(crate::deploy::version_subtitle(x))
+            .subtitle(subtitle)
             .subtitle_lines(2)
             .use_markup(false)
             .build();
@@ -440,10 +462,10 @@ fn vm_group(v: &VmInfo, deploy: Option<DeployInfo>, versions: Vec<VersionInfo>, 
             b.set_tooltip_text(Some("This snapshot is being sent to computers. Show the deploy; it can be stopped on the Deployments page."));
             row.add_suffix(&b);
         } else {
-            if v.snapshots.iter().any(|s| s.id == x.snapshot_id) {
+            if snapshot.is_some() {
                 row.add_suffix(&flat_button("Restore", "win.snapshot-restore", &format!("{name}/{}", x.snapshot_id)));
             }
-            if x.state() == VersionState::Ready {
+            if x.state() == VersionState::Ready && (x.available || x.computers_have > 0) {
                 row.add_suffix(&flat_button("Deploy", "win.vm-deploy", &format!("{name}@{}", x.version)));
             }
             row.add_suffix(&trash_button("Delete Snapshot", "win.version-delete", &format!("{name}@{}", x.version)));

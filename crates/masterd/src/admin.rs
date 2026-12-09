@@ -152,7 +152,7 @@ fn retire_versions(app: &App, vm: &str) {
             let _ = std::fs::remove_file(&s.path);
         }
     }
-    let _ = app.db().prune_streams();
+    let _ = app.db().prune_streams(&crate::deploy::images_dir(app));
     app.emit(blankonlabs_proto::event::Kind::Versions);
 }
 
@@ -494,7 +494,7 @@ impl Admin for AdminService {
 
     async fn save_version(&self, req: Request<blankonlabs_proto::SaveVersionRequest>) -> Res<blankonlabs_proto::VersionInfo> {
         let r = req.into_inner();
-        let v = crate::version::start(&self.app, &r.vm, &r.name).map_err(|e| Status::failed_precondition(format!("{e:#}")))?;
+        let v = crate::version::start(&self.app, &r.vm, &r.name, r.replace).map_err(|e| Status::failed_precondition(format!("{e:#}")))?;
         let nodes = self.app.db().nodes().map_err(internal)?;
         Ok(Response::new(crate::version::info(&self.app, v, &nodes)))
     }

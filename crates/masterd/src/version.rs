@@ -10,6 +10,19 @@ use blankonlabs_proto::event;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// Whether a deploy is sending `image` (or testing it) right now.
+fn being_deployed(app: &App, image: &str) -> Result<bool> {
+    // Fetched first: `view` asks the database again, and the lock taken by
+    // `db()` in one long expression would still be held (a deadlock that
+    // stopped the whole daemon).
+    let deploys = app.db().recent_deploys(50)?;
+    Ok(deploys
+        .into_iter()
+        .filter(|d| d.image == image)
+        .filter_map(|d| crate::deploy::view(app, d).ok())
+        .any(|d| matches!(d.state, crate::db::DeployState::Testing | crate::db::DeployState::Sending)))
+}
+
 /// Versions whose stream files the master keeps, per VM (newest first).
 const KEEP_STREAMS: usize = 3;
 
@@ -31,14 +44,27 @@ pub fn check_name(name: &str) -> Result<String> {
 
 /// Starts taking a snapshot of `vm` (it must be off): a copy of its disk,
 /// then the next version made from it. Returns the version at once (saving).
-pub fn start(app: &Arc<App>, vm: &str, name: &str) -> Result<VersionRow> {
+/// With `replace`, a snapshot of `vm` with the same name is deleted once the
+/// new one is saved; if saving fails, it stays.
+pub fn start(app: &Arc<App>, vm: &str, name: &str, replace: bool) -> Result<VersionRow> {
     let name = check_name(name)?;
-    {
-        let db = app.db();
-        if db.versions()?.iter().any(|v| v.vm == vm && v.state != VersionState::Deleted && v.note.eq_ignore_ascii_case(&name)) {
-            anyhow::bail!("{vm} already has a snapshot named “{name}”.");
+    let same_name = {
+        let versions = app.db().versions()?;
+        versions
+            .into_iter()
+            .find(|v| v.vm == vm && v.state != VersionState::Deleted && v.note.eq_ignore_ascii_case(&name))
+    };
+    let replaces = match same_name {
+        None => None,
+        Some(_) if !replace => anyhow::bail!("{vm} already has a snapshot named “{name}”."),
+        Some(old) if old.state == VersionState::Saving => {
+            anyhow::bail!("The snapshot “{name}” of {vm} is still being saved. Wait until it is done.")
         }
-    }
+        Some(old) if being_deployed(app, &old.image)? => {
+            anyhow::bail!("The snapshot “{name}” of {vm} is being deployed right now. Wait until the deploy is done.")
+        }
+        Some(old) => Some(old.version),
+    };
     // The VM must be off and free; checked now so the error comes at once.
     drop(app.vms.hold(vm, "Taking a snapshot")?);
     let (version, image) = {
@@ -53,10 +79,19 @@ pub fn start(app: &Arc<App>, vm: &str, name: &str) -> Result<VersionRow> {
     let (app2, vm2) = (app.clone(), vm.to_string());
     tokio::spawn(async move {
         let r = save(&app2, &vm2, version, &name).await;
-        if let Err(e) = r {
-            let msg = format!("{e:#}");
-            log(format!("snapshot of {vm2} (v{version}) failed: {msg}"));
-            let _ = app2.db().set_version_state(&vm2, version, VersionState::Failed, &msg, 0);
+        match r {
+            Err(e) => {
+                let msg = format!("{e:#}");
+                log(format!("snapshot of {vm2} (v{version}) failed: {msg}"));
+                let _ = app2.db().set_version_state(&vm2, version, VersionState::Failed, &msg, 0);
+            }
+            Ok(()) => {
+                if let Some(old) = replaces {
+                    if let Err(e) = delete(&app2, &vm2, old).await {
+                        log(format!("replacing “{name}” of {vm2}: couldn't delete the old one (v{old}): {e:#}"));
+                    }
+                }
+            }
         }
         app2.emit(event::Kind::Versions);
         app2.emit(event::Kind::Vms);
@@ -132,7 +167,7 @@ fn keep_newest_streams(app: &App, vm: &str) -> Result<()> {
             let _ = std::fs::remove_file(&s.path);
         }
     }
-    app.db().prune_streams()
+    app.db().prune_streams(&crate::deploy::images_dir(app))
 }
 
 /// Deletes a saved version: its stream files on the master, and its copy
@@ -145,22 +180,13 @@ pub async fn delete(app: &Arc<App>, vm: &str, version: u32) -> Result<()> {
         VersionState::Deleted => return Ok(()),
         _ => {}
     }
-    // Fetched first: `view` asks the database again, and the lock taken by
-    // `db()` in one long expression would still be held (a deadlock that
-    // stopped the whole daemon).
-    let deploys = app.db().recent_deploys(50)?;
-    let busy = deploys
-        .into_iter()
-        .filter(|d| d.image == v.image)
-        .filter_map(|d| crate::deploy::view(app, d).ok())
-        .any(|d| matches!(d.state, crate::db::DeployState::Testing | crate::db::DeployState::Sending));
-    if busy {
+    if being_deployed(app, &v.image)? {
         anyhow::bail!("{} is being deployed right now. Wait until the deploy is done.", v.image);
     }
     for s in app.db().streams_of(&v.image)? {
         let _ = std::fs::remove_file(&s.path);
     }
-    app.db().prune_streams()?;
+    app.db().prune_streams(&crate::deploy::images_dir(app))?;
     app.db().set_version_state(vm, version, VersionState::Deleted, "", 0)?;
     // Its copy of the VM's disk goes too.
     if !v.snapshot_id.is_empty() {

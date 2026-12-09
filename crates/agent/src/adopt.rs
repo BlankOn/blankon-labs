@@ -820,7 +820,7 @@ pub fn current_cmdline() -> String {
         .unwrap_or_else(|| cmdline(&at_top(ROOT)))
 }
 
-fn cmdline_from_cfg(cfg: &str) -> Option<String> {
+pub(crate) fn cmdline_from_cfg(cfg: &str) -> Option<String> {
     let want = format!("rootflags=subvol={ROOT}");
     cfg.lines().map(str::trim).filter(|l| l.starts_with("linux ")).find_map(|l| {
         let words: Vec<&str> = l.split_whitespace().collect();

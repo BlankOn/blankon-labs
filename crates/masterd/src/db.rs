@@ -799,8 +799,6 @@ impl Db {
             .optional()?)
     }
 
-    /// Forgets streams whose files are gone (capture keeps only the newest
-    /// version's files per VM).
     /// The stream files of `image`: the whole system first, then changes.
     pub fn streams_of(&self, image: &str) -> Result<Vec<StreamRow>> {
         let ids: Vec<String> = {
@@ -815,15 +813,32 @@ impl Db {
         Ok(out)
     }
 
-    pub fn prune_streams(&self) -> Result<()> {
+    /// Forgets streams whose files are gone (capture keeps only the newest
+    /// version's files per VM). A file that isn't where it was saved but is
+    /// in `images_dir` (the data directory was moved, e.g. by a rename) is
+    /// pointed at instead: without its row, its key is lost for good.
+    pub fn prune_streams(&self, images_dir: &Path) -> Result<()> {
         let ids: Vec<(String, String)> = {
             let mut st = self.conn.prepare("SELECT id, path FROM streams")?;
             let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
             rows.collect::<Result<_, _>>()?
         };
         for (id, path) in ids {
-            if !Path::new(&path).exists() {
-                self.conn.execute("DELETE FROM streams WHERE id = ?1", params![id])?;
+            let path = Path::new(&path);
+            if path.exists() {
+                continue;
+            }
+            let moved = path.file_name().map(|f| images_dir.join(f)).filter(|p| p.exists());
+            match moved {
+                Some(p) => {
+                    self.conn.execute(
+                        "UPDATE streams SET path = ?1 WHERE id = ?2",
+                        params![p.to_string_lossy(), id],
+                    )?;
+                }
+                None => {
+                    self.conn.execute("DELETE FROM streams WHERE id = ?1", params![id])?;
+                }
             }
         }
         Ok(())
@@ -876,10 +891,34 @@ mod tests {
         db.add_stream(&s).unwrap();
         assert_eq!(db.stream("image-1-v1.full").unwrap().unwrap().nonce, vec![3; 12]);
         assert_eq!(db.streams_of("image-1-v1").unwrap().len(), 1);
-        db.prune_streams().unwrap();
+        db.prune_streams(Path::new("/nonexistent-images")).unwrap();
         assert!(db.stream("image-1-v1.full").unwrap().is_none());
         db.set_deploy_already_had(id, 7).unwrap();
         assert_eq!(db.deploy(id).unwrap().unwrap().already_had, 7);
+    }
+
+    #[test]
+    fn stream_files_follow_a_moved_data_dir() {
+        let db = Db::memory();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("image-1-v1.full"), b"x").unwrap();
+        let row = |id: &str| StreamRow {
+            id: id.into(),
+            image: "image-1-v1".into(),
+            parent: String::new(),
+            path: format!("/var/lib/labmaster/images/{id}"),
+            size: 1,
+            sha256: vec![1; 32],
+            key: vec![2; 32],
+            nonce: vec![3; 12],
+        };
+        db.add_stream(&row("image-1-v1.full")).unwrap();
+        db.add_stream(&row("image-1-v0.full")).unwrap();
+        db.prune_streams(dir.path()).unwrap();
+        let kept = db.stream("image-1-v1.full").unwrap().unwrap();
+        assert_eq!(Path::new(&kept.path), dir.path().join("image-1-v1.full"));
+        assert_eq!(kept.key, vec![2; 32]);
+        assert!(db.stream("image-1-v0.full").unwrap().is_none(), "its file is gone everywhere");
     }
 
     #[test]

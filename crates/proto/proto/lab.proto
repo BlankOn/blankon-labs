@@ -342,6 +342,10 @@ message SaveVersionRequest {
   // The snapshot's name, typed by the teacher (required), e.g. "Added GIMP".
   // Shown everywhere, also in the computers' boot menu.
   string name = 2;
+  // The VM already has a snapshot with this name: replace it. The old one is
+  // deleted once the new one is saved (computers that have it keep it).
+  // Without this, a name in use is refused.
+  bool replace = 3;
 }
 
 enum VersionState {

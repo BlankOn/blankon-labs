@@ -169,15 +169,15 @@ set default=0
 set timeout=3
 
 menuentry "BlankOn Labs" {
-    linux  /@/vmlinuz root=LABEL=blankonlabs-root rootflags=subvol=@ ro quiet
+    linux  /@/vmlinuz root=LABEL=blankonlabs-root multipath=off rd.multipath=0 rootflags=subvol=@ ro quiet
     initrd /@/initrd.img
 }
 menuentry "BlankOn Labs (previous kernel)" {
-    linux  /@/vmlinuz.old root=LABEL=blankonlabs-root rootflags=subvol=@ ro quiet
+    linux  /@/vmlinuz.old root=LABEL=blankonlabs-root multipath=off rd.multipath=0 rootflags=subvol=@ ro quiet
     initrd /@/initrd.img.old
 }
 menuentry "Fallback: system before adoption" {
-    linux  /@rootfs/vmlinuz root=LABEL=blankonlabs-root rootflags=subvol=@rootfs ro
+    linux  /@rootfs/vmlinuz root=LABEL=blankonlabs-root multipath=off rd.multipath=0 rootflags=subvol=@rootfs ro
     initrd /@rootfs/initrd.img
 }
 ```

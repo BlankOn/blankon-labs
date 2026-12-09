@@ -82,8 +82,17 @@ fn render_for(c: &Config, fs: &str) -> String {
     s
 }
 
+/// Always on the kernel command line: no multipath. A lab computer has one
+/// disk; an image whose system has multipath-tools (openSUSE) would otherwise
+/// claim it, its partitions disappear from /dev/disk/by-* and every mount in
+/// fstab times out. `multipath=off` stops the udev rule, `rd.multipath=0` the
+/// initrd (dracut). Systems without multipath ignore both. Before `rootflags`
+/// because what follows `ro` is read back as the computer's own options
+/// (`adopt::current_cmdline`).
+const FIXED_ARGS: &str = "multipath=off rd.multipath=0";
+
 fn entry(fs: &str, title: &str, subvol: &str, kernel: &str, initrd: &str, cmdline: &str) -> String {
-    let args = format!("root=LABEL={fs} rootflags=subvol={subvol} ro {cmdline}");
+    let args = format!("root=LABEL={fs} {FIXED_ARGS} rootflags=subvol={subvol} ro {cmdline}");
     format!(
         "menuentry \"{title}\" {{\n\
          \x20   linux  /{subvol}/{kernel} {}\n\
@@ -101,13 +110,15 @@ mod tests {
     fn renders_static_config() {
         let cfg = render_for(&Config { cmdline: "quiet", fallback_subvol: Some("@rootfs"), previous_subvol: None, label: "", previous_label: "" }, "blankonlabs-root");
         assert!(cfg.contains("search --no-floppy --label blankonlabs-root --set=root"));
-        assert!(cfg.contains("linux  /@/vmlinuz root=LABEL=blankonlabs-root rootflags=subvol=@ ro quiet"));
+        assert!(cfg.contains("linux  /@/vmlinuz root=LABEL=blankonlabs-root multipath=off rd.multipath=0 rootflags=subvol=@ ro quiet"));
         assert!(cfg.contains("initrd /@/initrd.img.old"));
-        assert!(cfg.contains("linux  /@rootfs/vmlinuz root=LABEL=blankonlabs-root rootflags=subvol=@rootfs ro quiet"));
+        assert!(cfg.contains("linux  /@rootfs/vmlinuz root=LABEL=blankonlabs-root multipath=off rd.multipath=0 rootflags=subvol=@rootfs ro quiet"));
         assert!(!cfg.contains("Previous system"));
         let no_fallback = render_for(&Config { cmdline: "", fallback_subvol: None, previous_subvol: None, label: "", previous_label: "" }, "blankonlabs-root");
         assert!(!no_fallback.contains("Fallback"));
         assert!(no_fallback.contains("rootflags=subvol=@ ro\n"));
+        // Read back, the computer's own options don't pick up the fixed ones.
+        assert_eq!(crate::adopt::cmdline_from_cfg(&cfg).as_deref(), Some("quiet"));
     }
 
     #[test]
@@ -132,7 +143,7 @@ mod tests {
             "Lab Komputer 1 - Ujian"
         );
         assert_eq!(label_of(""), "");
-        assert!(cfg.contains(&format!("linux  /{p}/vmlinuz root=LABEL=blankonlabs-root rootflags=subvol={p} ro quiet")));
+        assert!(cfg.contains(&format!("linux  /{p}/vmlinuz root=LABEL=blankonlabs-root multipath=off rd.multipath=0 rootflags=subvol={p} ro quiet")));
         assert!(cfg.contains(&format!("initrd /{p}/initrd.img\n")));
         // The new system stays the default, the pre-adoption fallback stays too.
         assert!(cfg.find("\"BlankOn Labs\"").unwrap() < cfg.find("Previous system").unwrap());

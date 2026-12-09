@@ -112,8 +112,8 @@ impl Client {
 
     /// Starts taking a named snapshot of a VM (it must be off): a copy of
     /// its disk and the next version to deploy.
-    pub async fn save_version(&self, vm: &str, name: &str) -> Result<blankonlabs_proto::VersionInfo> {
-        let req = blankonlabs_proto::SaveVersionRequest { vm: vm.into(), name: name.into() };
+    pub async fn save_version(&self, vm: &str, name: &str, replace: bool) -> Result<blankonlabs_proto::VersionInfo> {
+        let req = blankonlabs_proto::SaveVersionRequest { vm: vm.into(), name: name.into(), replace };
         Ok(self.inner.clone().save_version(req).await.map_err(status)?.into_inner())
     }
 

@@ -115,7 +115,7 @@ async fn serve(
     let db = db::Db::open(&data_dir.join("master.db"))?;
     let vms = vm::Vms::new(&data_dir)?;
     db.fail_unfinished_saves()?;
-    db.prune_streams()?;
+    db.prune_streams(&data_dir.join("images"))?;
     let mut app = app::App::new(db, pki, listen.port(), vms.clone(), data_dir.clone());
     if let Some(p) = agent_binary {
         app.agent_bin = p;

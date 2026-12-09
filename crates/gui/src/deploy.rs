@@ -96,8 +96,16 @@ pub fn version_subtitle(v: &VersionInfo) -> String {
             }
         }
         VersionState::Failed => format!("Couldn’t save: {}", v.message),
+        _ => version_subtitle_sized(v, mb(v.full_bytes)),
+    }
+}
+
+/// A saved version's subtitle, with `size` as its size.
+pub fn version_subtitle_sized(v: &VersionInfo, size: String) -> String {
+    match v.state() {
+        VersionState::Saving | VersionState::Failed => version_subtitle(v),
         _ => {
-            let mut parts = vec![when(v.created_at), mb(v.full_bytes)];
+            let mut parts = vec![when(v.created_at), size];
             if !v.rooms_running.is_empty() {
                 parts.push(format!("runs in {}", v.rooms_running.join(", ")));
             }
@@ -105,7 +113,11 @@ pub fn version_subtitle(v: &VersionInfo) -> String {
                 parts.push(format!("{} computer{} have it", v.computers_have, if v.computers_have == 1 { "" } else { "s" }));
             }
             if !v.available {
-                parts.push("no longer kept on the master".into());
+                parts.push(if v.computers_have > 0 {
+                    "the master no longer has it: only computers that have it can switch to it".into()
+                } else {
+                    "can’t be deployed: the master no longer has its copy".into()
+                });
             }
             parts.join(" · ")
         }
@@ -333,13 +345,42 @@ pub fn save_dialog(ui: Rc<Ui>, vm: String) {
     if running {
         page.append(&label(&format!("{vm} is running. It shuts down first."), &["warning"]));
     }
+    // A name in use: the new snapshot replaces that one.
+    let taken: Vec<VersionInfo> = ui.data(|d| {
+        d.versions.iter().filter(|v| v.vm == vm && v.state() != VersionState::Deleted).cloned().collect()
+    });
+    let replace_note = label("", &["dim-label"]);
+    replace_note.set_visible(false);
+    page.append(&replace_note);
     let problem = ProblemBox::new();
     page.append(&problem.widget);
     let go = pill("_Take Snapshot");
     go.set_sensitive(false);
+    let replace = Rc::new(std::cell::Cell::new(false));
     note.connect_changed({
-        let go = go.clone();
-        move |e| go.set_sensitive(!e.text().trim().is_empty())
+        let (go, replace, replace_note, vm) = (go.clone(), replace.clone(), replace_note.clone(), vm.clone());
+        move |e| {
+            let name = e.text().split_whitespace().collect::<Vec<_>>().join(" ");
+            let same = taken.iter().find(|v| !name.is_empty() && v.name.eq_ignore_ascii_case(&name));
+            replace.set(same.is_some());
+            go.set_label(if same.is_some() { "_Replace Snapshot" } else { "_Take Snapshot" });
+            match same {
+                Some(v) if v.state() == VersionState::Saving => {
+                    replace_note.set_label(&format!("The snapshot “{}” is still being saved.", v.name));
+                    go.set_sensitive(false);
+                }
+                Some(v) => {
+                    replace_note.set_label(&format!(
+                        "{vm} already has a snapshot named “{}”. This one replaces it: the old one is deleted \
+                         once this one is saved. Computers that have the old one keep it.",
+                        v.name
+                    ));
+                    go.set_sensitive(true);
+                }
+                None => go.set_sensitive(!name.is_empty()),
+            }
+            replace_note.set_visible(same.is_some());
+        }
     });
     page.append(&go);
     let p = paged(&format!("Snapshot of {vm}"), &page);
@@ -352,9 +393,10 @@ pub fn save_dialog(ui: Rc<Ui>, vm: String) {
         problem.widget.set_visible(false);
         let (ui, vm, pages, busy_text, dialog) = (ui0.clone(), vm.clone(), pages.clone(), busy_text.clone(), dialog.clone());
         let note = note.text().to_string();
+        let replace = replace.get();
         let problem = ProblemBox { widget: problem.widget.clone(), title: problem.title.clone(), text: problem.text.clone() };
         glib::spawn_future_local(async move {
-            match prepare_and_save(&ui, &vm, &note, &busy_text).await {
+            match prepare_and_save(&ui, &vm, &note, replace, &busy_text).await {
                 Ok(v) => {
                     dialog.close();
                     ui.toast(format!("Taking snapshot “{}” of {vm}", v.name));
@@ -370,7 +412,7 @@ pub fn save_dialog(ui: Rc<Ui>, vm: String) {
     p.dialog.present(Some(&parent));
 }
 
-async fn prepare_and_save(ui: &Rc<Ui>, vm: &str, note: &str, status: &gtk::Label) -> anyhow::Result<VersionInfo> {
+async fn prepare_and_save(ui: &Rc<Ui>, vm: &str, note: &str, replace: bool, status: &gtk::Label) -> anyhow::Result<VersionInfo> {
     let c = ui.client()?;
     // An older master can't save versions: find out before shutting anything down.
     let c0 = c.clone();
@@ -405,7 +447,7 @@ async fn prepare_and_save(ui: &Rc<Ui>, vm: &str, note: &str, status: &gtk::Label
     }
     status.set_label(&format!("Starting to save {vm}…"));
     let (n, note) = (vm.to_string(), note.to_string());
-    run(async move { c.save_version(&n, &note).await }).await
+    run(async move { c.save_version(&n, &note, replace).await }).await
 }
 
 // ------------------------------------------------------------------ Deploy

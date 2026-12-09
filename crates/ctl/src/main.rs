@@ -83,6 +83,10 @@ enum Cmd {
         vm: String,
         /// The snapshot's name, e.g. "Added GIMP".
         name: String,
+        /// Replace the VM's snapshot with this name, if it has one (deleted
+        /// once the new one is saved).
+        #[arg(long)]
+        replace: bool,
         /// Wait until it is saved.
         #[arg(long)]
         wait: bool,
@@ -386,8 +390,8 @@ async fn run() -> Result<()> {
                 );
             }
         }
-        Cmd::Save { vm, name, wait } => {
-            let v = c.save_version(&vm, &name).await?;
+        Cmd::Save { vm, name, replace, wait } => {
+            let v = c.save_version(&vm, &name, replace).await?;
             println!("Taking snapshot “{}” of {} ({}).", v.name, v.vm, v.image);
             if wait {
                 let mut last = String::new();
