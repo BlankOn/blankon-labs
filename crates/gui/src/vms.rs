@@ -734,9 +734,31 @@ fn new_vm(ui: Rc<Ui>) {
     start_group.add(&source);
     start_group.add(&file_row);
 
+    // Capture finds the system on one btrfs filesystem (capture.rs:
+    // NOT_BTRFS); an install that splits it can't be deployed.
+    let note = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(6).css_classes(["install-note"]).build();
+    let head = gtk::Box::builder().spacing(8).build();
+    head.append(&gtk::Image::builder().icon_name("dialog-warning-symbolic").css_classes(["warning"]).build());
+    head.append(&gtk::Label::builder().label("Install with btrfs").xalign(0.0).css_classes(["heading"]).build());
+    note.append(&head);
+    note.append(
+        &gtk::Label::builder()
+            .label(
+                "When you install the system in this VM, choose btrfs for / and keep all its files in one \
+                 partition: no separate /home or /var partition, no LVM, no disk encryption. Otherwise its \
+                 snapshots can’t be deployed to the computers.",
+            )
+            .wrap(true)
+            .xalign(0.0)
+            .build(),
+    );
+    let note_group = adw::PreferencesGroup::new();
+    note_group.add(&note);
+
     let page = adw::PreferencesPage::new();
     page.add(&machine);
     page.add(&start_group);
+    page.add(&note_group);
     let create = gtk::Button::builder().label("_Create").use_underline(true).css_classes(["suggested-action"]).build();
     let header = adw::HeaderBar::builder().show_end_title_buttons(false).show_start_title_buttons(false).build();
     let cancel = gtk::Button::builder().label("_Cancel").use_underline(true).build();
@@ -748,7 +770,7 @@ fn new_vm(ui: Rc<Ui>) {
     let dialog = adw::Dialog::builder()
         .title("New Virtual Machine")
         .content_width(480)
-        .content_height(560)
+        .content_height(700)
         .child(&toolbar)
         .build();
 

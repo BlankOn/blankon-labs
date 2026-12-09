@@ -56,6 +56,12 @@ progressbar.usage.high > trough > progress { background-color: #e01b24; }
 }
 .pin-code { font-family: monospace; font-size: 3.2em; font-weight: 800; letter-spacing: 6px; }
 .deploy-problem { padding: 12px; }
+.install-note {
+  padding: 12px;
+  border-radius: 12px;
+  background: alpha(var(--warning-bg-color, #e5a50a), 0.18);
+  border: 1px solid alpha(var(--warning-bg-color, #e5a50a), 0.5);
+}
 .command {
   padding: 12px;
   border-radius: 12px;
