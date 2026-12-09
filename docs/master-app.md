@@ -31,7 +31,7 @@ So:
 
 ```
  ┌───────────────────────────────┐        ┌──────────────────────────────────┐
- │ blankonlabs-master (GTK4 + libadwaita) │        │ blankonlabs-masterd (daemon, root)        │
+ │ blankonlabs (GTK4 + libadwaita)        │        │ blankonlabs-masterd (daemon, root)        │
  │ runs as the desktop user      │ ◀────▶ │ systemd service, always running  │
  │ room map, jobs, users         │  Unix  │ node connections (gRPC + mTLS)   │
  │ VM screen + snapshot UI       │ socket │ job queue, scheduler, SQLite     │
@@ -42,7 +42,7 @@ So:
 
 - **`blankonlabs-masterd`** owns all state and does all privileged work. It is a
   systemd service and talks to the agents.
-- **`blankonlabs-master`** is a client over a Unix socket on the same PC. It holds no
+- **`blankonlabs`** is a client over a Unix socket on the same PC. It holds no
   state of its own.
 - **`blankonlabs-ctl`** (CLI) is another client of the same API. It's useful for
   scripting and as a fallback.
@@ -215,7 +215,7 @@ crates/
   btrfs/        btrfs and layout helpers (used by agent and daemon)
   agent/        blankonlabs-agent (node)
   masterd/      blankonlabs-masterd (daemon)
-  master-gui/   blankonlabs-master (GTK4 + libadwaita app)
+  master-gui/   blankonlabs (GTK4 + libadwaita app)
   ctl/          blankonlabs-ctl (CLI)
 ```
 

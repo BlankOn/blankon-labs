@@ -1,4 +1,4 @@
-//! blankonlabs-master: the BlankOn Labs desktop app for teachers and admins.
+//! blankonlabs: the BlankOn Labs desktop app for teachers and admins.
 //!
 //! Talks to blankonlabs-masterd over its admin socket ($BLANKONLABS_MASTER_SOCKET or
 //! /run/blankonlabs-master/blankonlabs-master.sock).

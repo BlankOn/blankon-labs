@@ -5,7 +5,7 @@ nodes. It installs and removes packages, manages users, resets machines, and
 switches environments. It uses btrfs snapshots for rollback and systemd for
 everything on the node.
 
-- `blankonlabs-masterd`: master daemon (root, systemd); `blankonlabs-master`: native desktop
+- `blankonlabs-masterd`: master daemon (root, systemd); `blankonlabs`: native desktop
   app (Rust + GTK4 + libadwaita); `blankonlabs-ctl`: CLI
 - `blankonlabs-agent`: root agent on each node (systemd service)
 
@@ -21,7 +21,7 @@ for what was tried on real machines and what is still open):
   certificate. Nodes stay connected and run jobs from the master: reset
   system, reboot, power off, install an image, update the agent. Jobs for an
   offline node wait until it reconnects. Removing a node revokes it.
-- `blankonlabs-master`, the desktop app (GTK4 + libadwaita), three tabs:
+- `blankonlabs`, the desktop app (GTK4 + libadwaita), three tabs:
   **Labs** (computers per lab with live status, address, CPU and memory
   use, who's logged in; add, rename, move, reset, reboot, power off,
   remove), **Virtual Machines** (create from an installer ISO or a disk
@@ -52,8 +52,8 @@ isn't allowed yet, it offers to and asks for an administrator password
 user connects (the admin socket is open to everyone; the daemon serves only
 root and the group).
 
-Then open **BlankOn Labs** from the app menu, or run `blankonlabs-master`.
-`$BLANKONLABS_MASTER_SOCKET` overrides the socket path; `BLANKONLABS_MASTER_DEBUG=1 blankonlabs-master`
+Then open **BlankOn Labs** from the app menu, or run `blankonlabs`.
+`$BLANKONLABS_MASTER_SOCKET` overrides the socket path; `BLANKONLABS_MASTER_DEBUG=1 blankonlabs`
 logs updates to the terminal.
 
 Ports on the master, if a firewall is on: TCP 7443 (agents), TCP and UDP 7444
@@ -251,8 +251,9 @@ Tried on real machines:
 Renamed in December 2026: the programs were `labagent`, `labctl`,
 `labmaster`, `labmasterd` (and briefly `bblabsagent`, `bblabsctl`,
 `bblabsmaster`, `bblabsmasterd`); they are `blankonlabs-agent`,
-`blankonlabs-ctl`, `blankonlabs-master`, `blankonlabs-masterd` now, and so
-are their directories, service names, group and environment variables
+`blankonlabs-ctl`, `blankonlabs` (the desktop app) and `blankonlabs-masterd`
+now, and so are the directories, service names, group
+(`blankonlabs-master`) and environment variables
 (`BLANKONLABS_MASTER_SOCKET`, ...). Installs under either old naming move
 over by themselves:
 

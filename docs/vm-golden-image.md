@@ -19,7 +19,7 @@ The key move: **the VM's disk uses the same btrfs layout as a real node**
 really is just another node, one that happens to be virtual. Then:
 
 ```
- Teacher (blankonlabs-master app)          MASTER (blankonlabs-masterd)                 NODES
+ Teacher (blankonlabs app)                 MASTER (blankonlabs-masterd)                 NODES
  ───────────────────────    ───────────────────────────────          ───────
  "Edit lab image" ───────▶  start VM (QEMU/KVM via QMP)
  VM screen in the app  ◀──▶ VM disk: raw file, btrfs inside

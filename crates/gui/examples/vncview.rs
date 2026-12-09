@@ -1,6 +1,6 @@
 //! Shows a VNC server listening on a Unix socket (e.g. QEMU `-vnc unix:PATH`).
 //!
-//!     cargo run -p blankonlabs-master --example vncview -- /path/to/vnc.sock
+//!     cargo run -p blankonlabs --example vncview -- /path/to/vnc.sock
 
 #[allow(dead_code)]
 #[path = "../src/rt.rs"]

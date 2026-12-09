@@ -1,7 +1,7 @@
 # Build as your user, install as root:
 #
 #   make
-#   sudo make install          # master: blankonlabs-masterd (+ systemd unit), blankonlabs-master app, blankonlabs-ctl, blankonlabs-agent
+#   sudo make install          # master: blankonlabs-masterd (+ systemd unit), blankonlabs app, blankonlabs-ctl, blankonlabs-agent
 #   sudo make uninstall        # keeps /var/lib/blankonlabs-master (the CA and database)
 #   make deb                   # target/blankonlabs-agent_<version>_amd64.deb, for the lab computers:
 #                              #   scp it there, then: sudo dpkg -i blankonlabs-agent_*.deb
@@ -21,7 +21,7 @@ CARGO      ?= cargo
 MUSL       := x86_64-unknown-linux-musl
 MASTERD    := target/release/blankonlabs-masterd
 BLANKONLABS_CTL     := target/release/blankonlabs-ctl
-BLANKONLABS_MASTER  := target/release/blankonlabs-master
+BLANKONLABS_APP     := target/release/blankonlabs
 # Static, so the same binary runs on any node image.
 BLANKONLABS_AGENT   := target/$(MUSL)/release/blankonlabs-agent
 UNIT       := target/blankonlabs-masterd.service
@@ -31,7 +31,7 @@ UNIT       := target/blankonlabs-masterd.service
 all: build
 
 build:
-	$(CARGO) build --release -p blankonlabs-masterd -p blankonlabs-ctl -p blankonlabs-master
+	$(CARGO) build --release -p blankonlabs-masterd -p blankonlabs-ctl -p blankonlabs
 	$(CARGO) build --release -p blankonlabs-agent --target $(MUSL)
 	sed 's|@SBINDIR@|$(SBINDIR)|g' dist/blankonlabs-masterd.service.in > $(UNIT)
 
@@ -41,13 +41,15 @@ test:
 
 # No build step here on purpose: cargo shouldn't run as root.
 install:
-	@for f in $(MASTERD) $(BLANKONLABS_CTL) $(BLANKONLABS_MASTER) $(BLANKONLABS_AGENT) $(UNIT); do \
+	@for f in $(MASTERD) $(BLANKONLABS_CTL) $(BLANKONLABS_APP) $(BLANKONLABS_AGENT) $(UNIT); do \
 		[ -e "$$f" ] || { echo "$$f is missing: run 'make' first (as your user)"; exit 1; }; \
 	done
 	install -D -m 0755 $(MASTERD)  $(DESTDIR)$(SBINDIR)/blankonlabs-masterd
 	install -D -m 0755 $(BLANKONLABS_AGENT) $(DESTDIR)$(SBINDIR)/blankonlabs-agent
 	install -D -m 0755 $(BLANKONLABS_CTL)   $(DESTDIR)$(BINDIR)/blankonlabs-ctl
-	install -D -m 0755 $(BLANKONLABS_MASTER) $(DESTDIR)$(BINDIR)/blankonlabs-master
+	install -D -m 0755 $(BLANKONLABS_APP) $(DESTDIR)$(BINDIR)/blankonlabs
+	@# The desktop app was briefly installed as blankonlabs-master.
+	rm -f $(DESTDIR)$(BINDIR)/blankonlabs-master
 	install -D -m 0644 $(DESKTOP)  $(DESTDIR)$(APPSDIR)/org.blankonlabs.Master.desktop
 	install -D -m 0644 $(UNIT)     $(DESTDIR)$(UNITDIR)/blankonlabs-masterd.service
 ifeq ($(DESTDIR),)
@@ -68,7 +70,7 @@ ifeq ($(DESTDIR),)
 	@echo
 	$(SBINDIR)/blankonlabs-masterd setup $${SUDO_USER:+--user $$SUDO_USER}
 	@echo
-	@echo "Open \"BlankOn Labs\" from the app menu (or run blankonlabs-master)."
+	@echo "Open \"BlankOn Labs\" from the app menu (or run blankonlabs)."
 	@echo "If a firewall is on, open TCP 7443, TCP+UDP 7444, TCP 7445 (teachers' apps) and UDP 9100+ (multicast) to the lab network."
 endif
 
@@ -77,7 +79,7 @@ ifeq ($(DESTDIR),)
 	-systemctl disable --now blankonlabs-masterd.service
 endif
 	rm -f $(DESTDIR)$(SBINDIR)/blankonlabs-masterd $(DESTDIR)$(SBINDIR)/blankonlabs-agent \
-		$(DESTDIR)$(BINDIR)/blankonlabs-ctl $(DESTDIR)$(BINDIR)/blankonlabs-master \
+		$(DESTDIR)$(BINDIR)/blankonlabs-ctl $(DESTDIR)$(BINDIR)/blankonlabs \
 		$(DESTDIR)$(UNITDIR)/blankonlabs-masterd.service $(DESTDIR)$(APPSDIR)/org.blankonlabs.Master.desktop
 ifeq ($(DESTDIR),)
 	systemctl daemon-reload

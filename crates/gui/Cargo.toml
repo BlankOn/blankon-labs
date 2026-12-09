@@ -1,5 +1,5 @@
 [package]
-name = "blankonlabs-master"
+name = "blankonlabs"
 description = "BlankOn Labs master desktop app (GTK4 + libadwaita)"
 edition.workspace = true
 license.workspace = true

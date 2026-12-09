@@ -65,7 +65,7 @@ a teacher-friendly UI.** No single existing tool covers all three.
 Two deliverables:
 
 - **Master:** `blankonlabs-masterd` (a root daemon that owns all state, nodes, jobs,
-  and VMs), `blankonlabs-master` (a native desktop app, no browser), and `blankonlabs-ctl` (CLI).
+  and VMs), `blankonlabs` (a native desktop app, no browser), and `blankonlabs-ctl` (CLI).
 - **`blankonlabs-agent`**: a root daemon on every node, run as a systemd service.
 
 **Decision: everything is written in Rust, and the master UI uses GTK4 + libadwaita.**
@@ -464,7 +464,7 @@ Whoever controls the master controls the lab, so plan for that:
 - **Image builder:** runs debootstrap and apt in a container or chroot on the
   master against the aptly snapshot, then makes a read-only snapshot and stores
   it in the master's own btrfs, so the master needs btrfs too.
-- **UI:** the `blankonlabs-master` desktop app; see [master-app.md](master-app.md) §5
+- **UI:** the `blankonlabs` desktop app; see [master-app.md](master-app.md) §5
   for its views, including the "prepare room for next class" flow.
 - **Power:** wake-on-LAN from the master using MACs from the facts; shutdown
   and reboot through the agent and logind.
