@@ -254,15 +254,12 @@ Renamed in December 2026: the programs were `labagent`, `labctl`,
 `blankonlabs-ctl`, `blankonlabs` (the desktop app) and `blankonlabs-masterd`
 now, and so are the directories, service names, group
 (`blankonlabs-master`) and environment variables
-(`BLANKONLABS_MASTER_SOCKET`, ...). Installs under either old naming move
-over by themselves:
+(`BLANKONLABS_MASTER_SOCKET`, ...).
 
-- Master: `sudo make install` stops `labmasterd.service` or
-  `bblabsmasterd.service`, removes the old programs and moves
-  `/var/lib/labmaster` or `/var/lib/bblabsmaster` to
-  `/var/lib/blankonlabs-master` (CA, database, VMs). Shut the VMs down first.
-  The server certificate gains the name `blankonlabs-master` and keeps the
-  old ones, so agents not yet updated still connect.
+- Master: `sudo make install` doesn't move an install under the old names
+  (the one master that had them was moved once, by hand). The server
+  certificate gains the name `blankonlabs-master` and keeps the old ones, so
+  agents not yet updated still connect.
 - Lab computers: the first time the new agent runs as root (pushed by the
   master, or from the `blankonlabs-agent` package) it remounts its state at
   `/var/lib/blankonlabs-agent`, installs `blankonlabs-agent.service` and removes

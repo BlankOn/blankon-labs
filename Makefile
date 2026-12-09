@@ -48,22 +48,9 @@ install:
 	install -D -m 0755 $(BLANKONLABS_AGENT) $(DESTDIR)$(SBINDIR)/blankonlabs-agent
 	install -D -m 0755 $(BLANKONLABS_CTL)   $(DESTDIR)$(BINDIR)/blankonlabs-ctl
 	install -D -m 0755 $(BLANKONLABS_APP) $(DESTDIR)$(BINDIR)/blankonlabs
-	@# The desktop app was briefly installed as blankonlabs-master.
-	rm -f $(DESTDIR)$(BINDIR)/blankonlabs-master
 	install -D -m 0644 $(DESKTOP)  $(DESTDIR)$(APPSDIR)/org.blankonlabs.Master.desktop
 	install -D -m 0644 $(UNIT)     $(DESTDIR)$(UNITDIR)/blankonlabs-masterd.service
 ifeq ($(DESTDIR),)
-	@# A master installed under earlier names (labmasterd, then bblabsmasterd):
-	@# stop it, remove its programs, and keep its CA, database and VMs.
-	@for old in lab bblabs; do \
-		if [ -e $(UNITDIR)/$${old}masterd.service ] || [ -d /var/lib/$${old}master ]; then \
-			echo "Moving from the old names ($${old}masterd, /var/lib/$${old}master) to blankonlabs-*"; \
-			systemctl disable --now $${old}masterd.service 2>/dev/null || true; \
-			rm -f $(SBINDIR)/$${old}masterd $(SBINDIR)/$${old}agent $(BINDIR)/$${old}ctl $(BINDIR)/$${old}master $(UNITDIR)/$${old}masterd.service; \
-			if [ -d /var/lib/$${old}master ] && [ ! -e /var/lib/blankonlabs-master ]; then mv /var/lib/$${old}master /var/lib/blankonlabs-master; fi; \
-			groupdel $${old}master 2>/dev/null || true; \
-		fi; \
-	done
 	systemctl daemon-reload
 	-update-desktop-database -q $(APPSDIR) 2>/dev/null
 	systemctl try-restart blankonlabs-masterd.service
