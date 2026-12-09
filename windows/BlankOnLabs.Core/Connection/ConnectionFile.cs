@@ -11,7 +11,7 @@ public sealed class ConnectionFileException(string message, Exception? inner = n
 /// <summary>
 /// A teacher's connection to a master: where it is and the certificates to
 /// prove who both sides are. The lab admin makes it on the master with
-/// <c>bblabsctl teacher add &lt;name&gt; --out &lt;file&gt;</c>; it is a JSON file
+/// <c>blankonlabs-ctl teacher add &lt;name&gt; --out &lt;file&gt;</c>; it is a JSON file
 /// ending in <c>.blankonlabs</c>.
 /// </summary>
 public sealed record ConnectionFile

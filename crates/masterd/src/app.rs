@@ -3,7 +3,7 @@
 use crate::db::{Db, JobRow};
 use crate::pki::Pki;
 use anyhow::Result;
-use bblabsproto::{event, master_msg, Event, JobState, MasterMsg, RunJob};
+use blankonlabs_proto::{event, master_msg, Event, JobState, MasterMsg, RunJob};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -157,7 +157,7 @@ impl App {
 
     pub fn start_pin(&self, room: &str, minutes: u32) -> Pin {
         let pin = Pin {
-            pin: bblabsproto::pairing::new_pin(),
+            pin: blankonlabs_proto::pairing::new_pin(),
             room: room.to_string(),
             expires_at: crate::db::now() + i64::from(minutes) * 60,
             added: 0,
@@ -226,7 +226,7 @@ impl App {
         };
         if let Some(mut job) = next {
             // A multicast session that is over can't be joined: unicast.
-            if let Some(bblabsproto::job::Kind::InstallImage(i)) = job.job.kind.as_mut() {
+            if let Some(blankonlabs_proto::job::Kind::InstallImage(i)) = job.job.kind.as_mut() {
                 let over = i
                     .multicast
                     .as_ref()

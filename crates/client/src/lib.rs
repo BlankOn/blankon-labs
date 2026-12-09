@@ -1,10 +1,10 @@
-//! Client for the master's admin socket, used by `bblabsctl` and the desktop app.
+//! Client for the master's admin socket, used by `blankonlabs-ctl` and the desktop app.
 //! Speaks the `Admin` gRPC service over a Unix socket.
 
 use anyhow::{Context, Result};
 use hyper_util::rt::TokioIo;
-use bblabsproto::admin_client::AdminClient;
-use bblabsproto::{
+use blankonlabs_proto::admin_client::AdminClient;
+use blankonlabs_proto::{
     vm_action_request, CreateVmRequest, DisplayData, Event, Job, JobInfo, NodeInfo, NodeName, PinInfo, PinRequest,
     SetVmIsoRequest, SnapshotInfo, SnapshotRef, SubmitJobRequest, TakeSnapshotRequest, UpdateNodeRequest,
     VmActionRequest, VmInfo,
@@ -29,7 +29,7 @@ fn status(s: tonic::Status) -> anyhow::Error {
         Code::Unimplemented => "The master is older than this program and can’t do this yet. \
                                 Update BlankOn Labs on the master (sudo make install)."
             .to_string(),
-        Code::Unavailable => "The master isn’t answering. Is bblabsmasterd running?".to_string(),
+        Code::Unavailable => "The master isn’t answering. Is blankonlabs-masterd running?".to_string(),
         Code::PermissionDenied => "Your account isn’t allowed to manage the labs.".to_string(),
         Code::DeadlineExceeded => "The master took too long to answer.".to_string(),
         c => format!("The master refused ({c:?}) without saying why."),
@@ -37,9 +37,9 @@ fn status(s: tonic::Status) -> anyhow::Error {
     anyhow::anyhow!("{why}")
 }
 
-/// `$BBLABSMASTER_SOCKET`, or the default socket path.
+/// `$BLANKONLABS_MASTER_SOCKET`, or the default socket path.
 pub fn default_socket() -> PathBuf {
-    std::env::var("BBLABSMASTER_SOCKET").unwrap_or_else(|_| bblabsproto::DEFAULT_SOCKET.into()).into()
+    std::env::var("BLANKONLABS_MASTER_SOCKET").unwrap_or_else(|_| blankonlabs_proto::DEFAULT_SOCKET.into()).into()
 }
 
 /// Which nodes: names, a room, or both.
@@ -54,18 +54,18 @@ impl Client {
         let socket: PathBuf = socket.into();
         let path = socket.clone();
         // The URI is unused; every connection goes to the socket.
-        let channel = Endpoint::try_from("http://bblabsmaster")?
+        let channel = Endpoint::try_from("http://blankonlabs-master")?
             .connect_with_connector(tower::service_fn(move |_| {
                 let path = path.clone();
                 async move { Ok::<_, std::io::Error>(TokioIo::new(tokio::net::UnixStream::connect(path).await?)) }
             }))
             .await
-            .with_context(|| format!("connecting to the master at {} (is bblabsmasterd running?)", socket.display()))?;
+            .with_context(|| format!("connecting to the master at {} (is blankonlabs-masterd running?)", socket.display()))?;
         Ok(Client { inner: AdminClient::new(channel) })
     }
 
     pub async fn nodes(&self) -> Result<Vec<NodeInfo>> {
-        Ok(self.inner.clone().list_nodes(bblabsproto::Empty {}).await.map_err(status)?.into_inner().nodes)
+        Ok(self.inner.clone().list_nodes(blankonlabs_proto::Empty {}).await.map_err(status)?.into_inner().nodes)
     }
 
     pub async fn remove_node(&self, name: &str) -> Result<()> {
@@ -86,17 +86,17 @@ impl Client {
 
     /// The running PIN, if any.
     pub async fn pin(&self) -> Result<Option<PinInfo>> {
-        let p = self.inner.clone().get_pin(bblabsproto::Empty {}).await.map_err(status)?.into_inner();
+        let p = self.inner.clone().get_pin(blankonlabs_proto::Empty {}).await.map_err(status)?.into_inner();
         Ok((!p.pin.is_empty()).then_some(p))
     }
 
     pub async fn stop_pin(&self) -> Result<()> {
-        self.inner.clone().stop_pin(bblabsproto::Empty {}).await.map_err(status)?;
+        self.inner.clone().stop_pin(blankonlabs_proto::Empty {}).await.map_err(status)?;
         Ok(())
     }
 
     pub async fn jobs(&self) -> Result<Vec<JobInfo>> {
-        Ok(self.inner.clone().list_jobs(bblabsproto::Empty {}).await.map_err(status)?.into_inner().jobs)
+        Ok(self.inner.clone().list_jobs(blankonlabs_proto::Empty {}).await.map_err(status)?.into_inner().jobs)
     }
 
     pub async fn submit(&self, target: Target, job: Job) -> Result<Vec<JobInfo>> {
@@ -106,68 +106,68 @@ impl Client {
 
     // -------------------------------------------------------------- deploys
 
-    pub async fn deploy(&self, req: bblabsproto::DeployRequest) -> Result<bblabsproto::DeployInfo> {
+    pub async fn deploy(&self, req: blankonlabs_proto::DeployRequest) -> Result<blankonlabs_proto::DeployInfo> {
         Ok(self.inner.clone().deploy(req).await.map_err(status)?.into_inner())
     }
 
     /// Starts taking a named snapshot of a VM (it must be off): a copy of
     /// its disk and the next version to deploy.
-    pub async fn save_version(&self, vm: &str, name: &str) -> Result<bblabsproto::VersionInfo> {
-        let req = bblabsproto::SaveVersionRequest { vm: vm.into(), name: name.into() };
+    pub async fn save_version(&self, vm: &str, name: &str) -> Result<blankonlabs_proto::VersionInfo> {
+        let req = blankonlabs_proto::SaveVersionRequest { vm: vm.into(), name: name.into() };
         Ok(self.inner.clone().save_version(req).await.map_err(status)?.into_inner())
     }
 
     pub async fn delete_version(&self, vm: &str, version: u32) -> Result<()> {
-        let req = bblabsproto::VersionRef { vm: vm.into(), version };
+        let req = blankonlabs_proto::VersionRef { vm: vm.into(), version };
         self.inner.clone().delete_version(req).await.map_err(status)?;
         Ok(())
     }
 
     /// Every VM's versions, newest first per VM.
-    pub async fn versions(&self) -> Result<Vec<bblabsproto::VersionInfo>> {
-        Ok(self.inner.clone().list_versions(bblabsproto::Empty {}).await.map_err(status)?.into_inner().versions)
+    pub async fn versions(&self) -> Result<Vec<blankonlabs_proto::VersionInfo>> {
+        Ok(self.inner.clone().list_versions(blankonlabs_proto::Empty {}).await.map_err(status)?.into_inner().versions)
     }
 
     /// Newest first.
-    pub async fn deploys(&self) -> Result<Vec<bblabsproto::DeployInfo>> {
-        Ok(self.inner.clone().list_deploys(bblabsproto::Empty {}).await.map_err(status)?.into_inner().deploys)
+    pub async fn deploys(&self) -> Result<Vec<blankonlabs_proto::DeployInfo>> {
+        Ok(self.inner.clone().list_deploys(blankonlabs_proto::Empty {}).await.map_err(status)?.into_inner().deploys)
     }
 
     /// Stops a deploy that is still going on.
-    pub async fn stop_deploy(&self, id: i64) -> Result<bblabsproto::DeployInfo> {
-        Ok(self.inner.clone().stop_deploy(bblabsproto::DeployRef { id }).await.map_err(status)?.into_inner())
+    pub async fn stop_deploy(&self, id: i64) -> Result<blankonlabs_proto::DeployInfo> {
+        Ok(self.inner.clone().stop_deploy(blankonlabs_proto::DeployRef { id }).await.map_err(status)?.into_inner())
     }
 
-    pub async fn check_deploy(&self, vm: &str) -> Result<bblabsproto::DeployCheck> {
-        Ok(self.inner.clone().check_deploy(bblabsproto::VmName { name: vm.into() }).await.map_err(status)?.into_inner())
+    pub async fn check_deploy(&self, vm: &str) -> Result<blankonlabs_proto::DeployCheck> {
+        Ok(self.inner.clone().check_deploy(blankonlabs_proto::VmName { name: vm.into() }).await.map_err(status)?.into_inner())
     }
 
     pub async fn go_back(&self, room: &str) -> Result<Vec<JobInfo>> {
-        let req = bblabsproto::GoBackRequest { room: room.into() };
+        let req = blankonlabs_proto::GoBackRequest { room: room.into() };
         Ok(self.inner.clone().go_back(req).await.map_err(status)?.into_inner().jobs)
     }
 
     // -------------------------------------------------------------- teachers
 
     /// A new teacher and their connection file (JSON with their private key).
-    pub async fn add_teacher(&self, name: &str, account: &str) -> Result<bblabsproto::TeacherFile> {
-        let req = bblabsproto::AddTeacherRequest { name: name.into(), account: account.into() };
+    pub async fn add_teacher(&self, name: &str, account: &str) -> Result<blankonlabs_proto::TeacherFile> {
+        let req = blankonlabs_proto::AddTeacherRequest { name: name.into(), account: account.into() };
         Ok(self.inner.clone().add_teacher(req).await.map_err(status)?.into_inner())
     }
 
-    pub async fn teachers(&self) -> Result<Vec<bblabsproto::TeacherInfo>> {
-        Ok(self.inner.clone().list_teachers(bblabsproto::Empty {}).await.map_err(status)?.into_inner().teachers)
+    pub async fn teachers(&self) -> Result<Vec<blankonlabs_proto::TeacherInfo>> {
+        Ok(self.inner.clone().list_teachers(blankonlabs_proto::Empty {}).await.map_err(status)?.into_inner().teachers)
     }
 
     pub async fn remove_teacher(&self, name: &str) -> Result<()> {
-        self.inner.clone().remove_teacher(bblabsproto::TeacherName { name: name.into() }).await.map_err(status)?;
+        self.inner.clone().remove_teacher(blankonlabs_proto::TeacherName { name: name.into() }).await.map_err(status)?;
         Ok(())
     }
 
     // ------------------------------------------------------------------ VMs
 
     pub async fn vms(&self) -> Result<Vec<VmInfo>> {
-        Ok(self.inner.clone().list_vms(bblabsproto::Empty {}).await.map_err(status)?.into_inner().vms)
+        Ok(self.inner.clone().list_vms(blankonlabs_proto::Empty {}).await.map_err(status)?.into_inner().vms)
     }
 
     pub async fn create_vm(&self, req: CreateVmRequest) -> Result<VmInfo> {
@@ -182,7 +182,7 @@ impl Client {
 
     /// Attaches an install medium (empty path: ejects it); used at next start.
     pub async fn rename_vm(&self, name: &str, title: &str) -> Result<()> {
-        let req = bblabsproto::RenameVmRequest { name: name.into(), title: title.into() };
+        let req = blankonlabs_proto::RenameVmRequest { name: name.into(), title: title.into() };
         self.inner.clone().rename_vm(req).await.map_err(status)?;
         Ok(())
     }
@@ -248,6 +248,6 @@ impl Client {
 
     /// Change notifications. The stream ends when the master goes away.
     pub async fn watch(&self) -> Result<Streaming<Event>> {
-        Ok(self.inner.clone().watch(bblabsproto::Empty {}).await.map_err(status)?.into_inner())
+        Ok(self.inner.clone().watch(blankonlabs_proto::Empty {}).await.map_err(status)?.into_inner())
     }
 }

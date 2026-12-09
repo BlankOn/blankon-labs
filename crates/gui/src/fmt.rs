@@ -1,7 +1,7 @@
 //! Text shown in the app.
 
 use gtk::glib;
-use bblabsproto::{job, Facts, Job, JobState, NodeInfo};
+use blankonlabs_proto::{job, Facts, Job, JobState, NodeInfo};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn now() -> i64 {
@@ -75,8 +75,8 @@ pub fn node_subtitle(n: &NodeInfo) -> String {
         s = format!("{} · {s}", f.address);
     }
     match n.agent() {
-        bblabsproto::AgentStatus::Updating => s += " · updating its agent",
-        bblabsproto::AgentStatus::TooOld => s += " · agent too old to update itself: copy bblabsagent to it once",
+        blankonlabs_proto::AgentStatus::Updating => s += " · updating its agent",
+        blankonlabs_proto::AgentStatus::TooOld => s += " · agent too old to update itself: copy blankonlabs-agent to it once",
         _ => {}
     }
     s

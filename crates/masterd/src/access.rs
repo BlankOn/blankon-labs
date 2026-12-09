@@ -1,4 +1,4 @@
-//! Who may use the admin socket, and `bblabsmasterd setup`.
+//! Who may use the admin socket, and `blankonlabs-masterd setup`.
 //!
 //! The socket is open to every local user; each connection is checked here
 //! against the group database. Checking at connect time (not through the
@@ -10,9 +10,9 @@ use std::ffi::{CStr, CString};
 use std::path::Path;
 use std::process::Command;
 
-pub const GROUP: &str = "bblabsmaster";
+pub const GROUP: &str = "blankonlabs-master";
 
-/// Root, and members of the bblabsmaster group, may manage the labs.
+/// Root, and members of the blankonlabs-master group, may manage the labs.
 pub fn allowed(uid: u32) -> bool {
     uid == 0 || user_in_group(uid, GROUP).unwrap_or(false)
 }
@@ -140,7 +140,7 @@ pub fn hostname() -> String {
 /// Addresses lab computers can probably reach this PC by: its host name and
 /// its IPv4 addresses, leaving out loopback and container/VM bridges.
 pub fn detect_names() -> Vec<String> {
-    let mut names = vec![bblabsproto::MASTER_TLS_NAME.to_string()];
+    let mut names = vec![blankonlabs_proto::MASTER_TLS_NAME.to_string()];
     let h = hostname();
     if !h.is_empty() && h != "localhost" {
         names.push(format!("{h}.local"));
@@ -210,7 +210,7 @@ fn sh(cmd: &mut Command) -> Result<()> {
 /// the group, the lab CA, the running service, and access for `user`.
 pub fn setup(data_dir: &Path, user: Option<&str>, names: Vec<String>) -> Result<()> {
     if unsafe { libc::geteuid() } != 0 {
-        bail!("setup needs root: sudo bblabsmasterd setup");
+        bail!("setup needs root: sudo blankonlabs-masterd setup");
     }
     if group_gid(GROUP).is_none() {
         sh(Command::new("groupadd").args(["--system", GROUP]))?;
@@ -231,7 +231,7 @@ pub fn setup(data_dir: &Path, user: Option<&str>, names: Vec<String>) -> Result<
 
     if let Some(name) = user.filter(|u| *u != "root") {
         let u = user_by_name(name).with_context(|| format!("no user named {name}"))?;
-        let gid = group_gid(GROUP).context("the bblabsmaster group is missing")?;
+        let gid = group_gid(GROUP).context("the blankonlabs-master group is missing")?;
         if in_group(&u, gid) {
             println!("{name} may already manage the labs.");
         } else {
@@ -240,7 +240,7 @@ pub fn setup(data_dir: &Path, user: Option<&str>, names: Vec<String>) -> Result<
         }
     }
 
-    sh(Command::new("systemctl").args(["enable", "--now", "--quiet", "bblabsmasterd.service"]))?;
+    sh(Command::new("systemctl").args(["enable", "--now", "--quiet", "blankonlabs-masterd.service"]))?;
     println!("The master is running.");
     Ok(())
 }

@@ -4,36 +4,32 @@ use std::path::{Path, PathBuf};
 
 /// Label every node's btrfs filesystem carries. Images mount by label, never by
 /// UUID, because an image is built on a different filesystem than the node's.
-pub const FS_LABEL: &str = "bblabsroot";
+pub const FS_LABEL: &str = "blankonlabs-root";
 
-/// What it was before the programs were renamed to bblabs*. A computer
+/// What it was under earlier program names (lab*, then bblabs*). A computer
 /// adopted back then keeps it: every system on it mounts by this label.
-pub const OLD_FS_LABEL: &str = "labroot";
+pub const OLD_FS_LABELS: &[&str] = &["labroot", "bblabsroot"];
 
 /// The label of this computer's filesystem as the boot menu must name it:
-/// the old one where it is still in use.
+/// an old one where it is still in use.
 pub fn fs_label() -> &'static str {
     let now = crate::run::output("btrfs", &["filesystem", "label", "/"]).unwrap_or_default();
-    if now.trim() == OLD_FS_LABEL {
-        OLD_FS_LABEL
-    } else {
-        FS_LABEL
-    }
+    OLD_FS_LABELS.iter().copied().find(|l| *l == now.trim()).unwrap_or(FS_LABEL)
 }
 
 /// Root subvolume name.
 pub const ROOT: &str = "@";
 
 /// Where the agent mounts the btrfs top level (subvolid=5) to work on subvolumes.
-pub const TOP_MOUNT: &str = "/run/bblabsagent/top";
+pub const TOP_MOUNT: &str = "/run/blankonlabs-agent/top";
 
 /// Agent state, on the `@agent` subvolume so it survives resets and rollbacks.
-pub const STATE_DIR: &str = "/var/lib/bblabsagent";
+pub const STATE_DIR: &str = "/var/lib/blankonlabs-agent";
 
-/// Where the agent binary lives on a node (also what the bblabsagent package
+/// Where the agent binary lives on a node (also what the blankonlabs-agent package
 /// installs). Computers adopted earlier run it from /usr/local/sbin until
 /// their next image.
-pub const AGENT_BIN: &str = "/usr/bin/bblabsagent";
+pub const AGENT_BIN: &str = "/usr/bin/blankonlabs-agent";
 
 /// A subvolume outside `@`, mounted somewhere in the running system.
 pub struct Subvol {
@@ -76,7 +72,7 @@ pub fn at_top(rel: impl AsRef<Path>) -> PathBuf {
     top().join(rel)
 }
 
-/// `/run/bblabsagent/top/@snapshots/images/<name>`.
+/// `/run/blankonlabs-agent/top/@snapshots/images/<name>`.
 pub fn image_path(name: &str) -> PathBuf {
     at_top(SNAPSHOTS).join("images").join(name)
 }

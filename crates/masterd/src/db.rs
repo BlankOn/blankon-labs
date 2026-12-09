@@ -1,7 +1,7 @@
 //! The master's SQLite database.
 
 use anyhow::{anyhow, bail, Context, Result};
-use bblabsproto::{Facts, Job, JobState, Message};
+use blankonlabs_proto::{Facts, Job, JobState, Message};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 
@@ -319,7 +319,7 @@ impl Db {
         // The data directory was /var/lib/labmaster before the programs were
         // renamed; `make install` moves it, and the files recorded here with it.
         conn.execute(
-            "UPDATE streams SET path = '/var/lib/bblabsmaster/' || substr(path, length('/var/lib/labmaster/') + 1)
+            "UPDATE streams SET path = '/var/lib/blankonlabs-master/' || substr(path, length('/var/lib/labmaster/') + 1)
              WHERE path LIKE '/var/lib/labmaster/%'",
             [],
         )?;

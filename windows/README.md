@@ -44,7 +44,7 @@ dotnet publish windows/BlankOnLabs -c Release -r win-x64 --self-contained false 
 On the master, the lab admin runs:
 
 ```sh
-sudo bblabsctl teacher add budi --out budi.blankonlabs
+sudo blankonlabs-ctl teacher add budi --out budi.blankonlabs
 ```
 
 The teacher opens the app and clicks **Import Connection File…**. They can
@@ -58,7 +58,7 @@ that last worked is remembered.
 ## Connecting
 
 1. Try the last address that worked, then each address in the file. The TLS
-   name is always `bblabsmaster`, and the master must present a certificate
+   name is always `blankonlabs-master`, and the master must present a certificate
    signed by the lab's CA from the file. The app's client certificate is the
    teacher's key.
 2. If none of those answer, broadcast `BLANKONLABS? 1` on UDP 7444. The app

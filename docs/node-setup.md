@@ -70,7 +70,7 @@ the rest by hand (or with the vendor's BIOS config tool) is quick.
 |---|---|---|
 | **Network (PXE)** | Main method. Rooms of identical PCs on wired Ethernet. | Press the one-time boot key and choose network boot. |
 | **USB stick** | PCs without working PXE, Wi-Fi-only PCs, a PC on another network | The same installer on a USB stick, made on the master ("Create installer USB" in the app). |
-| **Adopt a stock Debian install** | Odd cases: someone already installed Debian correctly, or the custom installer fails on some hardware | Install Debian with the choices in §9, then run `bblabsagent adopt`. |
+| **Adopt a stock Debian install** | Odd cases: someone already installed Debian correctly, or the custom installer fails on some hardware | Install Debian with the choices in §9, then run `blankonlabs-agent adopt`. |
 
 All three end in the same disk layout, so the rest of the system doesn't care
 which was used.
@@ -79,7 +79,7 @@ which was used.
 
 A small Debian live system (built with `live-build`): a kernel, an initramfs,
 `btrfs-progs`, GRUB for BIOS and UEFI, `udp-receiver`, and our installer,
-which is the `bblabsagent` binary started as `bblabsagent install`. One binary means
+which is the `blankonlabs-agent` binary started as `blankonlabs-agent install`. One binary means
 the installer and the agent share the layout and image code. It shows a
 simple full-screen text UI on the PC's monitor.
 
@@ -119,7 +119,7 @@ teacher's laptop, for example) would be erased.
       than one, the admin must have chosen in step 3;
    2. wipes it and partitions it: GPT, 1 MiB `bios_grub`, 512 MiB ESP, the
       rest btrfs (design §7.3);
-   3. creates the btrfs filesystem labeled `bblabsroot` and the subvolumes from
+   3. creates the btrfs filesystem labeled `blankonlabs-root` and the subvolumes from
       design §7.1;
    4. receives the image into `@snapshots/images/`, over multicast or a
       chain relay (§7);
@@ -153,7 +153,7 @@ refuses to continue if it doesn't match. See
 1. GRUB boots `@`, which is the room's image.
 2. systemd generates a new `/etc/machine-id`, and SSH host keys are generated,
    both removed when the image was sealed.
-3. `bblabsagent` reads its identity from `@agent`, sets the hostname (`PC-07`),
+3. `blankonlabs-agent` reads its identity from `@agent`, sets the hostname (`PC-07`),
    and connects to the master with its certificate.
 4. The master marks the node **online** in the room map. The boot is confirmed
    good (design §5.1, boot assessment).
@@ -169,10 +169,10 @@ name and room.
 
 A machine installed with the normal Debian installer can also become a node,
 as long as it was installed with the right choices. A one-time
-`bblabsagent adopt` step fixes the rest. The disk format is the only part that
+`blankonlabs-agent adopt` step fixes the rest. The disk format is the only part that
 can't be fixed afterwards.
 
-**Requirements (checked by `bblabsagent adopt --check`):**
+**Requirements (checked by `blankonlabs-agent adopt --check`):**
 
 | Requirement | Why | How to get it in the Debian installer |
 |---|---|---|
@@ -187,11 +187,11 @@ can't be fixed afterwards.
 | Free space at least 3× the image size | Snapshots and received images | A disk sized for the lab image |
 | Reaches the master on the network | Enrollment | |
 
-**What `bblabsagent adopt` does** (online, then one reboot):
+**What `blankonlabs-agent adopt` does** (online, then one reboot):
 
 1. Finds the root subvolume from `/proc/self/mountinfo`. Debian's installer
    names it `@rootfs`, but don't rely on the name.
-2. Labels the btrfs filesystem `bblabsroot`, mounts its top level, and creates
+2. Labels the btrfs filesystem `blankonlabs-root`, mounts its top level, and creates
    `@home`, `@log`, `@agent`, `@cache`, `@grub`, and `@snapshots`, copying
    the existing data into them with `cp --reflink` (instant, no extra space).
 3. **Snapshots** the root subvolume to `@` rather than renaming it, and writes

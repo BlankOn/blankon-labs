@@ -55,7 +55,7 @@ fn list_dir(dir: &Path) -> Result<Vec<String>> {
 pub fn require_adopted(r: &Runner) -> Result<()> {
     let root = system::root_mount()?;
     if !system::is_adopted() {
-        bail!("this computer is not adopted (/ is {}); run `bblabsagent adopt` first", root.root);
+        bail!("this computer is not adopted (/ is {}); run `blankonlabs-agent adopt` first", root.root);
     }
     adopt::mount_top(r, &root.source)?;
     if !r.dry_run && !at_top(ROOT).is_dir() {
@@ -68,16 +68,16 @@ pub fn require_adopted(r: &Runner) -> Result<()> {
 /// Held until the returned file is dropped.
 pub fn lock() -> Result<std::fs::File> {
     use std::os::unix::io::AsRawFd;
-    std::fs::create_dir_all("/run/bblabsagent")?;
+    std::fs::create_dir_all("/run/blankonlabs-agent")?;
     let f = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .open("/run/bblabsagent/system.lock")
-        .context("opening /run/bblabsagent/system.lock")?;
+        .open("/run/blankonlabs-agent/system.lock")
+        .context("opening /run/blankonlabs-agent/system.lock")?;
     // SAFETY: flock on a valid open descriptor.
     if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        bail!("locking /run/bblabsagent/system.lock: {}", std::io::Error::last_os_error());
+        bail!("locking /run/blankonlabs-agent/system.lock: {}", std::io::Error::last_os_error());
     }
     Ok(f)
 }
@@ -239,7 +239,7 @@ fn firmware_file(dir: &Path, name: &str) -> Option<PathBuf> {
 /// now may ask for, and the running system has, is copied where the new
 /// system lacks it. Best effort: a problem here doesn't stop the switch.
 fn carry_firmware(r: &Runner, running: &Path, new: &Path) {
-    use bblabsproto::sysroot::resolve_dir_in;
+    use blankonlabs_proto::sysroot::resolve_dir_in;
     let (Some(from), Some(to)) = (resolve_dir_in(running, "lib/firmware"), resolve_dir_in(new, "lib/firmware")) else {
         return;
     };
@@ -359,7 +359,7 @@ mod tests {
     }
 
     fn tmpdir(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("bblabsagent-test-{tag}-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("blankonlabs-agent-test-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d

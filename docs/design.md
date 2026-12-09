@@ -43,8 +43,8 @@ a teacher-friendly UI.** No single existing tool covers all three.
 ```
                     ┌──────────────────────────────────────────┐
                     │ MASTER                                   │
- admin/teacher ───▶ │  bblabsmaster GUI (GTK4) + bblabsctl CLI       │
-                    │  bblabsmasterd: API server (gRPC over mTLS) │
+ admin/teacher ───▶ │  blankonlabs-master GUI (GTK4) + blankonlabs-ctl CLI       │
+                    │  blankonlabs-masterd: API server (gRPC over mTLS) │
                     │  Job scheduler / rollout engine          │
                     │  Inventory DB (SQLite)                   │
                     │  Image builder (debootstrap + apt)       │
@@ -55,7 +55,7 @@ a teacher-friendly UI.** No single existing tool covers all three.
                 ┌───────────────────┼───────────────────┐
          ┌──────┴──────┐     ┌──────┴──────┐     ┌──────┴──────┐
          │ NODE        │     │ NODE        │     │ NODE        │
-         │ bblabsagent    │ ... │ bblabsagent    │ ... │ bblabsagent    │
+         │ blankonlabs-agent    │ ... │ blankonlabs-agent    │ ... │ blankonlabs-agent    │
          │ (root,      │     │             │     │             │
          │  systemd)   │     │             │     │             │
          │ btrfs root  │     │             │     │             │
@@ -64,9 +64,9 @@ a teacher-friendly UI.** No single existing tool covers all three.
 
 Two deliverables:
 
-- **Master:** `bblabsmasterd` (a root daemon that owns all state, nodes, jobs,
-  and VMs), `bblabsmaster` (a native desktop app, no browser), and `bblabsctl` (CLI).
-- **`bblabsagent`**: a root daemon on every node, run as a systemd service.
+- **Master:** `blankonlabs-masterd` (a root daemon that owns all state, nodes, jobs,
+  and VMs), `blankonlabs-master` (a native desktop app, no browser), and `blankonlabs-ctl` (CLI).
+- **`blankonlabs-agent`**: a root daemon on every node, run as a systemd service.
 
 **Decision: everything is written in Rust, and the master UI uses GTK4 + libadwaita.**
 One Cargo workspace shares the protocol, job types, and btrfs code between the
@@ -164,11 +164,11 @@ Mode A change is recorded so the master can show drift ("these 3 packages were
 added on top of `programming-class@v7`") and offer to fold them into the next
 image version.
 
-## 5. Node agent (`bblabsagent`)
+## 5. Node agent (`blankonlabs-agent`)
 
 ### 5.1 systemd integration
 
-- `bblabsagent.service` uses `Type=notify` with `WatchdogSec=`, `Restart=always`,
+- `blankonlabs-agent.service` uses `Type=notify` with `WatchdogSec=`, `Restart=always`,
   and starts after `network-online.target`.
 - It runs as root because it needs apt, useradd, and btrfs. We still apply the
   systemd hardening that doesn't break those (`ProtectClock=`,
@@ -191,7 +191,7 @@ image version.
   `systemd-journal-remote` on the master. We get centralized logs without
   writing a log shipper.
 - **Boot assessment**: after switching to a new image, the agent marks the boot
-  as "pending". A `bblabsagent-boot-ok.service` ordered after
+  as "pending". A `blankonlabs-agent-boot-ok.service` ordered after
   `multi-user.target` (and the display manager) confirms it. If confirmation
   doesn't happen within N boots, the node rolls back to the previous image
   automatically. This follows the same idea as systemd's own
@@ -285,7 +285,7 @@ This pinning is what makes apt behave close to ostree.
 ├── @                 → /            (rootfs incl. /boot, /var/lib/dpkg)
 ├── @home             → /home        (each managed user = nested subvolume)
 ├── @log              → /var/log     (keep logs across rollback)
-├── @agent            → /var/lib/bblabsagent  (identity cert, job journal, state)
+├── @agent            → /var/lib/blankonlabs-agent  (identity cert, job journal, state)
 ├── @cache            → /var/cache/apt     (optional; don't snapshot the cache)
 ├── @swap             → /swap        (nodatacow, never snapshotted; if swapfile)
 ├── @grub             → /boot/grub   (bootloader, owned by the agent, never rolled back; §7.3)
@@ -303,24 +303,24 @@ The reasons behind this layout matter more than the exact names:
   rollback after a kernel update.
 - **`/var/lib/dpkg` stays inside `@`.** dpkg's database must always match the
   files on disk, so never split `/var` as a whole.
-- **`/var/lib/bblabsagent` stays outside `@`.** After a rollback the agent still
+- **`/var/lib/blankonlabs-agent` stays outside `@`.** After a rollback the agent still
   knows its identity and that it just rolled back. Otherwise it would wake up
   with amnesia and an old certificate.
 - **`/var/log` stays outside `@`.** We want the logs from the boot that failed.
 - **fstab and GRUB must reference subvolumes by name (`subvol=@`), never by
   `subvolid=`.** Rollback works by renaming (§7.2).
-- **fstab inside images mounts the filesystem by label (`LABEL=bblabsroot`),
+- **fstab inside images mounts the filesystem by label (`LABEL=blankonlabs-root`),
   never by UUID.** An image built on the master (or in a VM) has a different
   filesystem UUID from every node. The installer, `adopt`, and the image
-  builder all label the btrfs filesystem `bblabsroot`.
+  builder all label the btrfs filesystem `blankonlabs-root`.
 
 ### 7.2 Rollback and switch mechanics (rename-swap)
 
 ```
-mount -o subvolid=5 /dev/sdX2 /run/bblabsagent/top
-btrfs subvolume snapshot /run/bblabsagent/top/@snapshots/images/pc@v7 /run/bblabsagent/top/@new   # rw copy
-mv /run/bblabsagent/top/@     /run/bblabsagent/top/@snapshots/pre-reset/<ts>
-mv /run/bblabsagent/top/@new  /run/bblabsagent/top/@
+mount -o subvolid=5 /dev/sdX2 /run/blankonlabs-agent/top
+btrfs subvolume snapshot /run/blankonlabs-agent/top/@snapshots/images/pc@v7 /run/blankonlabs-agent/top/@new   # rw copy
+mv /run/blankonlabs-agent/top/@     /run/blankonlabs-agent/top/@snapshots/pre-reset/<ts>
+mv /run/blankonlabs-agent/top/@new  /run/blankonlabs-agent/top/@
 # reboot → fstab/GRUB mount subvol=@ → now running v7
 ```
 
@@ -420,7 +420,7 @@ is out of scope. The layout doesn't prevent adding it later.
 aren't migrated in place. The design depends on every node having the same
 layout, so there are two ways in: our own installer, booted over the network
 (PXE) or from USB, or a fresh stock Debian install that meets the requirements
-and is converted with `bblabsagent adopt`.
+and is converted with `blankonlabs-agent adopt`.
 
 The installer never wipes a disk until the master approves that exact PC.
 A room is installed in one batch: all PCs boot the installer, the admin
@@ -452,7 +452,7 @@ Whoever controls the master controls the lab, so plan for that:
   in git; also the DB and the CA key) and keep it off the student network
   segment if possible.
 
-## 10. Master (`bblabsmaster`)
+## 10. Master (`blankonlabs-master`)
 
 - **Storage:** SQLite is plenty for about 40 nodes and a few dozen teacher
   accounts.
@@ -464,12 +464,12 @@ Whoever controls the master controls the lab, so plan for that:
 - **Image builder:** runs debootstrap and apt in a container or chroot on the
   master against the aptly snapshot, then makes a read-only snapshot and stores
   it in the master's own btrfs, so the master needs btrfs too.
-- **UI:** the `bblabsmaster` desktop app; see [master-app.md](master-app.md) §5
+- **UI:** the `blankonlabs-master` desktop app; see [master-app.md](master-app.md) §5
   for its views, including the "prepare room for next class" flow.
 - **Power:** wake-on-LAN from the master using MACs from the facts; shutdown
   and reboot through the agent and logind.
-- **CLI (`bblabsctl`):** everything the UI does, scriptable, for example
-  `bblabsctl apply programming-class@v7 --target room=lab2 --canary 1`.
+- **CLI (`blankonlabs-ctl`):** everything the UI does, scriptable, for example
+  `blankonlabs-ctl apply programming-class@v7 --target room=lab2 --canary 1`.
 
 ### 10.1 Many teachers
 
@@ -519,7 +519,7 @@ including CSV import of a student list.
 | Question | Answer | What it changed |
 |---|---|---|
 | Scale | About 40 nodes | SQLite on the master; one master is enough. |
-| Existing machines | Not supported. Every node is reinstalled. | Our installer, or a fresh stock Debian install adopted with `bblabsagent adopt` (§8, node-setup.md). |
+| Existing machines | Not supported. Every node is reinstalled. | Our installer, or a fresh stock Debian install adopted with `blankonlabs-agent adopt` (§8, node-setup.md). |
 | Firmware | Support both BIOS and UEFI | Hybrid GPT layout and an agent-owned bootloader (§7.3). |
 | Identity | Local accounts only, managed from the master | Users are pruned on image switch and system reset; teachers recreate them (§5.3). |
 | Reset policy | On demand from the master, not at every boot | Reset is a job with scopes; no initramfs work (§7.4). |
@@ -538,7 +538,7 @@ including CSV import of a student list.
    page on the master, or do only teachers set them (§5.3)?
 5. **Exam mode:** network lockdown, USB block, kiosk browser? It could be just
    a profile, but it might need special job types.
-6. **Packaging:** ship `bblabsagent` as a `.deb` from our own aptly repo
+6. **Packaging:** ship `blankonlabs-agent` as a `.deb` from our own aptly repo
    (self-update via apt), or let it update itself as a binary? Rolling back an
    image can also downgrade the agent, so the protocol must tolerate version
    skew.

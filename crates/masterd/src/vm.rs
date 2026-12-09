@@ -2402,7 +2402,7 @@ mod tests {
         rt.proc.as_ref().unwrap().qmp.clone().unwrap()
     }
 
-    /// `VMTEST_DIR=/some/dir cargo test -p bblabsmasterd vm::tests::blank -- --ignored`
+    /// `VMTEST_DIR=/some/dir cargo test -p blankonlabs-masterd vm::tests::blank -- --ignored`
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "runs QEMU"]
     async fn blank_vm_lifecycle() {
@@ -2569,7 +2569,7 @@ mod tests {
         assert!(vms.list().unwrap().is_empty());
     }
 
-    /// `VMTEST_IMPORT=<image> VMTEST_DIR=/some/dir cargo test -p bblabsmasterd vm::tests::imported -- --ignored`
+    /// `VMTEST_IMPORT=<image> VMTEST_DIR=/some/dir cargo test -p blankonlabs-masterd vm::tests::imported -- --ignored`
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "runs QEMU with a real guest"]
     async fn imported_guest_boots_and_powers_off() {
@@ -2645,7 +2645,7 @@ mod tests {
     }
 
     /// Needs an image with qemu-guest-agent installed:
-    /// `VMTEST_QGA_IMAGE=<image> VMTEST_DIR=/some/dir cargo test -p bblabsmasterd vm::tests::guest_agent -- --ignored --nocapture`
+    /// `VMTEST_QGA_IMAGE=<image> VMTEST_DIR=/some/dir cargo test -p blankonlabs-masterd vm::tests::guest_agent -- --ignored --nocapture`
     /// With `VMTEST_KEEP=1` the VM is kept (off, restored to the snapshot) and
     /// its folder printed, to inspect the disk.
     #[tokio::test(flavor = "multi_thread")]

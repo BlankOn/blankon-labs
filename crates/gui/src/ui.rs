@@ -1,6 +1,6 @@
 //! The main window.
 //!
-//! The app connects to bblabsmasterd's admin socket, loads nodes, the PIN
+//! The app connects to blankonlabs-masterd's admin socket, loads nodes, the PIN
 //! and jobs, and reloads whenever the master says something changed. Rows are
 //! updated in place when the set of computers stays the same, so open menus
 //! aren't closed by every update.
@@ -10,8 +10,8 @@ use crate::rt::{run, spawn};
 use adw::prelude::*;
 use anyhow::{anyhow, Result};
 use gtk::{gio, glib};
-use bblabsclient::Client;
-use bblabsproto::{JobInfo, JobState, NodeInfo, PinInfo, VmInfo};
+use blankonlabs_client::Client;
+use blankonlabs_proto::{JobInfo, JobState, NodeInfo, PinInfo, VmInfo};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -25,8 +25,8 @@ pub struct Data {
     pub jobs: Vec<JobInfo>,
     pub vms: Vec<VmInfo>,
     /// Newest first.
-    pub deploys: Vec<bblabsproto::DeployInfo>,
-    pub versions: Vec<bblabsproto::VersionInfo>,
+    pub deploys: Vec<blankonlabs_proto::DeployInfo>,
+    pub versions: Vec<blankonlabs_proto::VersionInfo>,
 }
 
 impl Data {
@@ -52,7 +52,7 @@ struct NodeRow {
     row: adw::ActionRow,
     dot: gtk::Box,
     activity: gtk::Label,
-    /// "Agent outdated", shown when the computer's bblabsagent isn't the master's.
+    /// "Agent outdated", shown when the computer's blankonlabs-agent isn't the master's.
     agent: gtk::Label,
     /// CPU and memory use over the last five minutes; hidden while the
     /// computer is off or its agent doesn't measure.
@@ -108,7 +108,7 @@ pub struct Ui {
     toasts: adw::ToastOverlay,
     main: gtk::Stack,
     offline: adw::StatusPage,
-    /// On the offline page: runs `bblabsmasterd setup` through pkexec.
+    /// On the offline page: runs `blankonlabs-masterd setup` through pkexec.
     setup_button: gtk::Button,
     setting_up: std::cell::Cell<bool>,
     computers: gtk::Box,
@@ -127,10 +127,10 @@ pub struct Ui {
     state: RefCell<State>,
 }
 
-/// `BBLABSMASTER_DEBUG=1` logs connection events and reloads to stderr.
+/// `BLANKONLABS_MASTER_DEBUG=1` logs connection events and reloads to stderr.
 pub fn debug(msg: impl AsRef<str>) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *ON.get_or_init(|| std::env::var_os("BBLABSMASTER_DEBUG").is_some()) {
+    if *ON.get_or_init(|| std::env::var_os("BLANKONLABS_MASTER_DEBUG").is_some()) {
         let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
         eprintln!("[{}.{:03}] {}", t.as_secs() % 100_000, t.subsec_millis(), msg.as_ref());
     }
@@ -334,21 +334,21 @@ fn problem(e: &anyhow::Error) -> Problem {
     Problem::Other
 }
 
-/// pkexec and bblabsmasterd, if both are installed.
+/// pkexec and blankonlabs-masterd, if both are installed.
 fn setup_command() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
     let pkexec = ["/usr/bin/pkexec", "/bin/pkexec"].iter().map(std::path::PathBuf::from).find(|p| p.exists())?;
     let mut candidates = Vec::new();
     if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())) {
-        candidates.push(dir.join("../sbin/bblabsmasterd"));
-        candidates.push(dir.join("bblabsmasterd"));
+        candidates.push(dir.join("../sbin/blankonlabs-masterd"));
+        candidates.push(dir.join("blankonlabs-masterd"));
     }
-    candidates.push("/usr/local/sbin/bblabsmasterd".into());
-    candidates.push("/usr/sbin/bblabsmasterd".into());
+    candidates.push("/usr/local/sbin/blankonlabs-masterd".into());
+    candidates.push("/usr/sbin/blankonlabs-masterd".into());
     let masterd = candidates.into_iter().find(|p| p.exists())?;
     Some((pkexec, masterd.canonicalize().ok()?))
 }
 
-/// Runs `bblabsmasterd setup --user <me>` as root, asking for a password.
+/// Runs `blankonlabs-masterd setup --user <me>` as root, asking for a password.
 fn run_setup(ui: Rc<Ui>) {
     let Some((pkexec, masterd)) = setup_command() else { return };
     let user = glib::user_name().to_string_lossy().into_owned();
@@ -424,7 +424,7 @@ fn check_daemon(ui: Rc<Ui>) {
 fn connect_loop(ui: Rc<Ui>) {
     glib::spawn_future_local(async move {
         loop {
-            let socket = bblabsclient::default_socket();
+            let socket = blankonlabs_client::default_socket();
             let shown = socket.display().to_string();
             match run(async move { Client::connect(socket).await }).await {
                 Ok(client) => {
@@ -561,7 +561,7 @@ impl Ui {
             ),
             Problem::NoAccess | Problem::NotRunning => (
                 "Can’t Reach the Master",
-                "Set up the master and allow your account with\n<tt>sudo bblabsmasterd setup --user $USER</tt>".to_string(),
+                "Set up the master and allow your account with\n<tt>sudo blankonlabs-masterd setup --user $USER</tt>".to_string(),
                 None,
             ),
             Problem::Other => ("Can’t Reach the Master", glib::markup_escape_text(&format!("{e:#}")).to_string(), None),
@@ -678,9 +678,9 @@ impl Ui {
                 a.set_enabled(n.online);
             }
             let tip = match n.agent() {
-                bblabsproto::AgentStatus::Outdated => Some("Its bblabsagent differs from this master’s. It is updated when the computer connects."),
-                bblabsproto::AgentStatus::TooOld => Some(
-                    "Its bblabsagent is too old to update itself. Install the bblabsagent package on it once (make deb, then dpkg -i on the computer).",
+                blankonlabs_proto::AgentStatus::Outdated => Some("Its blankonlabs-agent differs from this master’s. It is updated when the computer connects."),
+                blankonlabs_proto::AgentStatus::TooOld => Some(
+                    "Its blankonlabs-agent is too old to update itself. Install the blankonlabs-agent package on it once (make deb, then dpkg -i on the computer).",
                 ),
                 _ => None,
             };
@@ -780,7 +780,7 @@ impl Ui {
                     .build();
                 let icon: gtk::Widget = match d.state() {
                     _ if active => adw::Spinner::new().upcast(),
-                    bblabsproto::DeployState::Done => {
+                    blankonlabs_proto::DeployState::Done => {
                         gtk::Image::builder().icon_name("object-select-symbolic").css_classes(["success"]).build().upcast()
                     }
                     _ => gtk::Image::builder().icon_name("dialog-error-symbolic").css_classes(["error"]).build().upcast(),

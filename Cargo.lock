@@ -204,11 +204,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
-name = "bblabsagent"
+name = "bitflags"
+version = "2.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
+
+[[package]]
+name = "blankonlabs-agent"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "bblabsproto",
+ "blankonlabs-proto",
  "clap",
  "libc",
  "rcgen",
@@ -223,11 +229,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "bblabsclient"
+name = "blankonlabs-client"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "bblabsproto",
+ "blankonlabs-proto",
  "hyper-util",
  "tokio",
  "tokio-stream",
@@ -236,25 +242,25 @@ dependencies = [
 ]
 
 [[package]]
-name = "bblabsctl"
+name = "blankonlabs-ctl"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "bblabsclient",
- "bblabsproto",
+ "blankonlabs-client",
+ "blankonlabs-proto",
  "clap",
  "libc",
  "tokio",
 ]
 
 [[package]]
-name = "bblabsmaster"
+name = "blankonlabs-master"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-channel",
- "bblabsclient",
- "bblabsproto",
+ "blankonlabs-client",
+ "blankonlabs-proto",
  "gtk4",
  "libadwaita",
  "tokio",
@@ -262,11 +268,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "bblabsmasterd"
+name = "blankonlabs-masterd"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "bblabsproto",
+ "blankonlabs-proto",
  "clap",
  "libc",
  "parking_lot",
@@ -286,7 +292,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "bblabsproto"
+name = "blankonlabs-proto"
 version = "0.1.0"
 dependencies = [
  "chacha20",
@@ -300,12 +306,6 @@ dependencies = [
  "tonic-prost",
  "tonic-prost-build",
 ]
-
-[[package]]
-name = "bitflags"
-version = "2.13.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
 name = "block-buffer"

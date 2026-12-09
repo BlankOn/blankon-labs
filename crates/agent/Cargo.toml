@@ -1,5 +1,5 @@
 [package]
-name = "bblabsagent"
+name = "blankonlabs-agent"
 description = "BlankOn Labs node agent"
 edition.workspace = true
 license.workspace = true
@@ -15,7 +15,7 @@ tokio-stream.workspace = true
 tonic.workspace = true
 rustls.workspace = true
 rcgen.workspace = true
-bblabsproto.workspace = true
+blankonlabs-proto.workspace = true
 libc = "0.2"
 # Pure C, built by the cc crate: works for the static musl agent.
 zstd = { version = "0.13", default-features = false }

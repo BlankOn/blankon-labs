@@ -31,7 +31,7 @@ So:
 
 ```
  ┌───────────────────────────────┐        ┌──────────────────────────────────┐
- │ bblabsmaster (GTK4 + libadwaita) │        │ bblabsmasterd (daemon, root)        │
+ │ blankonlabs-master (GTK4 + libadwaita) │        │ blankonlabs-masterd (daemon, root)        │
  │ runs as the desktop user      │ ◀────▶ │ systemd service, always running  │
  │ room map, jobs, users         │  Unix  │ node connections (gRPC + mTLS)   │
  │ VM screen + snapshot UI       │ socket │ job queue, scheduler, SQLite     │
@@ -40,11 +40,11 @@ So:
                                           └──────────────────────────────────┘
 ```
 
-- **`bblabsmasterd`** owns all state and does all privileged work. It is a
+- **`blankonlabs-masterd`** owns all state and does all privileged work. It is a
   systemd service and talks to the agents.
-- **`bblabsmaster`** is a client over a Unix socket on the same PC. It holds no
+- **`blankonlabs-master`** is a client over a Unix socket on the same PC. It holds no
   state of its own.
-- **`bblabsctl`** (CLI) is another client of the same API. It's useful for
+- **`blankonlabs-ctl`** (CLI) is another client of the same API. It's useful for
   scripting and as a fallback.
 
 **Many teachers, one PC.** Teachers take turns at the master PC. The app has
@@ -164,7 +164,7 @@ doesn't, with the reason in the tooltip; grey: connecting), and three tabs:
 
 Snapshots are shown by "VM title — snapshot name" everywhere
 (`gui/src/deploy.rs`, `image_label`); the ids (`<vm>-v<n>`) only appear in
-`bblabsctl` and in messages written by agents.
+`blankonlabs-ctl` and in messages written by agents.
 
 ## 6. Why GTK4 + libadwaita instead of GPUI
 
@@ -201,7 +201,7 @@ Costs to keep in mind:
 | QEMU control | a QMP client crate, or a small one of our own (QMP is JSON over a socket) |
 | D-Bus (systemd, logind, QEMU display) | `zbus` (pure Rust) |
 | gRPC (daemon ↔ agents) | `tonic` with `rustls` |
-| App ↔ daemon | `tonic` over a Unix socket, so it's the same API as `bblabsctl` |
+| App ↔ daemon | `tonic` over a Unix socket, so it's the same API as `blankonlabs-ctl` |
 | SQLite | `rusqlite` or `sqlx` |
 | Async runtime | `tokio` in the daemon and agent; in the app, bridged to the GLib main loop |
 | btrfs | call `btrfs` from `btrfs-progs` as a subprocess at first |
@@ -213,10 +213,10 @@ crates/
   proto/        gRPC definitions shared by all
   jobs/         job types, validation, signing
   btrfs/        btrfs and layout helpers (used by agent and daemon)
-  agent/        bblabsagent (node)
-  masterd/      bblabsmasterd (daemon)
-  master-gui/   bblabsmaster (GTK4 + libadwaita app)
-  ctl/          bblabsctl (CLI)
+  agent/        blankonlabs-agent (node)
+  masterd/      blankonlabs-masterd (daemon)
+  master-gui/   blankonlabs-master (GTK4 + libadwaita app)
+  ctl/          blankonlabs-ctl (CLI)
 ```
 
 ## 8. Spike plan (before anything else)

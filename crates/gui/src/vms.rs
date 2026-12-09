@@ -6,8 +6,8 @@ use crate::ui::Ui;
 use crate::vnc::VncView;
 use adw::prelude::*;
 use gtk::{gio, glib};
-use bblabsproto::vm_action_request::Action;
-use bblabsproto::{CreateVmRequest, DeployInfo, VersionInfo, VersionState, VmInfo, VmState};
+use blankonlabs_proto::vm_action_request::Action;
+use blankonlabs_proto::{CreateVmRequest, DeployInfo, VersionInfo, VersionState, VmInfo, VmState};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -368,7 +368,7 @@ fn vm_group(v: &VmInfo, deploy: Option<DeployInfo>, versions: Vec<VersionInfo>, 
 
     // A finished deploy is on the Deployments page; here only one that is
     // going on or failed.
-    if let Some(d) = deploy.filter(|d| d.state() != bblabsproto::DeployState::Done) {
+    if let Some(d) = deploy.filter(|d| d.state() != blankonlabs_proto::DeployState::Done) {
         let row = adw::ActionRow::builder()
             .title(crate::deploy::state_title(&d))
             .subtitle(crate::deploy::summary(&d))
@@ -484,7 +484,7 @@ fn vm_group(v: &VmInfo, deploy: Option<DeployInfo>, versions: Vec<VersionInfo>, 
 
 fn call<F, Fut, T>(ui: &Rc<Ui>, what: &'static str, f: F, done: impl FnOnce(&Rc<Ui>, T) + 'static)
 where
-    F: FnOnce(bblabsclient::Client) -> Fut + Send + 'static,
+    F: FnOnce(blankonlabs_client::Client) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = anyhow::Result<T>> + Send + 'static,
     T: Send + 'static,
 {

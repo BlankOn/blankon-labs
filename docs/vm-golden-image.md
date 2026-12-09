@@ -19,7 +19,7 @@ The key move: **the VM's disk uses the same btrfs layout as a real node**
 really is just another node, one that happens to be virtual. Then:
 
 ```
- Teacher (bblabsmaster app)          MASTER (bblabsmasterd)                 NODES
+ Teacher (blankonlabs-master app)          MASTER (blankonlabs-masterd)                 NODES
  ───────────────────────    ───────────────────────────────          ───────
  "Edit lab image" ───────▶  start VM (QEMU/KVM via QMP)
  VM screen in the app  ◀──▶ VM disk: raw file, btrfs inside
@@ -40,7 +40,7 @@ and resets all stay exactly as designed.
 
 ### 3.1 VM hosting on the master
 
-- **QEMU/KVM, driven directly over QMP by `bblabsmasterd`.** No libvirt: the
+- **QEMU/KVM, driven directly over QMP by `blankonlabs-masterd`.** No libvirt: the
   daemon only needs start, stop, pause, and display connections, and QMP gives
   all of that without another daemon. The master needs a CPU with KVM support
   and enough RAM for the VMs teachers edit at the same time (for example 4 GB
@@ -93,8 +93,8 @@ too, so it can produce an **incremental** send stream.
 
 **Filesystem UUIDs:** the VM disk's btrfs has a different UUID from each
 node's. So `/etc/fstab` in images must mount by **label**
-(`LABEL=bblabsroot,subvol=@home`), never by UUID. The installer, `adopt`, and the
-VM template all label the filesystem `bblabsroot`.
+(`LABEL=blankonlabs-root,subvol=@home`), never by UUID. The installer, `adopt`, and the
+VM template all label the filesystem `blankonlabs-root`.
 
 **Duplicate UUID gotcha on the master:** reflink copies of a VM disk carry the
 same btrfs UUID. Mounting two filesystems with the same UUID at once confuses
@@ -233,13 +233,13 @@ special cases.
 
 A VM can run Debian (and systems made from it, such as BlankOn), Fedora or
 openSUSE. The lab computers themselves are still adopted from a Debian
-install (`bblabsagent adopt`); after that they can run an image of any of the
+install (`blankonlabs-agent adopt`); after that they can run an image of any of the
 three, because the computer's boot loader, disk layout and identity are the
 node's own and only the system changes.
 
 An image is **one btrfs subvolume** that a node starts as
 `/<subvolume>/vmlinuz` + `/<subvolume>/initrd.img` with
-`root=LABEL=bblabsroot rootflags=subvol=@`. The three installers don't produce
+`root=LABEL=blankonlabs-root rootflags=subvol=@`. The three installers don't produce
 that in the same way:
 
 | | Debian | Fedora | openSUSE |
@@ -273,7 +273,7 @@ What the master does when a snapshot is taken (`capture.rs`):
    `/boot` partition is fine as long as the kernel is also in
    `/usr/lib/modules` (Fedora).
 
-What each node does when it switches to such an image (`bblabsagent`,
+What each node does when it switches to such an image (`blankonlabs-agent`,
 `boot.rs`), before the restart:
 
 1. Runs the image's own `dracut --no-hostonly` (inside the image, for the

@@ -2,11 +2,11 @@
 Description=BlankOn Labs master
 After=network-online.target
 Wants=network-online.target
-# Created by `bblabsmasterd setup` (or `bblabsmasterd init --name <address>`).
-ConditionPathExists=/var/lib/bblabsmaster/ca.key
+# Created by `blankonlabs-masterd setup` (or `blankonlabs-masterd init --name <address>`).
+ConditionPathExists=/var/lib/blankonlabs-master/ca.key
 
 [Service]
-ExecStart=@SBINDIR@/bblabsmasterd serve
+ExecStart=@SBINDIR@/blankonlabs-masterd serve
 Restart=on-failure
 RestartSec=1
 # The daemon checks itself every two seconds (its tasks run, its database
@@ -17,11 +17,11 @@ NotifyAccess=main
 # VMs (QEMU) keep running when the daemon stops or restarts; the next one
 # takes them over.
 KillMode=process
-# Runs as root. Anyone may open the admin socket in /run/bblabsmaster; the
-# daemon serves only root and the bblabsmaster group.
-StateDirectory=bblabsmaster
+# Runs as root. Anyone may open the admin socket in /run/blankonlabs-master; the
+# daemon serves only root and the blankonlabs-master group.
+StateDirectory=blankonlabs-master
 StateDirectoryMode=0700
-RuntimeDirectory=bblabsmaster
+RuntimeDirectory=blankonlabs-master
 RuntimeDirectoryMode=0755
 
 [Install]

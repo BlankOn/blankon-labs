@@ -1,7 +1,7 @@
-//! bblabsmaster: the BlankOn Labs desktop app for teachers and admins.
+//! blankonlabs-master: the BlankOn Labs desktop app for teachers and admins.
 //!
-//! Talks to bblabsmasterd over its admin socket ($BBLABSMASTER_SOCKET or
-//! /run/bblabsmaster/bblabsmaster.sock).
+//! Talks to blankonlabs-masterd over its admin socket ($BLANKONLABS_MASTER_SOCKET or
+//! /run/blankonlabs-master/blankonlabs-master.sock).
 
 mod actions;
 mod deploy;

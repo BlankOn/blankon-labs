@@ -1,4 +1,4 @@
-Package: bblabsagent
+Package: blankonlabs-agent
 Version: @VERSION@
 Section: admin
 Priority: optional
@@ -9,8 +9,8 @@ Recommends: udpcast
 Conflicts: labagent
 Replaces: labagent
 Description: BlankOn Labs agent for lab computers
- Turns a computer into a BlankOn Labs node (bblabsagent adopt), joins it to the
- master (bblabsagent enroll --pin ...), and then resets it, installs system
+ Turns a computer into a BlankOn Labs node (blankonlabs-agent adopt), joins it to the
+ master (blankonlabs-agent enroll --pin ...), and then resets it, installs system
  images and reboots it as the master asks.
  .
- The program is one static file, /usr/bin/bblabsagent.
+ The program is one static file, /usr/bin/blankonlabs-agent.

@@ -1,5 +1,5 @@
 [package]
-name = "bblabsctl"
+name = "blankonlabs-ctl"
 description = "Command-line tool for the BlankOn Labs master"
 edition.workspace = true
 license.workspace = true
@@ -9,6 +9,6 @@ version.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 tokio.workspace = true
-bblabsproto.workspace = true
-bblabsclient.workspace = true
+blankonlabs-proto.workspace = true
+blankonlabs-client.workspace = true
 libc = "0.2"

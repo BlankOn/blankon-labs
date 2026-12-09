@@ -41,8 +41,8 @@ pub fn init(dir: &Path, names: &[String]) -> Result<()> {
     let ca_cert = ca.self_signed(&ca_key)?;
 
     let server_key = KeyPair::generate()?;
-    let mut all = vec![bblabsproto::MASTER_TLS_NAME.to_string()];
-    all.extend(names.iter().filter(|n| *n != bblabsproto::MASTER_TLS_NAME).cloned());
+    let mut all = vec![blankonlabs_proto::MASTER_TLS_NAME.to_string()];
+    all.extend(names.iter().filter(|n| *n != blankonlabs_proto::MASTER_TLS_NAME).cloned());
     let mut server = CertificateParams::new(all)?;
     server.distinguished_name = dn("BlankOn Labs master");
     server.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
@@ -76,7 +76,7 @@ fn dn(cn: &str) -> DistinguishedName {
 
 fn read(dir: &Path, name: &str) -> Result<String> {
     let p = dir.join(name);
-    std::fs::read_to_string(&p).with_context(|| format!("reading {} (run `bblabsmasterd init`?)", p.display()))
+    std::fs::read_to_string(&p).with_context(|| format!("reading {} (run `blankonlabs-masterd init`?)", p.display()))
 }
 
 pub fn load(dir: &Path) -> Result<Pki> {
@@ -89,11 +89,11 @@ pub fn load(dir: &Path) -> Result<Pki> {
     let server_key_pem = read(dir, SERVER_KEY)?;
     let mut pki = Pki { ca_cert, ca_key, ca_pem, server_pem, server_key_pem };
 
-    // Agents check the name "bblabsmaster", whatever address they use. A CA
+    // Agents check the name "blankonlabs-master", whatever address they use. A CA
     // made before that gets a new server certificate (same key) once.
     let mut names = pki.server_names();
-    if !names.iter().any(|n| n == bblabsproto::MASTER_TLS_NAME) {
-        names.insert(0, bblabsproto::MASTER_TLS_NAME.to_string());
+    if !names.iter().any(|n| n == blankonlabs_proto::MASTER_TLS_NAME) {
+        names.insert(0, blankonlabs_proto::MASTER_TLS_NAME.to_string());
         let key = KeyPair::from_pem(&pki.server_key_pem)?;
         let mut server = CertificateParams::new(names)?;
         server.distinguished_name = dn("BlankOn Labs master");
@@ -212,7 +212,7 @@ mod tests {
         let der = CertificateDer::from_pem_slice(cert_pem.as_bytes()).unwrap();
         assert_eq!(node_id_from_cert(&der).as_deref(), Some("node-1234"));
         assert!(init(dir.path(), &[]).is_err(), "must not overwrite an existing CA");
-        assert_eq!(pki.server_names(), vec!["bblabsmaster".to_string(), "10.0.2.2".to_string(), "localhost".to_string()]);
+        assert_eq!(pki.server_names(), vec!["blankonlabs-master".to_string(), "10.0.2.2".to_string(), "localhost".to_string()]);
 
         let (cert, key) = pki.issue_teacher("budi").unwrap();
         assert!(key.contains("BEGIN PRIVATE KEY"));

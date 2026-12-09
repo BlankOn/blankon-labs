@@ -6,13 +6,13 @@ namespace BlankOnLabs.Core.Connection;
 
 /// <summary>
 /// TLS to the master's Admin service: trust only the lab CA, require the
-/// name "bblabsmaster" in the server certificate (whatever address is dialled,
+/// name "blankonlabs-master" in the server certificate (whatever address is dialled,
 /// like agents do), and present the teacher's certificate.
 /// </summary>
 public static class MasterTls
 {
     /// <summary>The DNS name every master certificate carries.</summary>
-    public const string ServerName = "bblabsmaster";
+    public const string ServerName = "blankonlabs-master";
 
     private const string ServerAuthOid = "1.3.6.1.5.5.7.3.1";
 

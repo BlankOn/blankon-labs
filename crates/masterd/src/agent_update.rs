@@ -1,12 +1,12 @@
 //! Keeping agents up to date: the master has the agent program it was
-//! installed with (next to bblabsmasterd, or --agent-binary). An agent whose
+//! installed with (next to blankonlabs-masterd, or --agent-binary). An agent whose
 //! program differs (Facts.agent_sha256) gets an UpdateAgent job when it
 //! connects, and fetches the program with Node.FetchAgent.
 
 use crate::app::{log, App};
 use crate::db::Node;
 use anyhow::Result;
-use bblabsproto::{job, AgentStatus, Job, JobState, UpdateAgent};
+use blankonlabs_proto::{job, AgentStatus, Job, JobState, UpdateAgent};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::SystemTime;
@@ -22,13 +22,13 @@ pub struct Program {
     pub hex: String,
 }
 
-/// Where the agent program is by default: next to bblabsmasterd (make install
+/// Where the agent program is by default: next to blankonlabs-masterd (make install
 /// puts both in the same directory).
 pub fn default_path() -> PathBuf {
     std::env::current_exe()
         .ok()
-        .and_then(|p| p.parent().map(|d| d.join("bblabsagent")))
-        .unwrap_or_else(|| PathBuf::from("/usr/local/sbin/bblabsagent"))
+        .and_then(|p| p.parent().map(|d| d.join("blankonlabs-agent")))
+        .unwrap_or_else(|| PathBuf::from("/usr/local/sbin/blankonlabs-agent"))
 }
 
 static CACHE: Mutex<Option<(PathBuf, SystemTime, u64, Program)>> = Mutex::new(None);
@@ -45,7 +45,7 @@ pub fn program(path: &Path) -> Option<Program> {
         }
     }
     let data = std::fs::read(path).ok()?;
-    let mut h = bblabsproto::stream::Hasher::default();
+    let mut h = blankonlabs_proto::stream::Hasher::default();
     h.update(&data);
     let sha256 = h.finish();
     let prog = Program {
@@ -107,7 +107,7 @@ pub fn check(app: &App, node_id: &str) -> Result<()> {
     let job = Job { kind: Some(job::Kind::UpdateAgent(UpdateAgent { size: prog.size, sha256: prog.sha256.to_vec() })) };
     let id = app.db().add_job(node_id, &job)?;
     log(format!("{}: agent {} differs from {}; updating it (job {id})", node.name, short(theirs), short(&prog.hex)));
-    app.emit(bblabsproto::event::Kind::Jobs);
+    app.emit(blankonlabs_proto::event::Kind::Jobs);
     Ok(())
 }
 
@@ -122,7 +122,7 @@ mod tests {
     #[test]
     fn reads_and_caches_the_program() {
         let d = tempfile::tempdir().unwrap();
-        let p = d.path().join("bblabsagent");
+        let p = d.path().join("blankonlabs-agent");
         assert!(program(&p).is_none());
         std::fs::write(&p, b"abc").unwrap();
         let a = program(&p).unwrap();

@@ -123,7 +123,7 @@
 <section id="what">
   <div class="wrap">
     <h2>Yang sudah bisa dilakukan</h2>
-    <p class="intro">Aplikasi desktop di komputer induk (GTK, untuk Linux) dan perintah <code>bblabsctl</code> yang melakukan hal yang sama dari terminal.</p>
+    <p class="intro">Aplikasi desktop di komputer induk (GTK, untuk Linux) dan perintah <code>blankonlabs-ctl</code> yang melakukan hal yang sama dari terminal.</p>
 
     <div class="facts">
       <div>
@@ -234,17 +234,17 @@ $ sudo btrfs subvolume list /
         <h3>Di komputer induk</h3>
 <pre>$ make
 $ sudo make install</pre>
-        <p>Ini memasang layanan, aplikasi, dan <code>bblabsctl</code>, membuat otoritas sertifikat milik lab, dan mengizinkan akun Anda mengelola lab. Setelah itu buka <strong>BlankOn Labs</strong> dari menu aplikasi.</p>
+        <p>Ini memasang layanan, aplikasi, dan <code>blankonlabs-ctl</code>, membuat otoritas sertifikat milik lab, dan mengizinkan akun Anda mengelola lab. Setelah itu buka <strong>BlankOn Labs</strong> dari menu aplikasi.</p>
       </div>
       <div>
         <h3>Di tiap komputer lab</h3>
 <pre><span class="c"># di komputer induk: buat paket agen lalu salin</span>
 $ make deb
-$ scp target/bblabsagent_*.deb user@pc-01:/tmp/
+$ scp target/blankonlabs-agent_*.deb user@pc-01:/tmp/
 
 <span class="c"># di komputer lab: pasang, lalu bergabung dengan PIN dari aplikasi</span>
-$ sudo dpkg -i /tmp/bblabsagent_*.deb
-$ sudo bblabsagent enroll --pin 482913</pre>
+$ sudo dpkg -i /tmp/blankonlabs-agent_*.deb
+$ sudo blankonlabs-agent enroll --pin 482913</pre>
         <p>Komputer diperiksa lebih dulu dan tidak ada yang berubah sebelum Anda menyetujuinya. Setelah itu disknya ditata ulang, komputer menyala ulang sekali, lalu muncul di aplikasi. Selanjutnya komputer induk yang menjaga agennya tetap mutakhir.</p>
       </div>
     </div>

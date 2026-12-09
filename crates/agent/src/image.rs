@@ -11,8 +11,8 @@ use crate::layout::image_path;
 use crate::reset;
 use crate::run::{output, Runner};
 use anyhow::{anyhow, bail, Context, Result};
-use bblabsproto::stream::{Cipher, Hasher};
-use bblabsproto::{install_image::Switch, InstallImage, Multicast};
+use blankonlabs_proto::stream::{Cipher, Hasher};
+use blankonlabs_proto::{install_image::Switch, InstallImage, Multicast};
 use std::collections::HashSet;
 use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -36,7 +36,7 @@ fn image_name(text: &str) -> String {
 
 /// Where the stream comes from.
 pub enum Source {
-    /// A local file (`bblabsagent image install`).
+    /// A local file (`blankonlabs-agent image install`).
     File(PathBuf),
     /// The network: multicast if the job says so, else (or after that fails)
     /// FetchImage on the master connection, when there is one.
@@ -236,15 +236,15 @@ impl Drop for ChildReader {
 /// Node.FetchImage from offset 0, as a blocking reader (runs on a blocking thread).
 struct FetchReader {
     handle: tokio::runtime::Handle,
-    stream: tonic::Streaming<bblabsproto::ImageChunk>,
+    stream: tonic::Streaming<blankonlabs_proto::ImageChunk>,
     buf: Vec<u8>,
     pos: usize,
 }
 
 impl FetchReader {
     fn open(handle: tokio::runtime::Handle, channel: tonic::transport::Channel, stream: &str) -> Result<FetchReader> {
-        let req = bblabsproto::FetchImageRequest { stream: stream.to_string(), offset: 0 };
-        let mut client = bblabsproto::node_client::NodeClient::new(channel);
+        let req = blankonlabs_proto::FetchImageRequest { stream: stream.to_string(), offset: 0 };
+        let mut client = blankonlabs_proto::node_client::NodeClient::new(channel);
         let resp = handle
             .block_on(tokio::time::timeout(Duration::from_secs(60), client.fetch_image(req)))
             .map_err(|_| anyhow!("the master didn't answer FetchImage within 60 s"))?
@@ -601,7 +601,7 @@ pub struct Packed {
 
 /// zstd-compresses and encrypts `src` into `out` with a new key.
 fn pack_stream(src: &mut dyn Read, out: impl Write) -> Result<Packed> {
-    let (key, nonce) = bblabsproto::stream::new_key();
+    let (key, nonce) = blankonlabs_proto::stream::new_key();
     let cipher = Cipher::new(&key, &nonce).map_err(|e| anyhow!(e))?;
     let enc = Encrypt { inner: out, cipher, hasher: Hasher::default(), n: 0, buf: Vec::new() };
     let mut z = zstd::stream::write::Encoder::new(enc, 3)?;
@@ -686,7 +686,7 @@ mod tests {
     fn pipeline_round_trip() {
         let plain = plain();
         let (job, file) = job_for(&plain);
-        assert_eq!(hex(&bblabsproto::stream::Hasher::default().finish()).len(), 64);
+        assert_eq!(hex(&blankonlabs_proto::stream::Hasher::default().finish()).len(), 64);
         let mut out = Vec::new();
         let mut last = 0;
         pipe(&mut Trickle(file, 0), &mut out, &job, &mut |n| last = n).unwrap();
@@ -793,7 +793,7 @@ mod tests {
         assert_eq!(route_dev("garbage"), None);
         assert_eq!(received_names("At subvol test-v1\n"), ["test-v1"]);
         assert_eq!(received_names("At snapshot test-v2\nsomething\n"), ["test-v2"]);
-        assert_eq!(image_name("# made by bblabsmasterd\nname=image-1-v3\nbase=x\n"), "image-1-v3");
+        assert_eq!(image_name("# made by blankonlabs-masterd\nname=image-1-v3\nbase=x\n"), "image-1-v3");
         assert_eq!(image_name("name=\"image-1-v3\"\n"), "image-1-v3");
         assert_eq!(image_name("other=1\n"), "");
         assert_eq!(unhex(&hex(&[0, 1, 0xab, 0xff])).unwrap(), [0, 1, 0xab, 0xff]);

@@ -1,16 +1,16 @@
 //! The agent's side of the master connection (gRPC `Node` service): joining
-//! with a PIN, then staying connected and running jobs (`bblabsagent run`, from
-//! bblabsagent.service).
+//! with a PIN, then staying connected and running jobs (`blankonlabs-agent run`, from
+//! blankonlabs-agent.service).
 //!
-//! The identity lives in /var/lib/bblabsagent/identity on `@agent`, so a node
+//! The identity lives in /var/lib/blankonlabs-agent/identity on `@agent`, so a node
 //! keeps it across system resets and image switches.
 
 use crate::layout::STATE_DIR;
 use crate::run::Runner;
 use crate::{facts, image, reset};
 use anyhow::{anyhow, bail, Context, Result};
-use bblabsproto::node_client::NodeClient;
-use bblabsproto::{
+use blankonlabs_proto::node_client::NodeClient;
+use blankonlabs_proto::{
     agent_msg, job, master_msg, pair_msg, pair_reply, pairing, AgentMsg, Hello, Job, JobState, JobUpdate, PairFinish,
     PairMsg, PairStart, MASTER_PORT, MASTER_TLS_NAME, PROTOCOL_VERSION,
 };
@@ -161,7 +161,7 @@ struct Joined {
 }
 
 /// One pairing attempt with the master at host:pair_port.
-async fn pair(host: &str, pair_port: u16, pin: &str, facts: bblabsproto::Facts) -> Result<Joined, PairError> {
+async fn pair(host: &str, pair_port: u16, pin: &str, facts: blankonlabs_proto::Facts) -> Result<Joined, PairError> {
     let ch = Endpoint::from_shared(format!("http://{}:{pair_port}", url_host(host)))?
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(30))
@@ -266,7 +266,7 @@ pub async fn enroll(pin: &str, master: Option<&str>, force: bool) -> Result<()> 
         match pair(&host, port, pin, facts.clone()).await {
             Ok(j) => {
                 save_identity(&j)?;
-                println!("This computer joined {} as {}. bblabsagent.service connects to the master.", j.room, j.node_name);
+                println!("This computer joined {} as {}. blankonlabs-agent.service connects to the master.", j.room, j.node_name);
                 return Ok(());
             }
             Err(PairError::WrongPin) => wrong_pin = true,
@@ -324,7 +324,7 @@ pub async fn run_forever() -> Result<()> {
         match Identity::load() {
             Ok(None) => {
                 if !said_waiting {
-                    eprintln!("not enrolled yet; run `bblabsagent enroll`. Waiting.");
+                    eprintln!("not enrolled yet; run `blankonlabs-agent enroll`. Waiting.");
                     said_waiting = true;
                 }
                 tokio::time::sleep(Duration::from_secs(5)).await;

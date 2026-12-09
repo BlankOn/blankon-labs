@@ -5,7 +5,7 @@
 
 use crate::layout::AGENT_BIN;
 use anyhow::{bail, Context, Result};
-use bblabsproto::stream::Hasher;
+use blankonlabs_proto::stream::Hasher;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::time::Duration;
@@ -39,7 +39,7 @@ fn hex(b: &[u8]) -> String {
 /// Fetches, checks and installs the master's agent. Returns the message for
 /// the job; the caller restarts the agent.
 pub fn update(
-    job: &bblabsproto::UpdateAgent,
+    job: &blankonlabs_proto::UpdateAgent,
     handle: &tokio::runtime::Handle,
     ch: tonic::transport::Channel,
     report: &dyn Fn(u32, &str),
@@ -56,16 +56,16 @@ pub fn update(
     }
     report(0, "Downloading the new agent");
     let data = fetch(job, handle, ch)?;
-    // The program the service runs: /usr/bin/bblabsagent, or /usr/local/sbin
+    // The program the service runs: /usr/bin/blankonlabs-agent, or /usr/local/sbin
     // on a computer adopted before the agent moved.
     let own = std::env::current_exe().unwrap_or_else(|_| AGENT_BIN.into());
     install(&data, &job.sha256, &own)?;
     Ok(format!("updated the agent to {}; restarting it", &want[..12]))
 }
 
-fn fetch(job: &bblabsproto::UpdateAgent, handle: &tokio::runtime::Handle, ch: tonic::transport::Channel) -> Result<Vec<u8>> {
-    let mut client = bblabsproto::node_client::NodeClient::new(ch);
-    let req = bblabsproto::FetchAgentRequest { sha256: job.sha256.clone() };
+fn fetch(job: &blankonlabs_proto::UpdateAgent, handle: &tokio::runtime::Handle, ch: tonic::transport::Channel) -> Result<Vec<u8>> {
+    let mut client = blankonlabs_proto::node_client::NodeClient::new(ch);
+    let req = blankonlabs_proto::FetchAgentRequest { sha256: job.sha256.clone() };
     handle.block_on(async {
         let mut stream = tokio::time::timeout(Duration::from_secs(60), client.fetch_agent(req))
             .await
@@ -104,7 +104,7 @@ fn install(data: &[u8], sha256: &[u8], dest: &Path) -> Result<()> {
         bail!("the downloaded agent is damaged: its sha256 doesn't match");
     }
     let dir = dest.parent().context("agent path has no directory")?;
-    let tmp = dir.join(".bblabsagent.new");
+    let tmp = dir.join(".blankonlabs-agent.new");
     let _ = std::fs::remove_file(&tmp);
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -140,7 +140,7 @@ mod tests {
     #[test]
     fn installs_only_a_checked_program_that_runs() {
         let d = tempfile::tempdir().unwrap();
-        let dest = d.path().join("bblabsagent");
+        let dest = d.path().join("blankonlabs-agent");
         std::fs::write(&dest, b"old").unwrap();
         let good = b"#!/bin/sh\nexit 0\n".to_vec();
         let sum = |b: &[u8]| {
@@ -154,7 +154,7 @@ mod tests {
         assert_eq!(std::fs::read(&dest).unwrap(), b"old");
         install(&good, &sum(&good), &dest).unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), good);
-        assert!(!d.path().join(".bblabsagent.new").exists());
+        assert!(!d.path().join(".blankonlabs-agent.new").exists());
         assert_eq!(own_sha256().len(), 64);
     }
 }

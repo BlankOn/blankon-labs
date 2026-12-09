@@ -1,16 +1,16 @@
-//! bblabsctl: command-line tool for the BlankOn Labs master.
+//! blankonlabs-ctl: command-line tool for the BlankOn Labs master.
 
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
-use bblabsclient::{Client, Target};
-use bblabsproto::{Job, JobInfo, JobState};
+use blankonlabs_client::{Client, Target};
+use blankonlabs_proto::{Job, JobInfo, JobState};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Parser)]
-#[command(name = "bblabsctl", version, about = "Manage BlankOn Labs nodes")]
+#[command(name = "blankonlabs-ctl", version, about = "Manage BlankOn Labs nodes")]
 struct Cli {
-    /// Master admin socket (default: $BBLABSMASTER_SOCKET or /run/bblabsmaster/bblabsmaster.sock).
+    /// Master admin socket (default: $BLANKONLABS_MASTER_SOCKET or /run/blankonlabs-master/blankonlabs-master.sock).
     #[arg(long, global = true)]
     socket: Option<String>,
     #[command(subcommand)]
@@ -226,13 +226,13 @@ impl TargetArgs {
 
 #[tokio::main]
 async fn main() {
-    // Exit quietly when output goes to a closed pipe (`bblabsctl jobs | head`).
+    // Exit quietly when output goes to a closed pipe (`blankonlabs-ctl jobs | head`).
     // SAFETY: setting a signal disposition at startup, before other threads.
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
     if let Err(e) = run().await {
-        eprintln!("bblabsctl: {e:#}");
+        eprintln!("blankonlabs-ctl: {e:#}");
         std::process::exit(1);
     }
 }
@@ -250,21 +250,21 @@ fn ago(t: i64) -> String {
     }
 }
 
-fn print_pin(p: &bblabsproto::PinInfo) {
+fn print_pin(p: &blankonlabs_proto::PinInfo) {
     let left = (p.expires_at - SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)) / 60;
     println!("Adding computers to {}: PIN {}  ({} added, {left} min left)", p.room, p.pin, p.added);
-    println!("On each computer: sudo bblabsagent enroll --pin {}", p.pin);
+    println!("On each computer: sudo blankonlabs-agent enroll --pin {}", p.pin);
 }
 
 async fn run() -> Result<()> {
     let cli = Cli::parse();
-    let socket = cli.socket.map(PathBuf::from).unwrap_or_else(bblabsclient::default_socket);
+    let socket = cli.socket.map(PathBuf::from).unwrap_or_else(blankonlabs_client::default_socket);
     let c = Client::connect(socket).await?;
     match cli.cmd {
         Cmd::Nodes => {
             let nodes = c.nodes().await?;
             if nodes.is_empty() {
-                println!("No nodes yet. Start adding computers with `bblabsctl add --room <room>`.");
+                println!("No nodes yet. Start adding computers with `blankonlabs-ctl add --room <room>`.");
             }
             println!(
                 "{:<10} {:<8} {:<8} {:<14} {:<10} {:<10} {:<14} {:<9} USERS",
@@ -274,11 +274,11 @@ async fn run() -> Result<()> {
                 let f = n.facts.clone().unwrap_or_default();
                 let state = if n.online { "online".to_string() } else { format!("off {}", ago(n.last_seen)) };
                 let agent = match n.agent() {
-                    bblabsproto::AgentStatus::Current => "current",
-                    bblabsproto::AgentStatus::Updating => "updating",
-                    bblabsproto::AgentStatus::Outdated => "outdated",
-                    bblabsproto::AgentStatus::TooOld => "too old",
-                    bblabsproto::AgentStatus::Unspecified => "-",
+                    blankonlabs_proto::AgentStatus::Current => "current",
+                    blankonlabs_proto::AgentStatus::Updating => "updating",
+                    blankonlabs_proto::AgentStatus::Outdated => "outdated",
+                    blankonlabs_proto::AgentStatus::TooOld => "too old",
+                    blankonlabs_proto::AgentStatus::Unspecified => "-",
                 };
                 println!(
                     "{:<10} {:<8} {:<8} {:<14} {:<10} {:<10} {:<14} {:<9} {}",
@@ -304,7 +304,7 @@ async fn run() -> Result<()> {
         }
         Cmd::Pin { stop: false } => match c.pin().await? {
             Some(p) => print_pin(&p),
-            None => println!("Not adding computers. Start with `bblabsctl add --room <room>`."),
+            None => println!("Not adding computers. Start with `blankonlabs-ctl add --room <room>`."),
         },
         Cmd::Edit { name, new_name, room } => {
             if new_name.is_none() && room.is_none() {
@@ -325,7 +325,7 @@ async fn run() -> Result<()> {
         Cmd::Vms => {
             let vms = c.vms().await?;
             if vms.is_empty() {
-                println!("No virtual machines. Create one with `bblabsctl vm create`.");
+                println!("No virtual machines. Create one with `blankonlabs-ctl vm create`.");
             }
             for v in vms {
                 println!(
@@ -344,10 +344,10 @@ async fn run() -> Result<()> {
             }
         }
         Cmd::Vm { cmd } => {
-            use bblabsproto::vm_action_request::Action;
+            use blankonlabs_proto::vm_action_request::Action;
             match cmd {
                 VmCmd::Create { name, id, iso, import, memory, cpus, disk } => {
-                    let req = bblabsproto::CreateVmRequest {
+                    let req = blankonlabs_proto::CreateVmRequest {
                         name: id.unwrap_or_default(),
                         title: name,
                         memory_mb: memory * 1024,
@@ -400,11 +400,11 @@ async fn run() -> Result<()> {
                         .find(|x| x.vm == v.vm && x.version == v.version)
                         .context("the version vanished")?;
                     match v.state() {
-                        bblabsproto::VersionState::Ready => {
+                        blankonlabs_proto::VersionState::Ready => {
                             println!("Saved {}: {} whole, {} changes.", v.image, mb(v.full_bytes), mb(v.delta_bytes));
                             break;
                         }
-                        bblabsproto::VersionState::Failed => bail!("{}", v.message),
+                        blankonlabs_proto::VersionState::Failed => bail!("{}", v.message),
                         _ => {
                             let line = format!("  {}% {}", v.percent, v.message);
                             if line != last {
@@ -426,12 +426,12 @@ async fn run() -> Result<()> {
                 .versions()
                 .await?
                 .into_iter()
-                .filter(|v| vm.as_ref().is_none_or(|m| m == &v.vm) && v.state() != bblabsproto::VersionState::Deleted)
+                .filter(|v| vm.as_ref().is_none_or(|m| m == &v.vm) && v.state() != blankonlabs_proto::VersionState::Deleted)
             {
                 let state = match v.state() {
-                    bblabsproto::VersionState::Saving => format!("{}%", v.percent),
-                    bblabsproto::VersionState::Ready if v.available => "ready".into(),
-                    bblabsproto::VersionState::Ready => "not kept".into(),
+                    blankonlabs_proto::VersionState::Saving => format!("{}%", v.percent),
+                    blankonlabs_proto::VersionState::Ready if v.available => "ready".into(),
+                    blankonlabs_proto::VersionState::Ready => "not kept".into(),
                     _ => "failed".into(),
                 };
                 let mut extra = v.name.clone();
@@ -441,7 +441,7 @@ async fn run() -> Result<()> {
                     }
                     extra.push_str(&v.rooms_running.join(", "));
                 }
-                if v.state() == bblabsproto::VersionState::Failed {
+                if v.state() == blankonlabs_proto::VersionState::Failed {
                     extra = v.message.clone();
                 }
                 println!(
@@ -451,7 +451,7 @@ async fn run() -> Result<()> {
             }
         }
         Cmd::Deploy { vm, version, rooms, now, test_first, remove_old, wait } => {
-            let d = c.deploy(bblabsproto::DeployRequest { vm, version, rooms, reboot_now: now, test_first, remove_old }).await?;
+            let d = c.deploy(blankonlabs_proto::DeployRequest { vm, version, rooms, reboot_now: now, test_first, remove_old }).await?;
             let had = if d.already_had > 0 { format!(" ({} already have it and only switch)", d.already_had) } else { String::new() };
             println!("Deploy {}: sending {} to {}{had}.", d.id, d.image, d.rooms.join(", "));
             if wait {
@@ -464,11 +464,11 @@ async fn run() -> Result<()> {
                         println!("  {line}");
                         last = line;
                     }
-                    if matches!(d.state(), bblabsproto::DeployState::Done | bblabsproto::DeployState::Failed) {
+                    if matches!(d.state(), blankonlabs_proto::DeployState::Done | blankonlabs_proto::DeployState::Failed) {
                         break d;
                     }
                 };
-                if d.state() == bblabsproto::DeployState::Failed {
+                if d.state() == blankonlabs_proto::DeployState::Failed {
                     bail!("deploy failed");
                 }
                 let failed = c.jobs().await?.into_iter().any(|j| d.job_ids.contains(&j.id) && j.state() == JobState::Failed);
@@ -550,14 +550,14 @@ async fn run() -> Result<()> {
     Ok(())
 }
 
-fn deploy_state(d: &bblabsproto::DeployInfo) -> &'static str {
+fn deploy_state(d: &blankonlabs_proto::DeployInfo) -> &'static str {
     match d.state() {
-        bblabsproto::DeployState::Saving => "saving",
-        bblabsproto::DeployState::Testing => "testing",
-        bblabsproto::DeployState::Sending => "sending",
-        bblabsproto::DeployState::Done => "done",
-        bblabsproto::DeployState::Failed => "failed",
-        bblabsproto::DeployState::Unspecified => "?",
+        blankonlabs_proto::DeployState::Saving => "saving",
+        blankonlabs_proto::DeployState::Testing => "testing",
+        blankonlabs_proto::DeployState::Sending => "sending",
+        blankonlabs_proto::DeployState::Done => "done",
+        blankonlabs_proto::DeployState::Failed => "failed",
+        blankonlabs_proto::DeployState::Unspecified => "?",
     }
 }
 

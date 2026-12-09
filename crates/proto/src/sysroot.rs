@@ -90,7 +90,7 @@ pub enum Boot {
     Links,
     /// Fedora, openSUSE and others using dracut: no such links, and an
     /// initrd made for the machine it was built on only. Each node makes
-    /// an initrd for this kernel and the two links (`bblabsagent`).
+    /// an initrd for this kernel and the two links (`blankonlabs-agent`).
     Dracut(Kernel),
 }
 

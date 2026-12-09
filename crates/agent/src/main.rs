@@ -1,4 +1,4 @@
-//! bblabsagent: the BlankOn Labs node agent.
+//! blankonlabs-agent: the BlankOn Labs node agent.
 //!
 //! Adopts a stock Debian install into the node layout, resets the system to
 //! an image, and keeps a connection to the master to run its jobs.
@@ -23,7 +23,7 @@ use clap::{Parser, Subcommand};
 use run::Runner;
 
 #[derive(Parser)]
-#[command(name = "bblabsagent", version, about = "BlankOn Labs node agent")]
+#[command(name = "blankonlabs-agent", version, about = "BlankOn Labs node agent")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -76,7 +76,7 @@ enum Cmd {
     },
     /// List the lab masters that answer on this network.
     Discover,
-    /// Stay connected to the master and run its jobs (bblabsagent.service).
+    /// Stay connected to the master and run its jobs (blankonlabs-agent.service).
     Run,
     /// Print the facts reported to the master.
     Facts,
@@ -139,7 +139,7 @@ enum ImageCmd {
 
 #[derive(Subcommand)]
 enum AdoptCmd {
-    /// Finish adoption on the first boot (run by bblabsagent-adopt-finalize.service).
+    /// Finish adoption on the first boot (run by blankonlabs-agent-adopt-finalize.service).
     Finalize,
     /// Retire the original system once the adopted one works.
     Confirm {
@@ -166,14 +166,14 @@ enum ResetCmd {
 
 fn main() {
     if let Err(e) = real_main() {
-        eprintln!("bblabsagent: {e:#}");
+        eprintln!("blankonlabs-agent: {e:#}");
         std::process::exit(1);
     }
 }
 
 fn real_main() -> Result<()> {
     let cmd = Cli::parse().cmd;
-    // A computer adopted under the old names (labagent) moves to the new ones.
+    // A computer adopted under earlier names (labagent, bblabsagent) moves to the present ones.
     if system::is_root_user() {
         match legacy::migrate() {
             Ok(true) => {
@@ -182,7 +182,7 @@ fn real_main() -> Result<()> {
                 return Ok(());
             }
             Ok(false) => {}
-            Err(e) => eprintln!("bblabsagent: moving from the old names failed: {e:#}"),
+            Err(e) => eprintln!("blankonlabs-agent: moving from the old names failed: {e:#}"),
         }
     }
     match cmd {
@@ -285,7 +285,7 @@ fn real_main() -> Result<()> {
 }
 
 fn image_cmd(action: ImageCmd) -> Result<()> {
-    use bblabsproto::install_image::Switch;
+    use blankonlabs_proto::install_image::Switch;
     match action {
         ImageCmd::Install {
             file,
@@ -311,7 +311,7 @@ fn image_cmd(action: ImageCmd) -> Result<()> {
                 Some("now") => Switch::Now,
                 _ => Switch::Unspecified,
             };
-            let job = bblabsproto::InstallImage {
+            let job = blankonlabs_proto::InstallImage {
                 image,
                 parent: parent.unwrap_or_default(),
                 size,
@@ -321,7 +321,7 @@ fn image_cmd(action: ImageCmd) -> Result<()> {
                 switch: switch as i32,
                 prune_prefix,
                 keep,
-                multicast: multicast.map(|sender| bblabsproto::Multicast { sender, portbase }),
+                multicast: multicast.map(|sender| blankonlabs_proto::Multicast { sender, portbase }),
                 ..Default::default()
             };
             let source = match file {

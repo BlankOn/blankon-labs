@@ -1,7 +1,7 @@
 //! Capture: turning a teacher VM's disk into an image version that nodes
 //! receive (docs/vm-golden-image.md §3.3).
 //!
-//! Runs as root inside bblabsmasterd, on the disk of a VM that is off (held with
+//! Runs as root inside blankonlabs-masterd, on the disk of a VM that is off (held with
 //! `Vms::hold`). The VM's btrfs is mounted on a loop device; its system
 //! subvolume is snapshotted to `@labimages/.work-<image>`, the copy is sealed
 //! (no machine identity, no logs), frozen read-only as `@labimages/<image>`,
@@ -12,16 +12,16 @@
 //! All functions block; call them from `spawn_blocking`.
 
 use anyhow::{anyhow, bail, Context, Result};
-use bblabsproto::stream::{new_key, Cipher, Hasher, KEY_LEN, NONCE_LEN};
+use blankonlabs_proto::stream::{new_key, Cipher, Hasher, KEY_LEN, NONCE_LEN};
 use std::io::{BufReader, BufWriter, Read, Write};
-use bblabsproto::sysroot::{self, plain_dir, resolve_in, Boot};
+use blankonlabs_proto::sysroot::{self, plain_dir, resolve_in, Boot};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Where VM disks are mounted while captured.
-const MOUNT_BASE: &str = "/run/bblabsmaster/capture";
+const MOUNT_BASE: &str = "/run/blankonlabs-master/capture";
 /// Image versions inside the VM's btrfs, at the top level.
 const LABIMAGES: &str = "@labimages";
 /// Versions kept in the VM's disk (the new one and its parent included).
@@ -482,7 +482,7 @@ const EMPTIED: &[&str] = &[
     "var/cache/libdnf5",
     "var/cache/PackageKit",
     "boot/grub",
-    "var/lib/bblabsagent",
+    "var/lib/blankonlabs-agent",
     "tmp",
     "var/tmp",
     // The VM's network identity: saved connections (they can hold a fixed
@@ -1386,7 +1386,7 @@ mod tests {
             .unwrap()
             .set_len(30 << 30)
             .unwrap();
-        sh("mkfs.btrfs", &["-q", "-L", "bblabsroot", s(&fs).unwrap()]);
+        sh("mkfs.btrfs", &["-q", "-L", "blankonlabs-root", s(&fs).unwrap()]);
         let mnt = work.join("node");
         std::fs::create_dir_all(&mnt).unwrap();
         sh("mount", &["-o", "loop", s(&fs).unwrap(), s(&mnt).unwrap()]);

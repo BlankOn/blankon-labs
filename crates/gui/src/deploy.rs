@@ -10,8 +10,8 @@ use crate::rt::run;
 use crate::ui::Ui;
 use adw::prelude::*;
 use gtk::{gio, glib};
-use bblabsproto::vm_action_request::Action;
-use bblabsproto::{DeployInfo, DeployRequest, DeployState, JobState, NodeInfo, VersionInfo, VersionState, VmState};
+use blankonlabs_proto::vm_action_request::Action;
+use blankonlabs_proto::{DeployInfo, DeployRequest, DeployState, JobState, NodeInfo, VersionInfo, VersionState, VmState};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -163,14 +163,14 @@ thread_local! {
 }
 
 /// Remembers the names of the snapshots, for `image_label`.
-pub fn set_names(versions: &[VersionInfo], vms: &[bblabsproto::VmInfo]) {
+pub fn set_names(versions: &[VersionInfo], vms: &[blankonlabs_proto::VmInfo]) {
     let names = versions.iter().map(|v| (v.image.clone(), version_label(v, vms))).collect();
     NAMES.with(|n| *n.borrow_mut() = names);
 }
 
 /// "Lab Komputer — Added GIMP": the VM's title and the snapshot's name.
 /// Snapshots from before they had names: "Lab Komputer — snapshot 3".
-fn version_label(v: &VersionInfo, vms: &[bblabsproto::VmInfo]) -> String {
+fn version_label(v: &VersionInfo, vms: &[blankonlabs_proto::VmInfo]) -> String {
     let vm = vms.iter().find(|x| x.name == v.vm).map(|x| x.title.as_str()).filter(|t| !t.is_empty()).unwrap_or(&v.vm);
     if v.name.is_empty() {
         format!("{vm} — snapshot {}", v.version)
@@ -375,7 +375,7 @@ async fn prepare_and_save(ui: &Rc<Ui>, vm: &str, note: &str, status: &gtk::Label
     // An older master can't save versions: find out before shutting anything down.
     let c0 = c.clone();
     run(async move { c0.versions().await }).await?;
-    let state = |c: bblabsclient::Client, vm: String| async move {
+    let state = |c: blankonlabs_client::Client, vm: String| async move {
         let vms = c.vms().await?;
         Ok::<_, anyhow::Error>(vms.into_iter().find(|v| v.name == vm).map(|v| v.state()).unwrap_or(VmState::Off))
     };
@@ -783,7 +783,7 @@ fn go_back(ui: Rc<Ui>, room: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bblabsproto::Facts;
+    use blankonlabs_proto::Facts;
 
     fn node(images: &[&str]) -> NodeInfo {
         NodeInfo {

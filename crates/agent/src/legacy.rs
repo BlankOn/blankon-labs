@@ -1,17 +1,35 @@
-//! Computers adopted while the agent was still called "labagent": its state
-//! was mounted at /var/lib/labagent and labagent.service ran it. This moves
-//! such a computer to the present names, once, without a restart of the
-//! computer. (The filesystem label stays: see `layout::fs_label`.)
+//! Computers adopted while the agent had an earlier name ("labagent", then
+//! "bblabsagent"): its state was mounted at /var/lib/<name> and <name>.service
+//! ran it. This moves such a computer to the present names, once, without a
+//! restart of the computer. (The filesystem label stays: see `layout::fs_label`.)
 
 use crate::layout::{AGENT_BIN, STATE_DIR};
 use anyhow::{Context, Result};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-const OLD_STATE_DIR: &str = "/var/lib/labagent";
-const OLD_UNIT: &str = "labagent.service";
-const OLD_FINALIZE_UNIT: &str = "labagent-adopt-finalize.service";
-const OLD_BINS: &[&str] = &["/usr/local/sbin/labagent", "/usr/bin/labagent"];
+/// The agent's place under one earlier name.
+struct Old {
+    state_dir: &'static str,
+    unit: &'static str,
+    finalize_unit: &'static str,
+    bins: &'static [&'static str],
+}
+
+const OLD: &[Old] = &[
+    Old {
+        state_dir: "/var/lib/labagent",
+        unit: "labagent.service",
+        finalize_unit: "labagent-adopt-finalize.service",
+        bins: &["/usr/local/sbin/labagent", "/usr/bin/labagent"],
+    },
+    Old {
+        state_dir: "/var/lib/bblabsagent",
+        unit: "bblabsagent.service",
+        finalize_unit: "bblabsagent-adopt-finalize.service",
+        bins: &["/usr/local/sbin/bblabsagent", "/usr/bin/bblabsagent"],
+    },
+];
 const UNIT_DIR: &str = "/etc/systemd/system";
 
 /// Moves this computer to the present names if it still has the old ones.
@@ -21,18 +39,22 @@ pub fn migrate() -> Result<bool> {
     if !Path::new("/run/systemd/system").is_dir() {
         return Ok(false);
     }
-    move_state_dir()?;
-    move_service()
+    let mut inside = false;
+    for old in OLD {
+        move_state_dir(old)?;
+        inside |= move_service(old)?;
+    }
+    Ok(inside)
 }
 
 /// In an fstab, mounts `@agent` at the present place. None if it already is.
-fn fix_fstab(fstab: &str) -> Option<String> {
+fn fix_fstab(fstab: &str, old_dir: &str) -> Option<String> {
     let mut changed = false;
     let mut out = String::with_capacity(fstab.len() + 8);
     for line in fstab.lines() {
         let fields: Vec<&str> = line.split_whitespace().collect();
-        if !line.trim_start().starts_with('#') && fields.get(1) == Some(&OLD_STATE_DIR) {
-            out += &line.replacen(OLD_STATE_DIR, STATE_DIR, 1);
+        if !line.trim_start().starts_with('#') && fields.get(1) == Some(&old_dir) {
+            out += &line.replacen(old_dir, STATE_DIR, 1);
             changed = true;
         } else {
             out += line;
@@ -42,14 +64,15 @@ fn fix_fstab(fstab: &str) -> Option<String> {
     changed.then_some(out)
 }
 
-fn move_state_dir() -> Result<()> {
+fn move_state_dir(old: &Old) -> Result<()> {
+    let old_dir = old.state_dir;
     let fstab = std::fs::read_to_string("/etc/fstab").unwrap_or_default();
-    let Some(new) = fix_fstab(&fstab) else {
+    let Some(new) = fix_fstab(&fstab, old_dir) else {
         return Ok(());
     };
-    eprintln!("bblabsagent: moving the agent's state from {OLD_STATE_DIR} to {STATE_DIR}");
+    eprintln!("blankonlabs-agent: moving the agent's state from {old_dir} to {STATE_DIR}");
     std::fs::create_dir_all(STATE_DIR)?;
-    let tmp = "/etc/.fstab.bblabsagent";
+    let tmp = "/etc/.fstab.blankonlabs-agent";
     std::fs::write(tmp, new)?;
     std::fs::rename(tmp, "/etc/fstab").context("rewriting /etc/fstab")?;
     quiet("systemctl", &["daemon-reload"]);
@@ -57,18 +80,19 @@ fn move_state_dir() -> Result<()> {
     if !mounted && !quiet("mount", &[STATE_DIR]) {
         anyhow::bail!("couldn't mount {STATE_DIR}; /etc/fstab names it now, so a restart of this computer fixes it");
     }
-    quiet("umount", &["-l", OLD_STATE_DIR]);
-    let _ = std::fs::remove_dir(OLD_STATE_DIR);
+    quiet("umount", &["-l", old_dir]);
+    let _ = std::fs::remove_dir(old_dir);
     Ok(())
 }
 
-fn move_service() -> Result<bool> {
-    let old_unit = Path::new(UNIT_DIR).join(OLD_UNIT);
+fn move_service(old: &Old) -> Result<bool> {
+    let (old_name, old_finalize) = (old.unit, old.finalize_unit);
+    let old_unit = Path::new(UNIT_DIR).join(old_name);
     if !old_unit.exists() {
         return Ok(false);
     }
     eprintln!(
-        "bblabsagent: replacing {OLD_UNIT} with {}",
+        "blankonlabs-agent: replacing {old_name} with {}",
         crate::adopt::AGENT_UNIT
     );
     let own = std::env::current_exe().context("finding own executable")?;
@@ -82,21 +106,21 @@ fn move_service() -> Result<bool> {
         Path::new(UNIT_DIR).join(crate::adopt::AGENT_UNIT),
         crate::adopt::agent_unit(),
     )?;
-    quiet("systemctl", &["disable", OLD_UNIT, OLD_FINALIZE_UNIT]);
+    quiet("systemctl", &["disable", old_name, old_finalize]);
     let _ = std::fs::remove_file(&old_unit);
-    let _ = std::fs::remove_file(Path::new(UNIT_DIR).join(OLD_FINALIZE_UNIT));
-    for bin in OLD_BINS {
+    let _ = std::fs::remove_file(Path::new(UNIT_DIR).join(old_finalize));
+    for bin in old.bins {
         let _ = std::fs::remove_file(bin);
     }
     quiet("systemctl", &["daemon-reload"]);
     quiet("systemctl", &["enable", crate::adopt::AGENT_UNIT]);
     let inside = std::fs::read_to_string("/proc/self/cgroup")
-        .is_ok_and(|c| c.contains(&format!("/{OLD_UNIT}")));
+        .is_ok_and(|c| c.contains(&format!("/{old_name}")));
     quiet(
         "systemctl",
         &["--no-block", "start", crate::adopt::AGENT_UNIT],
     );
-    quiet("systemctl", &["--no-block", "stop", OLD_UNIT]);
+    quiet("systemctl", &["--no-block", "stop", old_name]);
     Ok(inside)
 }
 
@@ -118,11 +142,19 @@ mod tests {
         let old = "LABEL=labroot  /  btrfs  subvol=@,noatime  0  0\n\
                    # /var/lib/labagent is the agent's\n\
                    LABEL=labroot  /var/lib/labagent  btrfs  subvol=@agent,noatime  0  0\n";
-        let new = fix_fstab(old).unwrap();
+        let new = fix_fstab(old, OLD[0].state_dir).unwrap();
         assert!(new
-            .contains("LABEL=labroot  /var/lib/bblabsagent  btrfs  subvol=@agent,noatime  0  0\n"));
+            .contains("LABEL=labroot  /var/lib/blankonlabs-agent  btrfs  subvol=@agent,noatime  0  0\n"));
         assert!(new.contains("# /var/lib/labagent is the agent's\n"));
         assert!(new.contains("LABEL=labroot  /  btrfs"));
-        assert_eq!(fix_fstab(&new), None);
+        assert_eq!(fix_fstab(&new, OLD[0].state_dir), None);
+    }
+
+    #[test]
+    fn moves_the_bblabs_state_mount() {
+        let old = "LABEL=bblabsroot  /var/lib/bblabsagent  btrfs  subvol=@agent,noatime  0  0\n";
+        let new = fix_fstab(old, OLD[1].state_dir).unwrap();
+        assert_eq!(new, "LABEL=bblabsroot  /var/lib/blankonlabs-agent  btrfs  subvol=@agent,noatime  0  0\n");
+        assert_eq!(fix_fstab(old, OLD[0].state_dir), None);
     }
 }

@@ -3,17 +3,17 @@
 set -e
 if [ "$1" = configure ]; then
 	if [ -d /run/systemd/system ]; then
-		if [ -e /etc/systemd/system/labagent.service ]; then
-			# Adopted when the agent was still called labagent: any run of
+		if [ -e /etc/systemd/system/labagent.service ] || [ -e /etc/systemd/system/bblabsagent.service ]; then
+			# Adopted under an earlier name (labagent, bblabsagent): any run of
 			# the new program as root moves the computer to the new names
-			# and starts bblabsagent.service.
-			bblabsagent status >/dev/null 2>&1 || true
-		elif systemctl cat bblabsagent.service >/dev/null 2>&1; then
-			systemctl try-restart bblabsagent.service || true
+			# and starts blankonlabs-agent.service.
+			blankonlabs-agent status >/dev/null 2>&1 || true
+		elif systemctl cat blankonlabs-agent.service >/dev/null 2>&1; then
+			systemctl try-restart blankonlabs-agent.service || true
 		else
-			echo "bblabsagent: this computer isn't a BlankOn Labs node yet."
-			echo "  sudo bblabsagent adopt --check    # is it ready?"
-			echo "  sudo bblabsagent adopt            # make it one (restarts once)"
+			echo "blankonlabs-agent: this computer isn't a BlankOn Labs node yet."
+			echo "  sudo blankonlabs-agent adopt --check    # is it ready?"
+			echo "  sudo blankonlabs-agent adopt            # make it one (restarts once)"
 		fi
 	fi
 fi

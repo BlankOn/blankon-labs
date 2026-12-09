@@ -18,7 +18,7 @@
 use crate::app::{log, App};
 use crate::db::{DeployRow, DeployState, JobRow, Node, StreamRow, VersionState};
 use anyhow::{bail, Context, Result};
-use bblabsproto::{event, install_image, job, InstallImage, Job, JobState, Multicast};
+use blankonlabs_proto::{event, install_image, job, InstallImage, Job, JobState, Multicast};
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -557,7 +557,7 @@ pub fn previous_image(app: &App, room: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bblabsproto::Facts;
+    use blankonlabs_proto::Facts;
 
     fn node(name: &str, images: &[&str]) -> Node {
         Node {

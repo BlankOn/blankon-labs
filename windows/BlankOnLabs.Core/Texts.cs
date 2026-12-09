@@ -21,7 +21,7 @@ public static class Texts
     public const string ConnectBody =
         "To manage your lab from this computer, you need a connection file from your lab admin. " +
         "They make it on the master with";
-    public const string ConnectCommand = "bblabsctl teacher add <your name> --out <file>.blankonlabs";
+    public const string ConnectCommand = "blankonlabs-ctl teacher add <your name> --out <file>.blankonlabs";
     public const string ConnectAfter = "and give you the file (e.g. on a USB stick). Import it here; it is kept for your Windows account only.";
     public const string ImportButton = "Import Connection File…";
     public const string Connecting = "Connecting to the Master…";
@@ -32,7 +32,7 @@ public static class Texts
 
     public const string AddIntro =
         "You get a PIN to type on each computer. They find this computer on the network by themselves " +
-        "and join the room right away. The computers need Debian with bblabsagent, adopted into the lab layout.";
+        "and join the room right away. The computers need Debian with blankonlabs-agent, adopted into the lab layout.";
 
     /// <summary>The room to offer: the last one used, else the first one, else "Lab 1".</summary>
     public static string DefaultRoom(string? lastRoom, LabData d) =>
@@ -40,7 +40,7 @@ public static class Texts
 
     public static string PinBanner(PinInfo p) => $"Adding computers to {p.Room} — PIN {Fmt.Pin(p.Pin)}";
     public static string PinLead(PinInfo p) => $"To add a computer to {p.Room}, run this on it:";
-    public static string EnrollCommand(PinInfo p) => $"sudo bblabsagent enroll --pin {p.Pin}";
+    public static string EnrollCommand(PinInfo p) => $"sudo blankonlabs-agent enroll --pin {p.Pin}";
 
     public static string PinStatus(PinInfo p)
     {

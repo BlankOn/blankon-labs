@@ -42,7 +42,7 @@ public sealed class MasterException : Exception
         var text = s.StatusCode switch
         {
             StatusCode.Unimplemented => "The master is older than this program and can’t do this yet. Update BlankOn Labs on the master (sudo make install).",
-            StatusCode.Unavailable => "The master isn’t answering. Is bblabsmasterd running?",
+            StatusCode.Unavailable => "The master isn’t answering. Is blankonlabs-masterd running?",
             StatusCode.PermissionDenied or StatusCode.Unauthenticated => "Your account isn’t allowed to manage the labs.",
             StatusCode.DeadlineExceeded => "The master took too long to answer.",
             StatusCode.Cancelled => "Cancelled.",
@@ -74,7 +74,7 @@ public sealed class MasterException : Exception
                 case SocketException se:
                     return se.SocketErrorCode switch
                     {
-                        SocketError.ConnectionRefused => "nothing is listening there (is bblabsmasterd running, with remote access turned on?)",
+                        SocketError.ConnectionRefused => "nothing is listening there (is blankonlabs-masterd running, with remote access turned on?)",
                         SocketError.HostNotFound or SocketError.NoData or SocketError.TryAgain => "that name isn’t known on this network",
                         SocketError.TimedOut => "no answer (wrong address, or a firewall in the way)",
                         SocketError.HostUnreachable or SocketError.NetworkUnreachable => "that address can’t be reached from here",

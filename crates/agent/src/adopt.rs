@@ -13,8 +13,8 @@ use crate::system::{self, Mount};
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
 
-const FINALIZE_UNIT: &str = "bblabsagent-adopt-finalize.service";
-pub const AGENT_UNIT: &str = "bblabsagent.service";
+const FINALIZE_UNIT: &str = "blankonlabs-agent-adopt-finalize.service";
+pub const AGENT_UNIT: &str = "blankonlabs-agent.service";
 const PENDING_MARKER: &str = "adopt-pending";
 const UPDATE_GRUB: &str = "/usr/sbin/update-grub";
 const MIN_FREE_PERCENT: u64 = 30;
@@ -167,7 +167,7 @@ fn probe(r: &mut Report) -> Option<Facts> {
     }
 
     // An earlier attempt labels the filesystem before anything else.
-    let attempted = output("btrfs", &["filesystem", "label", "/"]).is_ok_and(|l| l.trim() == FS_LABEL || l.trim() == layout::OLD_FS_LABEL);
+    let attempted = output("btrfs", &["filesystem", "label", "/"]).is_ok_and(|l| l.trim() == FS_LABEL || layout::OLD_FS_LABELS.contains(&l.trim()));
     // Other subvolumes of this install, mounted in the running system.
     let others: Vec<(String, String)> = system::mounts()
         .unwrap_or_default()
@@ -524,7 +524,7 @@ pub fn adopt(r: &Runner, f: &Facts, reboot: bool) -> Result<()> {
         r.mkdir(&at_top(SNAPSHOTS).join(d))?;
     }
     // Joined the lab already (`enroll`): the identity moves to @agent, which
-    // takes the place of /var/lib/bblabsagent.
+    // takes the place of /var/lib/blankonlabs-agent.
     let identity = Path::new(layout::STATE_DIR).join("identity");
     if identity.is_dir() {
         r.run("cp", &["-a", s(&identity), s(&at_top("@agent"))])?;
@@ -640,7 +640,7 @@ fn configure_new_root(r: &Runner, new_root: &Path, f: &Facts) -> Result<()> {
     Ok(())
 }
 
-/// bblabsagent.service: the agent proper. It waits until the node is enrolled.
+/// blankonlabs-agent.service: the agent proper. It waits until the node is enrolled.
 pub fn agent_unit() -> String {
     format!(
         "[Unit]\n\
@@ -660,7 +660,7 @@ pub fn agent_unit() -> String {
 }
 
 /// Puts the agent machinery into the system tree at `root`: mountpoints for
-/// the subvolumes, the running agent binary, bblabsagent.service (enabled), no
+/// the subvolumes, the running agent binary, blankonlabs-agent.service (enabled), no
 /// unattended upgrades, and (Debian) update-grub diverted. Used by adoption and by every
 /// switch to an image, which may come from a machine that was never adopted.
 pub fn install_agent(r: &Runner, root: &Path) -> Result<()> {
@@ -689,7 +689,7 @@ pub fn install_agent(r: &Runner, root: &Path) -> Result<()> {
     // now. Other systems (Fedora, openSUSE) write a grub.cfg of their own in
     // /boot/grub2, which the node's boot loader never reads.
     let probe = if root.is_dir() { root } else { Path::new("/") };
-    if bblabsproto::sysroot::resolve_in(probe, "usr/bin/dpkg-divert").is_none() {
+    if blankonlabs_proto::sysroot::resolve_in(probe, "usr/bin/dpkg-divert").is_none() {
         return Ok(());
     }
     // With this system's dpkg-divert when it has one, else the image's own
@@ -717,7 +717,7 @@ pub fn install_agent(r: &Runner, root: &Path) -> Result<()> {
 
 /// Our mounts first, then every original line except the ones we replace.
 fn new_fstab(old: &str, keeps: &[String]) -> String {
-    let mut s = String::from("# Managed by bblabsagent: btrfs subvolumes, mounted by label.\n");
+    let mut s = String::from("# Managed by blankonlabs-agent: btrfs subvolumes, mounted by label.\n");
     s += &format!("LABEL={FS_LABEL}  /  btrfs  subvol={ROOT},noatime  0  0\n");
     for sv in MOUNTED {
         s += &format!("LABEL={FS_LABEL}  {}  btrfs  subvol={},noatime  0  0\n", sv.mountpoint, sv.name);
@@ -752,7 +752,7 @@ fn fix_orig_fstab(r: &Runner, path: &Path, renames: &[(String, String)]) -> Resu
     if new == old {
         return Ok(());
     }
-    let backup = path.with_file_name("fstab.before-bblabsagent");
+    let backup = path.with_file_name("fstab.before-blankonlabs-agent");
     if !backup.exists() {
         r.write(&backup, &old)?;
     }
@@ -829,7 +829,7 @@ fn cmdline_from_cfg(cfg: &str) -> Option<String> {
     })
 }
 
-/// Runs on the first boot of `@` (from bblabsagent-adopt-finalize.service).
+/// Runs on the first boot of `@` (from blankonlabs-agent-adopt-finalize.service).
 pub fn finalize(r: &Runner) -> Result<()> {
     let root = system::root_mount()?;
     if system::subvol_name(&root) != ROOT {
@@ -871,7 +871,7 @@ pub fn finalize(r: &Runner) -> Result<()> {
     r.write(&PathBuf::from(layout::STATE_DIR).join("state.json"), &state.to_json()?)?;
     println!(
         "\nAdopted. The original system is still in {} and bootable from the GRUB menu.\n\
-         Run `bblabsagent adopt confirm` once this machine works, to retire it.",
+         Run `blankonlabs-agent adopt confirm` once this machine works, to retire it.",
         state.original_subvol
     );
     Ok(())
@@ -945,9 +945,9 @@ mod tests {
                    UUID=bbb /boot/efi vfat  umask=0077             0 1\n\
                    UUID=ccc none      swap  sw                     0 0\n";
         let new = new_fstab(old, &[]);
-        assert!(new.contains("LABEL=bblabsroot  /  btrfs  subvol=@,noatime"));
-        assert!(new.contains("LABEL=bblabsroot  /home  btrfs  subvol=@home,noatime"));
-        assert!(new.contains("LABEL=bblabsroot  /boot/grub  btrfs  subvol=@grub,noatime"));
+        assert!(new.contains("LABEL=blankonlabs-root  /  btrfs  subvol=@,noatime"));
+        assert!(new.contains("LABEL=blankonlabs-root  /home  btrfs  subvol=@home,noatime"));
+        assert!(new.contains("LABEL=blankonlabs-root  /boot/grub  btrfs  subvol=@grub,noatime"));
         assert!(new.contains("UUID=bbb /boot/efi"));
         assert!(new.contains("UUID=ccc none"));
         assert!(!new.contains("subvol=@rootfs"));

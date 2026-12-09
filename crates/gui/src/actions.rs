@@ -5,8 +5,8 @@ use crate::rt::run;
 use crate::ui::Ui;
 use adw::prelude::*;
 use gtk::{gio, glib};
-use bblabsclient::Target;
-use bblabsproto::{Job, JobState, NodeInfo};
+use blankonlabs_client::Target;
+use blankonlabs_proto::{Job, JobState, NodeInfo};
 use std::rc::Rc;
 
 pub fn install(ui: &Rc<Ui>) {
@@ -106,7 +106,7 @@ fn add_computer(ui: Rc<Ui>, into: Option<String>) {
     let intro = gtk::Label::builder()
         .label(
             "You get a PIN to type on each computer. They find this computer on the network by themselves \
-             and join the room right away. The computers need Debian with bblabsagent, adopted into the lab layout.",
+             and join the room right away. The computers need Debian with blankonlabs-agent, adopted into the lab layout.",
         )
         .wrap(true)
         .xalign(0.0)
@@ -163,7 +163,7 @@ fn add_computer(ui: Rc<Ui>, into: Option<String>) {
             Some(p) => {
                 lead.set_label(&format!("To add a computer to {}, run this on it:", p.room));
                 pin.set_label(&fmt::pin(&p.pin));
-                command.set_label(&format!("sudo bblabsagent enroll --pin {}", p.pin));
+                command.set_label(&format!("sudo blankonlabs-agent enroll --pin {}", p.pin));
                 let added = match p.added {
                     0 => "No computers added yet".to_string(),
                     1 => "1 computer added".to_string(),

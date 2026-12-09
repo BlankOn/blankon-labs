@@ -5,23 +5,23 @@ nodes. It installs and removes packages, manages users, resets machines, and
 switches environments. It uses btrfs snapshots for rollback and systemd for
 everything on the node.
 
-- `bblabsmasterd`: master daemon (root, systemd); `bblabsmaster`: native desktop
-  app (Rust + GTK4 + libadwaita); `bblabsctl`: CLI
-- `bblabsagent`: root agent on each node (systemd service)
+- `blankonlabs-masterd`: master daemon (root, systemd); `blankonlabs-master`: native desktop
+  app (Rust + GTK4 + libadwaita); `blankonlabs-ctl`: CLI
+- `blankonlabs-agent`: root agent on each node (systemd service)
 
 Status: early. What works (see [Where things stand](#where-things-stand)
 for what was tried on real machines and what is still open):
 
-- `bblabsagent` adopts a stock Debian or Debian-derived install (BlankOn,
+- `blankonlabs-agent` adopts a stock Debian or Debian-derived install (BlankOn,
   including the Calamares layout with `@`, `@home`, ...) into the node
   layout and resets it. `enroll` joins the lab and adopts in one go.
-- `bblabsmasterd` + `bblabsctl`: a computer joins with `bblabsagent enroll --pin
+- `blankonlabs-masterd` + `blankonlabs-ctl`: a computer joins with `blankonlabs-agent enroll --pin
   482913`: no address, token or certificate to copy. It finds the master by
   broadcast, the PIN (SPAKE2) proves both sides, and it gets a per-node
   certificate. Nodes stay connected and run jobs from the master: reset
   system, reboot, power off, install an image, update the agent. Jobs for an
   offline node wait until it reconnects. Removing a node revokes it.
-- `bblabsmaster`, the desktop app (GTK4 + libadwaita), three tabs:
+- `blankonlabs-master`, the desktop app (GTK4 + libadwaita), three tabs:
   **Labs** (computers per lab with live status, address, CPU and memory
   use, who's logged in; add, rename, move, reset, reboot, power off,
   remove), **Virtual Machines** (create from an installer ISO or a disk
@@ -43,31 +43,31 @@ make                      # as your user
 sudo make install         # programs, unit and menu entry into /usr/local, then setup
 ```
 
-`make install` ends with `bblabsmasterd setup --user <you>`, which creates the
-lab CA, starts the master, and adds you to the `bblabsmaster` group. It is safe
-to run again, e.g. to allow another teacher: `sudo bblabsmasterd setup --user
+`make install` ends with `blankonlabs-masterd setup --user <you>`, which creates the
+lab CA, starts the master, and adds you to the `blankonlabs-master` group. It is safe
+to run again, e.g. to allow another teacher: `sudo blankonlabs-masterd setup --user
 <name>`. The app can do the same: if the master isn't set up or your account
 isn't allowed yet, it offers to and asks for an administrator password
 (pkexec). No logging out is needed: the master checks the group each time a
 user connects (the admin socket is open to everyone; the daemon serves only
 root and the group).
 
-Then open **BlankOn Labs** from the app menu, or run `bblabsmaster`.
-`$BBLABSMASTER_SOCKET` overrides the socket path; `BBLABSMASTER_DEBUG=1 bblabsmaster`
+Then open **BlankOn Labs** from the app menu, or run `blankonlabs-master`.
+`$BLANKONLABS_MASTER_SOCKET` overrides the socket path; `BLANKONLABS_MASTER_DEBUG=1 blankonlabs-master`
 logs updates to the terminal.
 
 Ports on the master, if a firewall is on: TCP 7443 (agents), TCP and UDP 7444
 (joining and discovery), TCP 7445 (teachers' apps on other computers; off
-with `bblabsmasterd serve --admin-listen off`), UDP 9100 and up (multicast
+with `blankonlabs-masterd serve --admin-listen off`), UDP 9100 and up (multicast
 deploys). VMs need `qemu-system-x86` (and `ovmf` for UEFI) on
-the master; their disks are in `/var/lib/bblabsmaster/vms`. Running VMs keep
-running when `bblabsmasterd` stops or restarts (e.g. `make install`); the new
+the master; their disks are in `/var/lib/blankonlabs-master/vms`. Running VMs keep
+running when `blankonlabs-masterd` stops or restarts (e.g. `make install`); the new
 daemon takes them up again. The daemon also restarts itself when it is stuck
 (a watchdog thread; `WatchdogSec=` in the unit). The dot next to the + button
 in the app shows whether the daemon answers.
 
 `sudo make uninstall` removes the programs, the unit and the app's menu entry but keeps
-`/var/lib/bblabsmaster` (the CA and database).
+`/var/lib/blankonlabs-master` (the CA and database).
 
 
 ### Adding computers
@@ -77,10 +77,10 @@ lab's title row), and you get a 6-digit PIN. Put the agent on each computer
 once:
 
 ```
-make deb                                  # target/bblabsagent_<version>_amd64.deb
-scp target/bblabsagent_*.deb user@pc:/tmp/   # then on the computer:
-sudo dpkg -i /tmp/bblabsagent_*.deb
-sudo bblabsagent enroll --pin 482913
+make deb                                  # target/blankonlabs-agent_<version>_amd64.deb
+scp target/blankonlabs-agent_*.deb user@pc:/tmp/   # then on the computer:
+sudo dpkg -i /tmp/blankonlabs-agent_*.deb
+sudo blankonlabs-agent enroll --pin 482913
 ```
 
 If the computer isn't in the node layout yet, `enroll` checks it, asks, joins
@@ -93,41 +93,41 @@ its host name (generic names like `debian` become `pc-01`, `pc-02`, …; rename
 it in the app). The PIN works for an hour, for any number of computers, and
 stops after 10 wrong guesses. `--force` joins again after the computer was
 removed. If the master is on another network (broadcasts don't cross
-routers), add `--master <address>`. `bblabsagent discover` lists the masters
+routers), add `--master <address>`. `blankonlabs-agent discover` lists the masters
 that answer.
 
-### bblabsctl
+### blankonlabs-ctl
 
 ```
-bblabsctl add --room "Lab 1"              # start adding computers: prints the PIN
-bblabsctl pin [--stop]                    # the running PIN, or stop it
-bblabsctl nodes                           # online state, root, phase, logged-in users
-bblabsctl edit pc-test --name pc-01 --room "Lab 2"
-bblabsctl reset --room "Lab 1" --wait     # every PC in the room back to its baseline
-bblabsctl reboot pc-01
-bblabsctl poweroff --room "Lab 1"
-bblabsctl jobs                            # recent jobs and their results
-bblabsctl watch                           # print changes as they happen
-bblabsctl remove pc-01                    # revoke the node
+blankonlabs-ctl add --room "Lab 1"              # start adding computers: prints the PIN
+blankonlabs-ctl pin [--stop]                    # the running PIN, or stop it
+blankonlabs-ctl nodes                           # online state, root, phase, logged-in users
+blankonlabs-ctl edit pc-test --name pc-01 --room "Lab 2"
+blankonlabs-ctl reset --room "Lab 1" --wait     # every PC in the room back to its baseline
+blankonlabs-ctl reboot pc-01
+blankonlabs-ctl poweroff --room "Lab 1"
+blankonlabs-ctl jobs                            # recent jobs and their results
+blankonlabs-ctl watch                           # print changes as they happen
+blankonlabs-ctl remove pc-01                    # revoke the node
 
-bblabsctl vms                             # virtual machines and their snapshots
-bblabsctl vm create image-1 --iso debian-13.iso --memory 4 --disk 40
-bblabsctl vm start|shutdown|off|delete image-1
-bblabsctl vm rename image-1 "Lab Komputer 1"   # the name people see; the id stays
-bblabsctl vm snapshot image-1 "before installing the IDE"
-bblabsctl vm restore image-1 <snapshot id>
+blankonlabs-ctl vms                             # virtual machines and their snapshots
+blankonlabs-ctl vm create image-1 --iso debian-13.iso --memory 4 --disk 40
+blankonlabs-ctl vm start|shutdown|off|delete image-1
+blankonlabs-ctl vm rename image-1 "Lab Komputer 1"   # the name people see; the id stays
+blankonlabs-ctl vm snapshot image-1 "before installing the IDE"
+blankonlabs-ctl vm restore image-1 <snapshot id>
 
-bblabsctl check-deploy image-1            # can this VM be saved as a version?
-bblabsctl save image-1 "added GIMP" --wait   # VM must be off
-bblabsctl versions                        # saved versions, who has and runs them
-bblabsctl deploy image-1 --room "Lab 1" [--version 2] [--now] [--test-first] [--wait]
-bblabsctl deploys                         # deploys and their progress
-bblabsctl stop-deploy 12                  # stop one that is still going on
-bblabsctl go-back --room "Lab 1"          # back to the version the room ran before
+blankonlabs-ctl check-deploy image-1            # can this VM be saved as a version?
+blankonlabs-ctl save image-1 "added GIMP" --wait   # VM must be off
+blankonlabs-ctl versions                        # saved versions, who has and runs them
+blankonlabs-ctl deploy image-1 --room "Lab 1" [--version 2] [--now] [--test-first] [--wait]
+blankonlabs-ctl deploys                         # deploys and their progress
+blankonlabs-ctl stop-deploy 12                  # stop one that is still going on
+blankonlabs-ctl go-back --room "Lab 1"          # back to the version the room ran before
 
-bblabsctl teacher add budi --out budi.blankonlabs   # connection file for the app
-bblabsctl teacher list
-bblabsctl teacher remove budi             # their connection file stops working
+blankonlabs-ctl teacher add budi --out budi.blankonlabs   # connection file for the app
+blankonlabs-ctl teacher list
+blankonlabs-ctl teacher remove budi             # their connection file stops working
 ```
 
 ### Deploying a VM to rooms
@@ -135,7 +135,7 @@ bblabsctl teacher remove budi             # their connection file stops working
 Prepare the system in a VM (install software, settings), then **Take
 Snapshot…** on the VM page and give it a name: the master copies the VM's
 disk (so it can be restored) and saves it as the next version (image
-`<vm>-v1`, `-v2`, …; the app shows the snapshot's name, `bblabsctl` the ids). The master keeps the versions the VM's
+`<vm>-v1`, `-v2`, …; the app shows the snapshot's name, `blankonlabs-ctl` the ids). The master keeps the versions the VM's
 disk keeps (the last three), each about the size of the compressed system.
 
 **Deploy…** sends a saved version (the newest, or one you pick) to rooms; choose
@@ -151,7 +151,7 @@ Computers that are off get it when they come back.
 
 - The VM's system must be on **btrfs**: Debian (choose btrfs for `/`, all
   files in one partition), Fedora or openSUSE (their default layouts work).
-  `bblabsctl check-deploy` tells what's wrong if not. Fedora and openSUSE
+  `blankonlabs-ctl check-deploy` tells what's wrong if not. Fedora and openSUSE
   computers build their start-up image (initrd) when they switch, about a
   minute each; see
   [docs/vm-golden-image.md §10](docs/vm-golden-image.md#10-other-distributions-debian-fedora-opensuse).
@@ -162,7 +162,7 @@ Computers that are off get it when they come back.
   Firmware the computer's devices use is copied into the new system when it
   lacks it (an image made in a VM has none for real Wi-Fi cards).
 - A deploy that is still going on can be stopped (Deployments tab, or
-  `bblabsctl stop-deploy`): computers that haven't started receiving are
+  `blankonlabs-ctl stop-deploy`): computers that haven't started receiving are
   dropped, those in the middle finish.
 - **Try on one computer first** sends it to one computer, waits until that
   computer runs the new version, then does the rest.
@@ -175,14 +175,14 @@ The Windows app (in [windows/](windows/)) manages the labs from another
 computer over the network. For each teacher, on the master:
 
 ```
-bblabsctl teacher add budi --out budi.blankonlabs
+blankonlabs-ctl teacher add budi --out budi.blankonlabs
 ```
 
 Give them the file (it holds their key: treat it like a password); they
 import it in the app. It connects over TLS on port 7445, trusts only this
 lab's CA, and finds the master by broadcast if its address changed.
 `--account` chooses the local account whose file permissions the teacher
-gets for ISO and disk paths on the master (default: yours). `bblabsctl teacher
+gets for ISO and disk paths on the master (default: yours). `blankonlabs-ctl teacher
 remove budi` makes the file stop working at once.
 
 ### How it connects
@@ -193,9 +193,9 @@ remove budi` makes the file stop working at once.
   the agent can trust the lab CA it receives.
 - After that, the `Node` service runs gRPC over TLS on port 7443 with a
   per-node client certificate. Agents check the master's certificate under
-  the fixed name `bblabsmaster`, so its IP address can change; when it does,
+  the fixed name `blankonlabs-master`, so its IP address can change; when it does,
   agents find it again by broadcast.
-- `bblabsctl` and the desktop app use gRPC on the admin socket (`Admin`
+- `blankonlabs-ctl` and the desktop app use gRPC on the admin socket (`Admin`
   service), and the VM screen is VNC carried over that. Teachers' apps on
   other computers use the same service over TLS on port 7445 with a
   per-teacher client certificate.
@@ -203,21 +203,21 @@ remove budi` makes the file stop working at once.
   compiled with protox, so `protoc` isn't needed. Images don't go over gRPC:
   they go by multicast ([docs/image-transfer.md](docs/image-transfer.md)).
 
-## bblabsagent
+## blankonlabs-agent
 
 ```
-bblabsagent enroll --pin 482913  # join the lab; adopts first if needed
-bblabsagent adopt --check        # does this install meet the requirements?
-bblabsagent adopt --dry-run      # print every step without changing anything
-bblabsagent adopt                # restructure into the node layout, then reboot
+blankonlabs-agent enroll --pin 482913  # join the lab; adopts first if needed
+blankonlabs-agent adopt --check        # does this install meet the requirements?
+blankonlabs-agent adopt --dry-run      # print every step without changing anything
+blankonlabs-agent adopt                # restructure into the node layout, then reboot
                               # (finalize runs by itself on the next boot)
-bblabsagent adopt confirm        # retire the original system once all is well
-bblabsagent status               # layout, phase, images, parked systems
-bblabsagent reset system         # back to the local-baseline image, then reboot
+blankonlabs-agent adopt confirm        # retire the original system once all is well
+blankonlabs-agent status               # layout, phase, images, parked systems
+blankonlabs-agent reset system         # back to the local-baseline image, then reboot
 ```
 
 Build (the agent is a static binary so it runs on any node image; it lives
-in `/usr/bin/bblabsagent`):
+in `/usr/bin/blankonlabs-agent`):
 
 ```
 make          # everything, release
@@ -249,20 +249,26 @@ Tried on real machines:
   default: it needs QEMU).
 
 Renamed in December 2026: the programs were `labagent`, `labctl`,
-`labmaster`, `labmasterd`; they are `bblabsagent`, `bblabsctl`,
-`bblabsmaster`, `bblabsmasterd` now ("bblabs" = BlankOn Labs), and so are
-their directories, service names, group and environment variables. Installs
-under the old names move over by themselves:
+`labmaster`, `labmasterd` (and briefly `bblabsagent`, `bblabsctl`,
+`bblabsmaster`, `bblabsmasterd`); they are `blankonlabs-agent`,
+`blankonlabs-ctl`, `blankonlabs-master`, `blankonlabs-masterd` now, and so
+are their directories, service names, group and environment variables
+(`BLANKONLABS_MASTER_SOCKET`, ...). Installs under either old naming move
+over by themselves:
 
-- Master: `sudo make install` stops `labmasterd.service`, removes the old
-  programs and moves `/var/lib/labmaster` to `/var/lib/bblabsmaster` (CA,
-  database, VMs). Shut the VMs down first.
+- Master: `sudo make install` stops `labmasterd.service` or
+  `bblabsmasterd.service`, removes the old programs and moves
+  `/var/lib/labmaster` or `/var/lib/bblabsmaster` to
+  `/var/lib/blankonlabs-master` (CA, database, VMs). Shut the VMs down first.
+  The server certificate gains the name `blankonlabs-master` and keeps the
+  old ones, so agents not yet updated still connect.
 - Lab computers: the first time the new agent runs as root (pushed by the
-  master, or from the `bblabsagent` package) it remounts its state at
-  `/var/lib/bblabsagent`, installs `bblabsagent.service` and removes
-  `labagent.service` (`crates/agent/src/legacy.rs`). No restart, no
-  re-enrolling. Their filesystem keeps the label `labroot`; computers
-  adopted from now on get `bblabsroot` (`layout::fs_label`).
+  master, or from the `blankonlabs-agent` package) it remounts its state at
+  `/var/lib/blankonlabs-agent`, installs `blankonlabs-agent.service` and removes
+  `labagent.service` or `bblabsagent.service` (`crates/agent/src/legacy.rs`).
+  No restart, no re-enrolling. Their filesystem keeps its label (`labroot` or
+  `bblabsroot`); computers adopted from now on get `blankonlabs-root`
+  (`layout::fs_label`).
 - The app id (`org.blankonlabs.Master`), the image file
   `/etc/blankonlabs-image` and the protocol package `blankonlabs.v1` are
   unchanged.
@@ -280,12 +286,12 @@ Open work:
 - **Windows app** (`windows/`): only the tab names were changed. It doesn't
   know `RenameVm`, `StopDeploy`, `VersionInfo.name`/`snapshot_id`, or the
   new `Facts` fields (`usage`, `cpu_percent`, `mem_percent`, `address`).
-- Messages written by agents and `bblabsctl` still use image ids
+- Messages written by agents and `blankonlabs-ctl` still use image ids
   (`<vm>-v<n>`); only the GTK app maps them to snapshot names
   (`deploy::image_label`).
 - Network settings are carried over as files, not translated between tools
   (ifupdown → NetworkManager doesn't work).
-- `bblabsagent adopt confirm` on an install whose swap subvolume was kept:
+- `blankonlabs-agent adopt confirm` on an install whose swap subvolume was kept:
   check that it leaves that subvolume alone.
 - No end-to-end test covers derivatives or the Calamares layout
   (`test/vm/` only installs stock Debian).

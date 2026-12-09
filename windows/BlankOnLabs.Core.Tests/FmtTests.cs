@@ -230,7 +230,7 @@ public class TextsTests
     {
         var p = new PinInfo { Pin = "482913", Room = "Lab 1", Added = 2, ExpiresAt = 1_800_000_000 };
         Assert.Equal("Adding computers to Lab 1 — PIN 482 913", Texts.PinBanner(p));
-        Assert.Equal("sudo bblabsagent enroll --pin 482913", Texts.EnrollCommand(p));
+        Assert.Equal("sudo blankonlabs-agent enroll --pin 482913", Texts.EnrollCommand(p));
         Assert.StartsWith("2 computers added · The PIN works until ", Texts.PinStatus(p));
         p.Added = 0;
         Assert.StartsWith("No computers added yet · ", Texts.PinStatus(p));

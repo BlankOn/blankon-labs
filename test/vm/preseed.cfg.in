@@ -38,7 +38,7 @@ d-i clock-setup/ntp boolean false
 d-i partman-auto/disk string /dev/vda
 d-i partman-auto/method string regular
 d-i partman-auto/expert_recipe string                         \
-      bblabsroot ::                                              \
+      blankonlabs-root ::                                              \
               538 538 1075 free                               \
                       $iflabel{ gpt }                         \
                       $reusemethod{ }                         \
@@ -52,7 +52,7 @@ d-i partman-auto/expert_recipe string                         \
                       method{ format } format{ }              \
                       use_filesystem{ } filesystem{ btrfs }   \
                       mountpoint{ / } .
-d-i partman-auto/choose_recipe select bblabsroot
+d-i partman-auto/choose_recipe select blankonlabs-root
 d-i partman-basicfilesystems/no_swap boolean false
 d-i partman-partitioning/confirm_write_new_label boolean true
 d-i partman/choose_partition select finish
